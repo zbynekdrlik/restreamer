@@ -169,10 +169,13 @@ mod tests {
             validate_server_url("rtmp://user:pw@h/live"),
             Err("the server URL must not carry user credentials")
         );
-        assert_eq!(
-            validate_server_url("rtmp://h/li ve"),
-            Err("the server URL contains whitespace or control characters")
-        );
+        for url in ["rtmp://h/li ve", "rtmp://h/li\u{7}ve"] {
+            assert_eq!(
+                validate_server_url(url),
+                Err("the server URL contains whitespace or control characters"),
+                "{url:?}"
+            );
+        }
         assert_eq!(validate_server_url("   "), Err("the server URL is empty"));
     }
 

@@ -89,13 +89,13 @@ pub(crate) async fn push_config_or_refuse(
 ) -> Option<EndpointConfig> {
     let err = match resolve_push_key(&ep_cfg, service_type) {
         Ok(push_key) => {
-            if service_type == ServiceType::CustomRtmp {
-                tracing::info!(
-                    alias = %ep_cfg.alias,
-                    key_len = ep_cfg.stream_key.len(),
-                    "Custom RTMP endpoint: server URL valid, pushing to <server url>/<key> (#444)"
-                );
-            }
+            tracing::info!(
+                alias = %ep_cfg.alias,
+                service_type = %service_type,
+                key_len = ep_cfg.stream_key.len(),
+                custom_url = !ep_cfg.rtmp_url.is_empty(),
+                "Endpoint push target resolved (#444)"
+            );
             ep_cfg.stream_key = push_key;
             return Some(ep_cfg);
         }
