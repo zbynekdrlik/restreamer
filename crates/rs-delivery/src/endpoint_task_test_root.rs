@@ -4,6 +4,8 @@
 
 #[path = "endpoint_task_backoff_tests.rs"]
 mod backoff_tests;
+#[path = "endpoint_task_custom_rtmp_tests.rs"]
+mod custom_rtmp_tests;
 #[path = "disk_cache_stall_tests.rs"]
 mod disk_cache_stall_tests;
 #[path = "fast_self_healing_tests.rs"]

@@ -781,6 +781,14 @@ pub async fn endpoint_loop<F: ChunkFetcher + 'static, P: OutputProcessFactory + 
     else {
         return;
     };
+    // #444: a CUSTOM_RTMP endpoint carries its own server URL. Resolve the
+    // full push URL ONCE here (warmup, consumer and rescue all push with
+    // this config), or refuse the start like an unknown type.
+    let Some(ep_cfg) =
+        crate::endpoint_start::push_config_or_refuse(ep_cfg, svc_type, &stats, &audit_ring).await
+    else {
+        return;
+    };
 
     // Wait for enough duration to buffer before starting (duration-based approach).
     // When rescue_video_url is configured and the endpoint is not fast, the

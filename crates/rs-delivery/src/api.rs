@@ -119,6 +119,10 @@ pub struct EndpointConfig {
     /// (an older host) keeps the backup ON.
     #[serde(default = "default_youtube_backup_ingest")]
     pub youtube_backup_ingest: bool,
+    /// #444: the server URL of a `CUSTOM_RTMP` endpoint (empty for the
+    /// fixed service types). The endpoint pushes to `<rtmp_url>/<stream_key>`.
+    #[serde(default)]
+    pub rtmp_url: String,
 }
 
 fn default_chunk_format() -> String {

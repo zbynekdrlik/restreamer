@@ -192,6 +192,25 @@ pub fn emit_unknown_service_type(
     );
 }
 
+/// #444: a CUSTOM_RTMP endpoint refused to start because its server URL is
+/// missing or malformed. Same action as the unknown-service-type refusal
+/// (the host mirrors it into `audit_log`), with `phase: "rtmp_url"`. The URL
+/// is not copied into the row: only the rule that failed.
+pub fn emit_invalid_rtmp_url(audit_ring: &Option<Arc<AuditRing>>, alias: &str, error: &str) {
+    let Some(ring) = audit_ring else { return };
+    ring.push(
+        Severity::Error,
+        Source::Vps,
+        Some(alias.to_string()),
+        Action::EndpointFfmpegRestartFailed,
+        serde_json::json!({
+            "phase": "rtmp_url",
+            "service_type": rs_core::custom_rtmp::CUSTOM_RTMP_SERVICE_TYPE,
+            "error": error,
+        }),
+    );
+}
+
 /// Audit row emitted when the VPS rs-delivery cannot fetch a chunk from S3
 /// (Hetzner 503/504, network blip, etc.). Issue #173 — operator could
 /// previously not distinguish "all endpoints stuck because of upstream S3

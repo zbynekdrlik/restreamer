@@ -28,6 +28,11 @@ pub fn build_rtmp_url(service_type: ServiceType, stream_key: &str) -> String {
         // TestFile has no upstream: the delivery binary's own loopback
         // accept-and-discard sink listens here (#192, `test_file_sink`).
         ServiceType::TestFile => format!("rtmp://{TEST_FILE_SINK_ADDR}/live/{stream_key}"),
+        // #444: the endpoint carries its own server URL. The VPS resolves
+        // `<server url>/<key>` ONCE before the endpoint starts
+        // (`endpoint_start::endpoint_target_or_refuse`), so for this type the
+        // key slot already holds the full push URL.
+        ServiceType::CustomRtmp => stream_key.to_string(),
     }
 }
 
@@ -44,6 +49,7 @@ pub fn build_backup_rtmp_url(service_type: ServiceType, stream_key: &str) -> Opt
         ServiceType::Facebook
         | ServiceType::Vimeo
         | ServiceType::Instagram
-        | ServiceType::TestFile => None,
+        | ServiceType::TestFile
+        | ServiceType::CustomRtmp => None,
     }
 }

@@ -172,6 +172,7 @@ fn test_endpoint_config(alias: &str, is_fast: bool) -> EndpointConfig {
         start_chunk_id: None,
         pusher: PusherKind::Ffmpeg,
         youtube_backup_ingest: false,
+        rtmp_url: String::new(),
     }
 }
 

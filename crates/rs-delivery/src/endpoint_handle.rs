@@ -190,6 +190,7 @@ impl EndpointHandle {
             start_chunk_id: None,
             pusher: Default::default(),
             youtube_backup_ingest: false,
+            rtmp_url: String::new(),
         };
         Self::stub_with_config_for_test(cfg, start_chunk_id)
     }

@@ -53,6 +53,13 @@ pub enum ServiceType {
     Instagram,
     #[serde(rename = "TEST_FILE")]
     TestFile,
+    /// #444: any `rtmp://` / `rtmps://` server (e.g. Castr). The URL is the
+    /// endpoint's own, so wherever a URL is built for this type the
+    /// "stream key" argument carries the FULL push URL
+    /// (`rs_core::custom_rtmp::push_url`), resolved once by the delivery
+    /// VPS before the endpoint starts.
+    #[serde(rename = "CUSTOM_RTMP")]
+    CustomRtmp,
 }
 
 impl std::fmt::Display for ServiceType {
@@ -63,6 +70,7 @@ impl std::fmt::Display for ServiceType {
             Self::Vimeo => write!(f, "VIMEO"),
             Self::Instagram => write!(f, "INSTAGRAM"),
             Self::TestFile => write!(f, "TEST_FILE"),
+            Self::CustomRtmp => write!(f, "CUSTOM_RTMP"),
         }
     }
 }
@@ -76,6 +84,7 @@ impl std::str::FromStr for ServiceType {
             "VIMEO" => Ok(Self::Vimeo),
             "INSTAGRAM" => Ok(Self::Instagram),
             "TEST_FILE" => Ok(Self::TestFile),
+            "CUSTOM_RTMP" => Ok(Self::CustomRtmp),
             other => Err(format!("unknown service type: {other}")),
         }
     }
@@ -98,6 +107,8 @@ pub fn build_ffmpeg_args(service_type: ServiceType, stream_key: &str, alias: &st
             "rtmps://live-upload.instagram.com:443/rtmp/{stream_key}"
         )),
         ServiceType::TestFile => build_test_file_args(alias),
+        // The key slot carries the full push URL (see `ServiceType::CustomRtmp`).
+        ServiceType::CustomRtmp => build_flv_rtmp_args(stream_key),
     }
 }
 
@@ -318,6 +329,7 @@ mod tests {
             ServiceType::Vimeo,
             ServiceType::Instagram,
             ServiceType::TestFile,
+            ServiceType::CustomRtmp,
         ];
         for st in types {
             let s = st.to_string();
@@ -334,6 +346,7 @@ mod tests {
             ServiceType::Vimeo,
             ServiceType::Instagram,
             ServiceType::TestFile,
+            ServiceType::CustomRtmp,
         ];
         for st in types {
             let json = serde_json::to_string(&st).unwrap();
@@ -417,6 +430,29 @@ mod tests {
         assert!(args.iter().any(|a| a.contains("My_Bad_Stream")));
     }
 
+    /// #444: the key slot of a custom RTMP endpoint is its full push URL,
+    /// pushed verbatim as ffmpeg's output.
+    #[test]
+    fn build_custom_rtmp_args_push_the_given_url() {
+        let args = build_ffmpeg_args(
+            ServiceType::CustomRtmp,
+            "rtmp://fr.castr.io/static/live_abc",
+            "Castr",
+        );
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("rtmp://fr.castr.io/static/live_abc")
+        );
+        assert_eq!(
+            "CUSTOM_RTMP".parse::<ServiceType>(),
+            Ok(ServiceType::CustomRtmp)
+        );
+        assert_eq!(
+            serde_json::to_string(&ServiceType::CustomRtmp).unwrap(),
+            "\"CUSTOM_RTMP\""
+        );
+    }
+
     #[test]
     fn all_commands_have_pipe_input() {
         let types = [
@@ -425,6 +461,7 @@ mod tests {
             ServiceType::Vimeo,
             ServiceType::Instagram,
             ServiceType::TestFile,
+            ServiceType::CustomRtmp,
         ];
         for st in types {
             let args = build_ffmpeg_args(st, "key", "alias");
@@ -443,6 +480,7 @@ mod tests {
             ServiceType::Vimeo,
             ServiceType::Instagram,
             ServiceType::TestFile,
+            ServiceType::CustomRtmp,
         ];
         for st in types {
             let args = build_ffmpeg_args(st, "key", "alias");
@@ -463,6 +501,7 @@ mod tests {
             ServiceType::Vimeo,
             ServiceType::Instagram,
             ServiceType::TestFile,
+            ServiceType::CustomRtmp,
         ];
         for st in types {
             let args = build_ffmpeg_args(st, "key", "alias");
@@ -484,6 +523,7 @@ mod tests {
             ServiceType::Facebook,
             ServiceType::Vimeo,
             ServiceType::Instagram,
+            ServiceType::CustomRtmp,
         ];
         for st in types {
             let args = build_ffmpeg_args(st, "key", "alias");
