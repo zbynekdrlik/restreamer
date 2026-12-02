@@ -141,6 +141,12 @@ pub struct EndpointConfig {
     /// `#[serde(default)]` keeps existing config.json files parsing.
     #[serde(default)]
     pub youtube_oauth_id: Option<i64>,
+    /// #444: the server URL of a `CUSTOM_RTMP` endpoint (e.g.
+    /// `rtmp://fr.castr.io/static`); the pusher dials `<rtmp_url>/<key>`.
+    /// Empty for every other service type. Not a credential (the key stays
+    /// in `stream_key`, which the read routes mask).
+    #[serde(default)]
+    pub rtmp_url: String,
     pub created_at: String,
     pub updated_at: String,
 }

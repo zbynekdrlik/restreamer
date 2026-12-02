@@ -75,6 +75,9 @@ mod streaming_event_flag_tests;
 mod v2_tests;
 
 #[cfg(test)]
+mod migration_v31_tests;
+
+#[cfg(test)]
 mod chunk_stats_tests;
 
 #[cfg(test)]

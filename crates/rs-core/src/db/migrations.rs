@@ -22,7 +22,7 @@ use migration_sql::*;
 
 /// Maximum schema version. Must equal the highest version in the migration list.
 /// Tests assert that `run_migrations` reaches this exact value.
-pub const MAX_SCHEMA_VERSION: i32 = 30;
+pub const MAX_SCHEMA_VERSION: i32 = 31;
 
 /// Returns true if the column exists on the table, false otherwise.
 ///
@@ -349,6 +349,12 @@ pub async fn current_schema_version(pool: &SqlitePool) -> Result<i32> {
 /// ADD COLUMN / RENAME COLUMN statements go through idempotent helpers
 /// so partial prior state does not break resumption.
 pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
+    run_migrations_up_to(pool, MAX_SCHEMA_VERSION).await
+}
+
+/// `run_migrations`, stopping at schema version `target` (tests build an
+/// older schema with it to prove an upgrade keeps the data, #444).
+pub(crate) async fn run_migrations_up_to(pool: &SqlitePool, target: i32) -> Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY)")
         .execute(pool)
         .await?;
@@ -358,7 +364,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
         .await
         .map(|r| r.get("v"))?;
 
-    for version in (current + 1)..=MAX_SCHEMA_VERSION {
+    for version in (current + 1)..=target {
         let mut tx = pool.begin().await?;
         match version {
             1 => execute_sql_statements(&mut tx, MIGRATION_V1_SQL).await?,
@@ -391,6 +397,7 @@ pub async fn run_migrations(pool: &SqlitePool) -> Result<()> {
             28 => migrate_v28(&mut tx).await?,
             29 => migrate_v29(&mut tx).await?,
             30 => execute_sql_statements(&mut tx, MIGRATION_V30_SQL).await?,
+            31 => migrate_v31(&mut tx).await?,
             _ => unreachable!("unhandled migration version {version}"),
         }
         sqlx::query("INSERT OR REPLACE INTO schema_version (version) VALUES (?1)")
@@ -821,5 +828,57 @@ async fn migrate_v29(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> sqlx::Resu
     } else {
         tracing::debug!("v29: no-op (no FB rows on 'ffmpeg')");
     }
+    Ok(())
+}
+
+/// V31 (#444): custom RTMP endpoints. Adds `endpoint_configs.rtmp_url` (the
+/// server URL of a `CUSTOM_RTMP` endpoint) and widens the `service_type`
+/// CHECK to accept `CUSTOM_RTMP` with a table rebuild that keeps every row,
+/// its id, the event/template links and the AUTOINCREMENT high-water mark
+/// (so a deleted endpoint's id is never handed out again).
+///
+/// Guarded against a `schema_version` rewind (#125): the column add is
+/// idempotent, and the rebuild runs only while the stored CHECK does not list
+/// `'CUSTOM_RTMP'` yet (no later migration rewrites this table's DDL, so the
+/// token proves the V31 shape).
+async fn migrate_v31(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> sqlx::Result<()> {
+    add_column_if_missing(
+        tx,
+        "endpoint_configs",
+        "rtmp_url",
+        "rtmp_url TEXT NOT NULL DEFAULT ''",
+    )
+    .await?;
+    if table_sql(tx, "endpoint_configs")
+        .await?
+        .is_some_and(|sql| sql.contains("'CUSTOM_RTMP'"))
+    {
+        tracing::debug!("v31: endpoint_configs CHECK already allows CUSTOM_RTMP, no rebuild");
+        return Ok(());
+    }
+    let seq: Option<i64> =
+        sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'endpoint_configs'")
+            .fetch_optional(&mut **tx)
+            .await?;
+    execute_sql_statements(tx, MIGRATION_V31_REBUILD_SQL).await?;
+    if let Some(seq) = seq {
+        sqlx::query("DELETE FROM sqlite_sequence WHERE name = 'endpoint_configs'")
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('endpoint_configs', \
+             MAX(?1, (SELECT COALESCE(MAX(id), 0) FROM endpoint_configs)))",
+        )
+        .bind(seq)
+        .execute(&mut **tx)
+        .await?;
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM endpoint_configs")
+        .fetch_one(&mut **tx)
+        .await?;
+    tracing::info!(
+        rows,
+        "v31: rebuilt endpoint_configs, service_type CHECK now allows CUSTOM_RTMP (#444)"
+    );
     Ok(())
 }

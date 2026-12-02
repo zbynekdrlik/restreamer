@@ -28,7 +28,7 @@ pub(super) fn parse_pusher_kind(s: String) -> PusherKind {
 pub async fn list_endpoint_configs(pool: &SqlitePool) -> Result<Vec<EndpointConfig>> {
     let rows = sqlx::query(
         "SELECT id, alias, service_type, stream_key, enabled, position_last,
-         delivered_bytes, is_fast, pusher, youtube_oauth_id, created_at, updated_at
+         delivered_bytes, is_fast, pusher, youtube_oauth_id, rtmp_url, created_at, updated_at
          FROM endpoint_configs ORDER BY id",
     )
     .fetch_all(pool)
@@ -48,6 +48,7 @@ pub async fn list_endpoint_configs(pool: &SqlitePool) -> Result<Vec<EndpointConf
             pusher: parse_pusher_kind(r.get("pusher")),
             prefetch_chunks: None,
             youtube_oauth_id: r.get("youtube_oauth_id"),
+            rtmp_url: r.get("rtmp_url"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
         })
@@ -57,7 +58,7 @@ pub async fn list_endpoint_configs(pool: &SqlitePool) -> Result<Vec<EndpointConf
 pub async fn get_endpoint_config(pool: &SqlitePool, id: i64) -> Result<Option<EndpointConfig>> {
     let row = sqlx::query(
         "SELECT id, alias, service_type, stream_key, enabled, position_last,
-         delivered_bytes, is_fast, pusher, youtube_oauth_id, created_at, updated_at
+         delivered_bytes, is_fast, pusher, youtube_oauth_id, rtmp_url, created_at, updated_at
          FROM endpoint_configs WHERE id = ?1",
     )
     .bind(id)
@@ -76,6 +77,7 @@ pub async fn get_endpoint_config(pool: &SqlitePool, id: i64) -> Result<Option<En
         pusher: parse_pusher_kind(r.get("pusher")),
         prefetch_chunks: None,
         youtube_oauth_id: r.get("youtube_oauth_id"),
+        rtmp_url: r.get("rtmp_url"),
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
     }))
@@ -88,6 +90,20 @@ pub async fn create_endpoint_config(
     stream_key: &str,
     is_fast: bool,
 ) -> Result<i64> {
+    create_endpoint_config_with_url(pool, alias, service_type, stream_key, is_fast, "").await
+}
+
+/// `create_endpoint_config` plus the server URL of a `CUSTOM_RTMP` endpoint
+/// (#444; `""` for every other type). One INSERT, so a row never exists
+/// without its URL. The caller validates the URL.
+pub async fn create_endpoint_config_with_url(
+    pool: &SqlitePool,
+    alias: &str,
+    service_type: &str,
+    stream_key: &str,
+    is_fast: bool,
+    rtmp_url: &str,
+) -> Result<i64> {
     // Explicit `pusher='rust'` overrides the v22 column DEFAULT 'ffmpeg'.
     // SQLite ALTER COLUMN can't change a column DEFAULT cleanly, so we
     // override at every INSERT site instead. Together with migration v28
@@ -97,13 +113,14 @@ pub async fn create_endpoint_config(
     // is also `Rust` so anything that deserializes from config.json picks
     // the right path automatically.
     let row = sqlx::query(
-        "INSERT INTO endpoint_configs (alias, service_type, stream_key, is_fast, pusher)
-         VALUES (?1, ?2, ?3, ?4, 'rust') RETURNING id",
+        "INSERT INTO endpoint_configs (alias, service_type, stream_key, is_fast, pusher, rtmp_url)
+         VALUES (?1, ?2, ?3, ?4, 'rust', ?5) RETURNING id",
     )
     .bind(alias)
     .bind(service_type)
     .bind(stream_key)
     .bind(is_fast as i32)
+    .bind(rtmp_url)
     .fetch_one(pool)
     .await?;
     Ok(row.get("id"))
@@ -128,6 +145,36 @@ pub async fn update_endpoint_config(
     .bind(stream_key)
     .bind(enabled as i32)
     .bind(is_fast as i32)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `update_endpoint_config` plus the `CUSTOM_RTMP` server URL (#444), in one
+/// UPDATE. The API handler uses this one; pass `""` for a non-custom type so
+/// a retyped endpoint keeps no stale URL. The caller validates the URL.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_endpoint_config_with_url(
+    pool: &SqlitePool,
+    id: i64,
+    alias: &str,
+    service_type: &str,
+    stream_key: &str,
+    enabled: bool,
+    is_fast: bool,
+    rtmp_url: &str,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE endpoint_configs SET alias = ?1, service_type = ?2, stream_key = ?3,
+         enabled = ?4, is_fast = ?5, rtmp_url = ?6, updated_at = datetime('now') WHERE id = ?7",
+    )
+    .bind(alias)
+    .bind(service_type)
+    .bind(stream_key)
+    .bind(enabled as i32)
+    .bind(is_fast as i32)
+    .bind(rtmp_url)
     .bind(id)
     .execute(pool)
     .await?;
@@ -190,7 +237,7 @@ pub async fn detach_endpoint_from_event(
 pub async fn get_event_endpoints(pool: &SqlitePool, event_id: i64) -> Result<Vec<EndpointConfig>> {
     let rows = sqlx::query(
         "SELECT e.id, e.alias, e.service_type, e.stream_key, e.enabled, e.position_last,
-         e.delivered_bytes, e.is_fast, e.pusher, e.youtube_oauth_id, e.created_at, e.updated_at
+         e.delivered_bytes, e.is_fast, e.pusher, e.youtube_oauth_id, e.rtmp_url, e.created_at, e.updated_at
          FROM endpoint_configs e
          INNER JOIN event_endpoints ee ON ee.endpoint_id = e.id
          WHERE ee.event_id = ?1 AND e.enabled = 1
@@ -214,6 +261,7 @@ pub async fn get_event_endpoints(pool: &SqlitePool, event_id: i64) -> Result<Vec
             pusher: parse_pusher_kind(r.get("pusher")),
             prefetch_chunks: None,
             youtube_oauth_id: r.get("youtube_oauth_id"),
+            rtmp_url: r.get("rtmp_url"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
         })
