@@ -155,5 +155,5 @@ pub async fn wipe_event_s3_chunks_with(
 /// before the delete, and passed to both the delete and the post-wipe count.
 /// Chunks of the starting session land after it; leftovers are older.
 fn wipe_cutoff() -> DateTime<Utc> {
-    DateTime::<Utc>::MAX_UTC
+    Utc::now()
 }

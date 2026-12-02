@@ -593,8 +593,10 @@ fn absent_or_get_error<T>(key: &str, e: s3::error::S3Error) -> Result<Option<T>,
 /// old, so the #285 guard stays strict: an object we cannot date is never
 /// assumed to belong to the session that is starting.
 pub fn is_older_than_cutoff(last_modified: &str, cutoff: chrono::DateTime<chrono::Utc>) -> bool {
-    let _ = (last_modified, cutoff);
-    true
+    match chrono::DateTime::parse_from_rfc3339(last_modified) {
+        Ok(ts) => ts.with_timezone(&chrono::Utc) < cutoff,
+        Err(_) => true,
+    }
 }
 
 #[cfg(test)]
