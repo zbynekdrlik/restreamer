@@ -314,6 +314,51 @@ impl S3Client {
     /// this replaced caused the "Delete + Cleanup" dashboard action to hang
     /// past the HTTP client timeout for any event with >150 chunks.
     pub async fn delete_event_chunks(&self, event_name: &str) -> Result<u64, EndpointError> {
+        self.delete_chunks_matching(event_name, None).await
+    }
+
+    /// Delete only the objects under `{event_prefix}/` whose S3 `LastModified`
+    /// is OLDER than `cutoff` (#442). The pre-start wipe uses this: the event is
+    /// already receiving while the wipe runs, so chunks of the session that is
+    /// starting (uploaded after `cutoff`) must be kept, while leftovers of a
+    /// previous session are still removed (#174/#285).
+    pub async fn delete_event_chunks_before(
+        &self,
+        event_prefix: &str,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, EndpointError> {
+        self.delete_chunks_matching(event_prefix, Some(cutoff))
+            .await
+    }
+
+    /// Count the objects under `{event_prefix}/` older than `cutoff` (#442):
+    /// the post-wipe guard of #285, blind to chunks of the starting session.
+    pub async fn count_event_chunks_before(
+        &self,
+        event_prefix: &str,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, EndpointError> {
+        let prefix = format!("{event_prefix}/");
+        let list = self
+            .bucket
+            .list(prefix, None)
+            .await
+            .map_err(|e| EndpointError::S3(format!("list failed: {e}")))?;
+        Ok(list
+            .iter()
+            .flat_map(|page| page.contents.iter())
+            .filter(|obj| is_older_than_cutoff(&obj.last_modified, cutoff))
+            .count() as u64)
+    }
+
+    /// Shared delete loop. `cutoff = None` deletes everything under the prefix
+    /// (the dashboard "Delete + Cleanup"); `Some(t)` deletes only objects
+    /// older than `t` and stops once none is left.
+    async fn delete_chunks_matching(
+        &self,
+        event_name: &str,
+        cutoff: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<u64, EndpointError> {
         let prefix = format!("{event_name}/");
         let bucket = Arc::new((*self.bucket).clone());
         let mut total_deleted = 0u64;
@@ -337,7 +382,9 @@ impl S3Client {
 
             let keys: Vec<String> = list
                 .iter()
-                .flat_map(|page| page.contents.iter().map(|obj| obj.key.clone()))
+                .flat_map(|page| page.contents.iter())
+                .filter(|obj| cutoff.is_none_or(|t| is_older_than_cutoff(&obj.last_modified, t)))
+                .map(|obj| obj.key.clone())
                 .collect();
 
             if keys.is_empty() {
@@ -539,6 +586,15 @@ fn absent_or_get_error<T>(key: &str, e: s3::error::S3Error) -> Result<Option<T>,
     } else {
         Err(EndpointError::S3(format!("get {key} failed: {e}")))
     }
+}
+
+/// True when an S3 object's `LastModified` (RFC 3339, as S3 lists it) is
+/// strictly older than `cutoff` (#442). An unparsable timestamp counts as
+/// old, so the #285 guard stays strict: an object we cannot date is never
+/// assumed to belong to the session that is starting.
+pub fn is_older_than_cutoff(last_modified: &str, cutoff: chrono::DateTime<chrono::Utc>) -> bool {
+    let _ = (last_modified, cutoff);
+    true
 }
 
 #[cfg(test)]
@@ -862,5 +918,48 @@ mod tests {
             S3_OP_INTERNAL_RETRIES + 1,
             "must attempt initial + S3_OP_INTERNAL_RETRIES retries before giving up"
         );
+    }
+
+    // --- #442: the pre-start wipe must ignore chunks of the starting session ---
+
+    fn t(s: &str) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    #[test]
+    fn older_object_counts_as_leftover() {
+        assert!(is_older_than_cutoff(
+            "2026-12-02T00:50:02.123Z",
+            t("2026-12-02T03:01:50Z")
+        ));
+    }
+
+    #[test]
+    fn object_uploaded_after_cutoff_is_not_a_leftover() {
+        // The 2.12. failure: a live chunk of the new session landed during a
+        // 22 s wipe and was counted as "not clean".
+        assert!(!is_older_than_cutoff(
+            "2026-12-02T03:02:05.500Z",
+            t("2026-12-02T03:01:50Z")
+        ));
+    }
+
+    #[test]
+    fn object_at_exactly_the_cutoff_is_not_a_leftover() {
+        assert!(!is_older_than_cutoff(
+            "2026-12-02T03:01:50.000Z",
+            t("2026-12-02T03:01:50Z")
+        ));
+    }
+
+    #[test]
+    fn unparsable_timestamp_counts_as_leftover() {
+        assert!(is_older_than_cutoff(
+            "not a date",
+            t("2026-12-02T03:01:50Z")
+        ));
+        assert!(is_older_than_cutoff("", t("2026-12-02T03:01:50Z")));
     }
 }

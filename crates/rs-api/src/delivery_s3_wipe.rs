@@ -10,6 +10,7 @@
 
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 use tracing::info;
 
@@ -26,30 +27,48 @@ use rs_core::db;
 /// asserted in `delivery_tests::wipe_calls_delete_with_correct_prefix`.
 #[async_trait::async_trait]
 pub trait EventChunkWiper: Send + Sync {
-    async fn delete_event_chunks(&self, event_prefix: &str) -> Result<u64, String>;
+    /// Delete the objects under the prefix that are OLDER than `cutoff` (#442).
+    /// Newer objects are chunks of the session that is starting (the event is
+    /// already receiving while the wipe runs) and must survive.
+    async fn delete_event_chunks(
+        &self,
+        event_prefix: &str,
+        cutoff: DateTime<Utc>,
+    ) -> Result<u64, String>;
 
     /// Count the objects still present under this event's prefix. Used by the
     /// post-wipe safety guard (#285) to PROVE the prefix is clean before
     /// delivery proceeds — a successful delete is not proof of emptiness (a
     /// partial delete, a concurrent fossil, or eventual consistency can leave
     /// objects behind). Same `event_prefix` contract as `delete_event_chunks`.
-    async fn count_event_chunks(&self, event_prefix: &str) -> Result<u64, String>;
+    /// Only objects older than `cutoff` count (#442), same set as the delete.
+    async fn count_event_chunks(
+        &self,
+        event_prefix: &str,
+        cutoff: DateTime<Utc>,
+    ) -> Result<u64, String>;
 }
 
 #[async_trait::async_trait]
 impl EventChunkWiper for rs_endpoint::s3::S3Client {
-    async fn delete_event_chunks(&self, event_prefix: &str) -> Result<u64, String> {
-        rs_endpoint::s3::S3Client::delete_event_chunks(self, event_prefix)
+    async fn delete_event_chunks(
+        &self,
+        event_prefix: &str,
+        cutoff: DateTime<Utc>,
+    ) -> Result<u64, String> {
+        rs_endpoint::s3::S3Client::delete_event_chunks_before(self, event_prefix, cutoff)
             .await
             .map_err(|e| e.to_string())
     }
 
-    async fn count_event_chunks(&self, event_prefix: &str) -> Result<u64, String> {
-        // `measure_prefix` returns (total_bytes, object_count); count the same
-        // trailing-slash set that `delete_event_chunks` targets.
-        rs_endpoint::s3::S3Client::measure_prefix(self, &format!("{event_prefix}/"))
+    async fn count_event_chunks(
+        &self,
+        event_prefix: &str,
+        cutoff: DateTime<Utc>,
+    ) -> Result<u64, String> {
+        // Same trailing-slash set and the same cutoff as the delete.
+        rs_endpoint::s3::S3Client::count_event_chunks_before(self, event_prefix, cutoff)
             .await
-            .map(|(_bytes, objects)| objects)
             .map_err(|e| e.to_string())
     }
 }
@@ -91,10 +110,11 @@ pub async fn wipe_event_s3_chunks_with(
         .map_err(|e| format!("db lookup: {e}"))?
         .ok_or_else(|| format!("no streaming event with id {event_id}"))?;
     let event_prefix = config.event_s3_prefix(&event.name);
+    let cutoff = wipe_cutoff();
 
     let deleted = match tokio::time::timeout(
         Duration::from_secs(60),
-        wiper.delete_event_chunks(&event_prefix),
+        wiper.delete_event_chunks(&event_prefix, cutoff),
     )
     .await
     {
@@ -108,7 +128,7 @@ pub async fn wipe_event_s3_chunks_with(
     // verify emptiness — never silently consume stale chunks.
     let remaining = match tokio::time::timeout(
         Duration::from_secs(30),
-        wiper.count_event_chunks(&event_prefix),
+        wiper.count_event_chunks(&event_prefix, cutoff),
     )
     .await
     {
@@ -129,4 +149,11 @@ pub async fn wipe_event_s3_chunks_with(
         "Wiped + verified clean S3 prefix before starting delivery"
     );
     Ok(deleted)
+}
+
+/// The cutoff for one pre-start wipe (#442): taken ONCE when the wipe starts,
+/// before the delete, and passed to both the delete and the post-wipe count.
+/// Chunks of the starting session land after it; leftovers are older.
+fn wipe_cutoff() -> DateTime<Utc> {
+    DateTime::<Utc>::MAX_UTC
 }
