@@ -317,7 +317,10 @@ impl SourceEndWatch {
             }
             if let Some(ended_for) = tracker.ended_for(instance.id, now) {
                 if crate::source_end_auto_stop::ended_for_due(ended_for, auto.after) {
-                    if auto.stop(&self.audit_tx, &event, ended_for).await {
+                    if auto
+                        .stop(&self.audit_tx, &event, instance.id, ended_for)
+                        .await
+                    {
                         tracker.end_window();
                     }
                     return None;

@@ -100,40 +100,45 @@ impl DeliveryOrchestrator {
         ended_for_due(ended_for, self.source_end_window()).then_some(ended_for)
     }
 
-    /// Stops the delivery of `event` like the operator's Stop does
-    /// (`stop_delivery_with_reason`: #449 log capture, VPS delete with reason
-    /// [`AUTO_STOP_REASON`], row `deleted`), then clears
-    /// `delivering_activated`, tells the dashboard and writes
-    /// `delivery_auto_stopped_after_source_end` (with the configured window).
-    /// `trigger` names the caller
-    /// (`watch`, `boot`, `failed_reaper`). Returns whether it stopped: only a
-    /// [`StopOutcome::Stopped`] clears the flag, tells the dashboard and
-    /// writes the row. A stop already in flight, or no instance, claims
-    /// nothing.
+    /// Stops delivery instance `instance_id` of `event` like the operator's
+    /// Stop does (`stop_instance`: #449 log capture, VPS delete with reason
+    /// [`AUTO_STOP_REASON`], row `deleted`), clears `delivering_activated`
+    /// and tells the dashboard (not when a newer or live instance of the
+    /// event exists: an operator who started again meanwhile owns the flag),
+    /// and writes `delivery_auto_stopped_after_source_end` (with the
+    /// configured window). `trigger` names the caller (`watch`, `boot`,
+    /// `failed_reaper`). Only the instance whose window ran out is stopped,
+    /// never a newer one the operator started after the verdict (#446 fourth
+    /// review). Returns whether it stopped: only a [`StopOutcome::Stopped`]
+    /// clears the flag, tells the dashboard and writes the row. A stop
+    /// already in flight, or no instance, claims nothing.
     pub async fn stop_after_source_end(
         &self,
         audit_tx: Option<&mpsc::Sender<AuditRow>>,
         ws_tx: Option<&broadcast::Sender<WsEvent>>,
         event: &StreamingEvent,
+        instance_id: i64,
         ended_for: Duration,
         trigger: &str,
     ) -> bool {
         let after = self.source_end_window();
         warn!(
             event = event.id,
+            instance_id,
             ended_for_secs = ended_for.as_secs(),
             trigger,
             "source end: OBS stopped on purpose and nothing came back, stopping the \
              delivery (#446)"
         );
         match self
-            .stop_delivery_with_reason(event.id, AUTO_STOP_REASON)
+            .stop_instance(event.id, instance_id, AUTO_STOP_REASON)
             .await
         {
             Ok(StopOutcome::Stopped) => {}
             Ok(outcome) => {
                 info!(
                     event = event.id,
+                    instance_id,
                     trigger,
                     ?outcome,
                     "source end: the auto-stop stopped nothing, claiming nothing"
@@ -143,26 +148,28 @@ impl DeliveryOrchestrator {
             Err(e) => {
                 error!(
                     event = event.id,
-                    trigger, "source end: auto-stop of the delivery failed: {e}"
+                    instance_id, trigger, "source end: auto-stop of the delivery failed: {e}"
                 );
                 return false;
             }
         }
-        if let Err(e) = db::set_delivering_activated(self.pool(), event.id, false).await {
-            error!(
-                event = event.id,
-                "source end: clearing delivering_activated failed: {e}"
-            );
-            return false;
-        }
-        if let Some(ws) = ws_tx {
-            let _ = ws.send(WsEvent::StreamingEvent {
-                action: "delivering_deactivated".to_string(),
-                name: None,
-                receiving: event.receiving_activated,
-                delivering: false,
-            });
-        }
+        // The VPS is gone: from here on the stop is claimed whatever the flag
+        // does. The flag is read again AFTER the teardown (~25 s): an operator
+        // Start meanwhile created a newer instance and keeps it.
+        let delivering_cleared = match db::get_streaming_event_by_id(self.pool(), event.id).await {
+            Ok(Some(now)) => {
+                self.clear_delivering_if_no_live_instance(event.id, instance_id, &now, ws_tx)
+                    .await
+            }
+            Ok(None) => false,
+            Err(e) => {
+                error!(
+                    event = event.id,
+                    "source end: reading the event after the auto-stop failed: {e}"
+                );
+                false
+            }
+        };
         if let Some(tx) = audit_tx {
             rs_core::audit::record(
                 tx,
@@ -170,13 +177,14 @@ impl DeliveryOrchestrator {
                     severity: Severity::Warn,
                     source: Source::Delivery,
                     event_id: Some(event.id),
-                    instance_id: None,
+                    instance_id: Some(instance_id),
                     endpoint: None,
                     action: Action::DeliveryAutoStoppedAfterSourceEnd,
                     detail: serde_json::json!({
                         "after_secs": after.as_secs(),
                         "ended_for_secs": ended_for.as_secs(),
                         "trigger": trigger,
+                        "delivering_cleared": delivering_cleared,
                     }),
                     ts_override: None,
                 },
@@ -194,6 +202,7 @@ impl AutoStop {
         &self,
         audit_tx: &mpsc::Sender<AuditRow>,
         event: &StreamingEvent,
+        instance_id: i64,
         ended_for: Duration,
     ) -> bool {
         info!(
@@ -202,7 +211,14 @@ impl AutoStop {
             "source end: the auto-stop window ran out"
         );
         self.orch
-            .stop_after_source_end(Some(audit_tx), Some(&self.ws_tx), event, ended_for, "watch")
+            .stop_after_source_end(
+                Some(audit_tx),
+                Some(&self.ws_tx),
+                event,
+                instance_id,
+                ended_for,
+                "watch",
+            )
             .await
     }
 }

@@ -175,6 +175,7 @@ impl DeliveryOrchestrator {
                                 self.audit_tx(),
                                 ws_tx,
                                 &event,
+                                inst.id,
                                 ended_for,
                                 "failed_reaper",
                             )

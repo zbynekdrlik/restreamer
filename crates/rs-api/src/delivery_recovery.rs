@@ -135,7 +135,14 @@ impl DeliveryOrchestrator {
             let ws = ws_tx.clone();
             self.stops().spawn(async move {
                 let stopped = orch
-                    .stop_after_source_end(orch.audit_tx(), Some(&ws), &event, ended_for, "boot")
+                    .stop_after_source_end(
+                        orch.audit_tx(),
+                        Some(&ws),
+                        &event,
+                        instance_id,
+                        ended_for,
+                        "boot",
+                    )
                     .await;
                 info!(
                     event_id,

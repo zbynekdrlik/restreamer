@@ -260,3 +260,56 @@ async fn claim_delivery_instance_status_is_compare_and_set() {
         "a second claim of the same row must lose"
     );
 }
+
+/// #446 fourth review: the stop mark overwrites any status but `deleted`.
+#[tokio::test]
+async fn mark_delivery_instance_stopping_skips_only_a_deleted_row() {
+    let pool = setup().await;
+    let id = create_delivery_instance(
+        &pool,
+        1,
+        "rs-delivery-evt1",
+        "127.0.0.1",
+        "cpx22",
+        None,
+        "t",
+    )
+    .await
+    .unwrap();
+    for from in [
+        "creating",
+        "booting",
+        "initializing",
+        "delivering",
+        "failed",
+        "stopping",
+    ] {
+        update_delivery_instance_status(&pool, id, from)
+            .await
+            .unwrap();
+        assert!(
+            mark_delivery_instance_stopping(&pool, id).await.unwrap(),
+            "{from}: not marked"
+        );
+        assert_eq!(
+            get_delivery_instance(&pool, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "stopping"
+        );
+    }
+    update_delivery_instance_status(&pool, id, "deleted")
+        .await
+        .unwrap();
+    assert!(!mark_delivery_instance_stopping(&pool, id).await.unwrap());
+    assert_eq!(
+        get_delivery_instance(&pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "deleted"
+    );
+}

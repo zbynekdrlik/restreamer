@@ -331,6 +331,21 @@ pub async fn update_delivery_instance_status(
     Ok(())
 }
 
+/// Mark the instance `stopping` unless it is already `deleted` (#446 fourth
+/// review). Returns whether the row was marked; `false` means another path
+/// (the failed reaper's claim, Start's stale-row cleanup) deleted it first.
+/// Any other status is overwritten: the spawn path and the health monitor
+/// rewrite the status on their own, and a stop must never lose to them.
+pub async fn mark_delivery_instance_stopping(pool: &SqlitePool, id: i64) -> Result<bool> {
+    let done = sqlx::query(
+        "UPDATE delivery_instances SET status = 'stopping' WHERE id = ?1 AND status != 'deleted'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
 /// Compare-and-set the instance status (#446): writes `to` only while the row
 /// is still `from`. Returns whether this caller won the row; `false` means
 /// another path (Start, Stop, a concurrent sweep) changed it first.

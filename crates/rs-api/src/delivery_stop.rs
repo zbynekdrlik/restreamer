@@ -37,7 +37,7 @@ pub enum StopOutcome {
     /// This call tore the instance down (log capture, VPS delete, row `deleted`).
     Stopped,
     /// Another stop of the same instance is in flight in this process (or
-    /// the row changed under this one): nothing was done.
+    /// another path deleted the row under this one): nothing was done.
     AlreadyStopping,
     /// The event has no instance left to stop.
     NoInstance,
@@ -168,24 +168,29 @@ impl DeliveryOrchestrator {
                 return Ok(StopOutcome::NoInstance);
             }
         };
+        // Abort any running poll_and_init background task for this instance
+        // first: it rewrites the status on its own and must not overwrite the
+        // `stopping` mark below.
+        if let Some(handle) = self.poll_handles().lock().await.remove(&instance.id) {
+            handle.abort();
+            info!(
+                instance_id = instance.id,
+                "Aborted poll_and_init background task"
+            );
+        }
         // The `stopping` mark: if this stop dies, the row says a teardown was
-        // started and boot / the failed sweep finish it. Compare-and-set from
-        // the status read above, so a failed-reaper claim (`failed ->
-        // deleted`) or a Start that took the row is never overwritten.
-        if !db::claim_delivery_instance_status(
-            self.pool(),
-            instance.id,
-            &instance.status,
-            "stopping",
-        )
-        .await?
-        {
+        // started and boot / the failed sweep finish it. Any status but
+        // `deleted` is overwritten (#446 fourth review): the spawn path and
+        // the health monitor write the status unconditionally, and a CAS from
+        // the status read above lost to them, so an operator Stop deleted
+        // nothing. A `deleted` row belongs to the failed reaper's claim or
+        // Start's stale-row cleanup, which delete the VPS themselves.
+        if !db::mark_delivery_instance_stopping(self.pool(), instance.id).await? {
             info!(
                 event_id,
                 instance_id,
                 reason,
-                status = %instance.status,
-                "stop_delivery: the row changed under the stop, another path owns it"
+                "stop_delivery: the row was deleted under the stop, another path owns it"
             );
             return Ok(StopOutcome::AlreadyStopping);
         }
@@ -196,15 +201,6 @@ impl DeliveryOrchestrator {
             from = %instance.status,
             "stop_delivery: tearing the instance down"
         );
-
-        // Abort any running poll_and_init background task for this instance
-        if let Some(handle) = self.poll_handles().lock().await.remove(&instance.id) {
-            handle.abort();
-            info!(
-                instance_id = instance.id,
-                "Aborted poll_and_init background task"
-            );
-        }
 
         // Clear cached endpoint configs for this event
         self.forget_endpoint_fast_cache(event_id).await;

@@ -293,6 +293,7 @@ async fn an_auto_stop_that_finds_a_stop_in_flight_claims_nothing() {
             Some(&audit_tx),
             None,
             &event,
+            r.instance_id,
             Duration::from_secs(40 * 60),
             "watch",
         )
@@ -327,6 +328,7 @@ async fn an_auto_stop_without_an_instance_claims_nothing() {
             Some(&audit_tx),
             None,
             &event,
+            r.instance_id,
             Duration::from_secs(40 * 60),
             "boot",
         )
@@ -405,6 +407,7 @@ async fn an_auto_stop_keeps_the_flag_of_a_newer_instance_started_meanwhile() {
             Some(&audit_tx),
             None,
             &event,
+            r.instance_id,
             Duration::from_secs(40 * 60),
             "watch",
         )
@@ -448,6 +451,71 @@ async fn an_auto_stop_keeps_the_flag_of_a_newer_instance_started_meanwhile() {
     assert!(
         delivering(&r).await,
         "the auto-stop of the old instance cleared the flag of the new delivery"
+    );
+    r.mock.verify().await;
+}
+
+/// #446 fourth review: the verdict (boot, failed reaper, watch) names the
+/// instance whose window ran out. A newer instance the operator started
+/// after the verdict is never the one stopped: the old one is torn down, the
+/// new VPS and the flag stay.
+#[tokio::test]
+async fn an_auto_stop_stops_only_the_instance_whose_window_ran_out() {
+    let r = rig("failed", Duration::ZERO, 1).await;
+    let newer = db::create_delivery_instance(
+        &r.pool,
+        HETZNER_ID + 1,
+        "rs-delivery-evt9396",
+        "127.0.0.2",
+        "cpx42",
+        Some(r.event_id),
+        "vps-token-2",
+    )
+    .await
+    .unwrap();
+    db::update_delivery_instance_status(&r.pool, newer, "delivering")
+        .await
+        .unwrap();
+    let event = db::get_streaming_event_by_id(&r.pool, r.event_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let stopped = r
+        .orch
+        .stop_after_source_end(
+            None,
+            None,
+            &event,
+            r.instance_id,
+            Duration::from_secs(40 * 60),
+            "failed_reaper",
+        )
+        .await;
+
+    assert!(stopped);
+    assert_eq!(status(&r).await, "deleted");
+    let newer_row = db::get_delivery_instance(&r.pool, newer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        newer_row.status, "delivering",
+        "the new delivery was stopped"
+    );
+    let newer_deleted = r
+        .mock
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|q| {
+            q.method.as_str() == "DELETE" && q.url.path() == format!("/servers/{}", HETZNER_ID + 1)
+        });
+    assert!(!newer_deleted, "the VPS of the new delivery was deleted");
+    assert!(
+        delivering(&r).await,
+        "the flag of the new delivery was cleared"
     );
     r.mock.verify().await;
 }
