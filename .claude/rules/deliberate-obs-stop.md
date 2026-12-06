@@ -130,6 +130,28 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
   - a younger one is re-armed, and the watch reads the row back once per
     instance (`Tracker::seed`, `ended_carry`) and keeps counting from the
     persisted time, not from the boot.
+- **Fifth review (#446):**
+  - The stop row and the `source_resumed` row are DECISION rows: written with
+    `rs_core::audit::record_awaited` (waits for channel room), never
+    `record`, which drops Info rows when the 1024 channel is full. A lost
+    resume made a later boot stop a wanted delivery. Both stay on the channel
+    (not a direct DB insert) so the resume always lands after the stop it
+    closes. A failed resume write is retried next tick.
+  - **Upgrade while OBS is already stopped:** the watch's seed of an instance
+    (no publisher now, none seen for it) adopts a stop row of the older
+    release (`db::audit::last_untracked_deliberate_stop`, still the newest
+    stop/resume row): `source_end_auto_stop::adopt_untracked_stop` writes a
+    new-shape row now (`adopted_from_ts`) and the window starts NOW, never
+    from the old row's time (the deploy restart itself drops the publisher
+    for seconds). A publisher seen first (`resume_noted`) never adopts it.
+  - The watch ends the window on ANY stop outcome (`Stopped`,
+    `AlreadyStopping`: the stop in flight owns the teardown, `NoInstance`);
+    only a failed stop is retried (`stop_after_source_end_outcome`).
+  - `source_end_window_over` is `None` while the ingest publisher is
+    connected (`DeliveryOrchestrator::publisher_connected`, wired by
+    `AppState` via `set_inpoint`): boot and the failed reaper re-arm, the
+    watch records the resume.
+  - Tests: `source_end_review_tests.rs`.
 - **Stops are deduplicated in memory, never by a persistent claim**
   (`delivery_stop.rs`, third review). `StopTracker` holds the instances whose
   stop is in flight in this process (an `InFlight` guard leaves the set on
