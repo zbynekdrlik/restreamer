@@ -550,6 +550,7 @@ mod tests {
         ("client_uuid", false),
         ("delivery.delivery_delay_secs", false),
         ("delivery.long_stream_warn_secs", false),
+        ("delivery.source_end_auto_stop_secs", false),
         ("delivery.orphan_delete_grace_secs", false),
         ("delivery.orphan_detect_grace_secs", false),
         ("delivery.orphan_sweep_interval_secs", false),

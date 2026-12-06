@@ -243,6 +243,7 @@ async fn rig(obs: Option<ObsState>) -> Rig {
         obs: Arc::new(RwLock::new(obs.map(|s| Arc::new(ObsClient::with_state(s))))),
         audit_tx,
         vps_port: vps.address().port(),
+        auto_stop: None,
     };
     Rig {
         watch,

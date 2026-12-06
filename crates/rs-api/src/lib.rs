@@ -79,6 +79,7 @@ mod router_start_stream_skew_gate_tests;
 mod router_tests;
 pub mod s3_handlers;
 pub mod source_end;
+pub mod source_end_auto_stop;
 pub mod state;
 pub mod status_summary;
 pub mod stream_handlers;
@@ -209,6 +210,7 @@ pub async fn serve(
                 obs: Arc::clone(&state.obs_client),
                 audit_tx: state.audit_tx.clone(),
                 vps_port: 8000,
+                auto_stop: None,
             }
             .run(),
         );

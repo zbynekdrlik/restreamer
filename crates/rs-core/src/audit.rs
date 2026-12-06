@@ -126,6 +126,12 @@ pub enum Action {
     /// monitor restarted), so normal monitoring resumes. Severity::Warn.
     /// Detail: `{hetzner_id, last_health_at, secs_without_health}`.
     FailedDeliveryRearmed,
+    /// Host-side (#446, owner decision 6.12.2026): the operator stopped the
+    /// program in OBS (#408 deliberate stop) and no publisher came back within
+    /// `delivery.source_end_auto_stop_secs` (default 30 min), so restreamer
+    /// stopped the delivery itself (normal stop path). Severity::Warn.
+    /// Detail: `{after_secs, ended_for_secs}`. A standalone Discord heads-up.
+    DeliveryAutoStoppedAfterSourceEnd,
     DeliveryInitSent,
     DeliveryInitResponse,
     EndpointStarted,

@@ -133,6 +133,9 @@ pub struct SourceEndWatch {
     pub audit_tx: tokio::sync::mpsc::Sender<AuditRow>,
     /// rs-delivery's port (8000); tests point it at a mock VPS.
     pub vps_port: u16,
+    /// #446: stop the delivery after a deliberate stop that lasted
+    /// `AutoStop::after`; `None` never does.
+    pub auto_stop: Option<crate::source_end_auto_stop::AutoStop>,
 }
 
 impl SourceEndWatch {

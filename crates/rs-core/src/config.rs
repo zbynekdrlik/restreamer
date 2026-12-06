@@ -659,6 +659,14 @@ pub struct DeliveryConfig {
     /// CONFIG_INVENTORY.
     #[serde(default = "default_youtube_backup_ingest")]
     pub youtube_backup_ingest: bool,
+    /// #446 (owner decision 6.12.2026): after a deliberate OBS stop (#408,
+    /// `source_stopped_deliberately`), when no publisher comes back within
+    /// this many seconds, restreamer stops the delivery itself (normal stop
+    /// path: log capture, VPS delete, `delivering_activated` cleared). Default
+    /// 1800 s (30 min). `0` disables it. Not a credential (a duration):
+    /// `readable` in CONFIG_INVENTORY.
+    #[serde(default = "default_source_end_auto_stop_secs")]
+    pub source_end_auto_stop_secs: u64,
 }
 
 fn default_delivery_delay_secs() -> u64 {
@@ -685,6 +693,10 @@ fn default_youtube_backup_ingest() -> bool {
     true
 }
 
+fn default_source_end_auto_stop_secs() -> u64 {
+    1800
+}
+
 impl Default for DeliveryConfig {
     fn default() -> Self {
         Self {
@@ -694,6 +706,7 @@ impl Default for DeliveryConfig {
             orphan_delete_grace_secs: default_orphan_delete_grace_secs(),
             long_stream_warn_secs: default_long_stream_warn_secs(),
             youtube_backup_ingest: default_youtube_backup_ingest(),
+            source_end_auto_stop_secs: default_source_end_auto_stop_secs(),
         }
     }
 }
