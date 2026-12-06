@@ -1,6 +1,7 @@
 pub mod access;
 #[cfg(test)]
 mod access_tests;
+pub mod acme;
 pub mod audit_handlers;
 pub mod av_gate;
 pub mod av_gate_driver;
@@ -229,8 +230,17 @@ pub async fn serve(
         app
     };
 
+    // #448: the dashboard's own HTTPS for its public name (ACME, DNS-01),
+    // on the same router. It replaces the static-file listener below; plain
+    // http on api.port stays the emergency path either way.
+    let config_dir = rs_core::config::Config::default_path()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    let _https = acme::start(&state.config.api, &config_dir, app.clone(), &state.tls);
+
     // Spawn HTTPS listener if TLS enabled and cert/key files exist
-    if state.config.api.tls {
+    if state.config.api.tls && !state.config.api.acme.enabled {
         let cert_path = resolve_tls_path(&state.config.api.tls_cert);
         let key_path = resolve_tls_path(&state.config.api.tls_key);
 

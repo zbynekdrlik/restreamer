@@ -102,6 +102,9 @@ pub struct AppState {
     /// Control rooms (#388): the box-hosted Chrome and the account mapping.
     /// Chrome starts only when a room is first opened.
     pub control_rooms: Arc<crate::control_room::ControlRooms>,
+    /// The dashboard's own HTTPS certificate state (#448): written by the
+    /// ACME renewal task, read by `get_status`.
+    pub tls: Arc<crate::acme::TlsState>,
 }
 
 impl AppState {
@@ -162,6 +165,7 @@ impl AppState {
             control_rooms: Arc::new(crate::control_room::ControlRooms::new(
                 &rs_core::paths::data_dir(),
             )),
+            tls: Arc::new(crate::acme::TlsState::default()),
         }
     }
 

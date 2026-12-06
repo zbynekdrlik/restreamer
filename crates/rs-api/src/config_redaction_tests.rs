@@ -45,14 +45,15 @@ const SECRET_MARKERS: &[&str] = &[
 ];
 
 /// Dotted paths that match a marker but are NOT credentials and must stay
-/// readable: a Hetzner SSH key *name*, TLS *file paths*, and the *path* of the
-/// av-gate token file (#357: the token lives in that file, never in the
-/// config).
+/// readable: a Hetzner SSH key *name*, TLS *file paths*, and the *paths* of
+/// the av-gate token file (#357) and the ACME Cloudflare token file (#448):
+/// those tokens live in their files, never in the config.
 const READABLE_PATHS: &[&str] = &[
     "hetzner.ssh_key_name",
     "hetzner.extra_ssh_key_names",
     "api.tls_cert",
     "api.tls_key",
+    "api.acme.token_file",
     "av_gate.api_token_file",
 ];
 
@@ -214,6 +215,8 @@ async fn public_config_get_keeps_names_paths_and_ids_readable() {
     // TLS file *paths*, not inline material.
     assert_eq!(json["api"]["tls_cert"], "cert.pem");
     assert_eq!(json["api"]["tls_key"], "key.pem");
+    // #448: the ACME token file's *path*; the token itself is never config.
+    assert_eq!(json["api"]["acme"]["token_file"], "acme-cloudflare-token");
     // CI reads client_uuid off this endpoint (ci.yml Hetzner orphan cleanup).
     assert_eq!(json["client_uuid"], "test-uuid-00000000");
     assert_eq!(json["s3"]["bucket"], "test-bucket");

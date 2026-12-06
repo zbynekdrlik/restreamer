@@ -422,6 +422,71 @@ pub struct ApiConfig {
     /// Origin-aware access control (#70 / #273 / #337 / #339).
     #[serde(default)]
     pub access: AccessConfig,
+    /// The dashboard's own HTTPS on `https_port` with a Let's Encrypt
+    /// certificate by DNS-01 (#448). Off by default.
+    #[serde(default)]
+    pub acme: AcmeConfig,
+}
+
+/// The ACME (Let's Encrypt, DNS-01 via Cloudflare) certificate of the
+/// dashboard's public name (#448, ported from fohmixer#17).
+///
+/// The Cloudflare API token is NEVER in the config: `token_file` is the PATH of
+/// the file holding it (mode 600). Relative paths resolve against the config
+/// directory (`~/.config/restreamer` on Linux).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcmeConfig {
+    /// Serve HTTPS on `api.https_port` with an ACME certificate. When the
+    /// token file is missing the feature stays off (one warning).
+    #[serde(default)]
+    pub enabled: bool,
+    /// The name the certificate is for (e.g. `streamsnv.newlevel.media`).
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// Where `cert.pem`, `key.pem` and the ACME account are stored.
+    #[serde(default = "default_acme_cert_dir")]
+    pub cert_dir: String,
+    /// The file holding the Cloudflare API token (Zone > DNS > Edit).
+    #[serde(default = "default_acme_token_file")]
+    pub token_file: String,
+    /// The ACME directory URL (Let's Encrypt production by default).
+    #[serde(default = "default_acme_directory")]
+    pub directory: String,
+    /// The ACME account's contact e-mail (optional).
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Seconds between writing the TXT record and answering the challenge.
+    #[serde(default = "default_acme_propagation_s")]
+    pub propagation_s: u64,
+}
+
+fn default_acme_cert_dir() -> String {
+    "acme".to_string()
+}
+fn default_acme_token_file() -> String {
+    "acme-cloudflare-token".to_string()
+}
+/// Let's Encrypt production.
+pub const LETS_ENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
+fn default_acme_directory() -> String {
+    LETS_ENCRYPT_DIRECTORY.to_string()
+}
+fn default_acme_propagation_s() -> u64 {
+    20
+}
+
+impl Default for AcmeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hostname: None,
+            cert_dir: default_acme_cert_dir(),
+            token_file: default_acme_token_file(),
+            directory: default_acme_directory(),
+            email: None,
+            propagation_s: default_acme_propagation_s(),
+        }
+    }
 }
 
 /// Cloudflare Access (Zero Trust) verification settings.
@@ -540,6 +605,7 @@ impl Default for ApiConfig {
             tls_key: default_tls_key(),
             https_domain: None,
             access: AccessConfig::default(),
+            acme: AcmeConfig::default(),
         }
     }
 }

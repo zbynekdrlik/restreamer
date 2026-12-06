@@ -116,6 +116,7 @@ pub async fn get_status(State(state): State<AppState>) -> Result<Json<ServiceSta
             .vps_orphan_count
             .load(std::sync::atomic::Ordering::Relaxed),
         long_stream_warning,
+        tls: state.tls.snapshot(),
     }))
 }
 
