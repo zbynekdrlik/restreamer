@@ -531,9 +531,11 @@ pub const AWAITED_AUDIT_BUDGET: std::time::Duration = std::time::Duration::from_
 pub async fn record_awaited_within(
     tx: &mpsc::Sender<AuditRow>,
     row: AuditRow,
-    _budget: std::time::Duration,
+    budget: std::time::Duration,
 ) -> Result<(), String> {
-    tx.send(row).await.map_err(|e| e.to_string())
+    tx.send_timeout(row, budget)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// #367: `detail.stage` of an A/V invariant row written by the ingest chunker.
