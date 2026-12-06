@@ -514,6 +514,18 @@ pub fn record(tx: &mpsc::Sender<AuditRow>, row: AuditRow) {
     }
 }
 
+/// Push an audit row the system later DECIDES on (#446: the deliberate stop
+/// and the resume rows the auto-stop reads back after a restart). Never
+/// dropped under pressure, whatever its severity: waits for room in the
+/// writer channel and keeps the channel's order with every row before it.
+/// `Err` only when the writer is gone (shutdown); the caller logs it.
+pub async fn record_awaited(
+    tx: &mpsc::Sender<AuditRow>,
+    row: AuditRow,
+) -> Result<(), mpsc::error::SendError<AuditRow>> {
+    tx.send(row).await
+}
+
 /// #367: `detail.stage` of an A/V invariant row written by the ingest chunker.
 pub const AV_STAGE_INGEST: &str = "ingest";
 /// #367: `detail.stage` of an A/V invariant row written by a VPS pusher. The
@@ -732,6 +744,34 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 1, "second Info row should have been dropped");
+    }
+
+    /// #446: an Info row the auto-stop decides on waits for room instead.
+    #[tokio::test]
+    async fn record_awaited_keeps_info_on_full_channel() {
+        let (tx, mut rx) = mpsc::channel::<AuditRow>(1);
+        let row = |action| AuditRow {
+            severity: Severity::Info,
+            source: Source::Delivery,
+            event_id: None,
+            instance_id: None,
+            endpoint: None,
+            action,
+            detail: serde_json::json!({}),
+            ts_override: None,
+        };
+        record(&tx, row(Action::RestreamerStarted));
+        let (sent, first) =
+            tokio::join!(record_awaited(&tx, row(Action::SourceResumed)), rx.recv());
+        assert!(sent.is_ok());
+        assert_eq!(first.unwrap().action, Action::RestreamerStarted);
+        assert_eq!(rx.recv().await.unwrap().action, Action::SourceResumed);
+        drop(rx);
+        assert!(
+            record_awaited(&tx, row(Action::SourceResumed))
+                .await
+                .is_err()
+        );
     }
 
     #[test]

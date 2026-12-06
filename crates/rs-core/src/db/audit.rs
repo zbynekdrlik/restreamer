@@ -281,6 +281,41 @@ pub async fn last_deliberate_source_end(
     }))
 }
 
+/// #446 fifth review: the newest `source_stopped_deliberately` row of one
+/// delivery instance written by a release before the resume record (no
+/// `"resume_tracked": true`), unless a `source_resumed` or a newer stop row
+/// of the instance comes after it. [`last_deliberate_source_end`] ignores
+/// such a row; the source-end watch adopts it while no publisher is back.
+pub async fn last_untracked_deliberate_stop(
+    pool: &SqlitePool,
+    event_id: i64,
+    instance_id: i64,
+) -> Result<Option<DeliberateSourceEnd>> {
+    let row = sqlx::query(
+        "SELECT ts, action, detail FROM audit_log
+         WHERE event_id = ?1 AND instance_id = ?2
+           AND action IN ('source_resumed', 'source_stopped_deliberately')
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(event_id)
+    .bind(instance_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|r| {
+        if r.get::<String, _>("action") != "source_stopped_deliberately" {
+            return None;
+        }
+        let detail: serde_json::Value = serde_json::from_str(&r.get::<String, _>("detail")).ok()?;
+        if detail["resume_tracked"] == serde_json::Value::Bool(true) {
+            return None;
+        }
+        Some(DeliberateSourceEnd {
+            ts: r.get("ts"),
+            ended_at_chunk_id: detail["ended_at_chunk_id"].as_i64()?,
+        })
+    }))
+}
+
 pub async fn rotate(pool: &SqlitePool, keep_days: i64) -> Result<i64> {
     let res = sqlx::query("DELETE FROM audit_log WHERE ts < datetime('now', ?1)")
         .bind(format!("-{keep_days} days"))
