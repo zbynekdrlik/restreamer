@@ -301,14 +301,12 @@ async fn a_longer_s3_log_beats_the_http_ring() {
     // Newest-first, as /api/logs answers.
     Mock::given(method("GET"))
         .and(path("/api/logs"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "entries": [
-                    {"level": "INFO", "target": "rs_delivery", "message": "tail"},
-                    {"level": "INFO", "target": "rs_delivery", "message": "head"},
-                ]
-            })),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [
+                {"level": "INFO", "target": "rs_delivery", "message": "tail"},
+                {"level": "INFO", "target": "rs_delivery", "message": "head"},
+            ]
+        })))
         .mount(&mock)
         .await;
     let full = "head\nincident window line 1\nincident window line 2\ntail";
@@ -345,11 +343,9 @@ async fn an_s3_error_after_an_http_log_keeps_the_s3_object() {
     let mock = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/api/logs"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "entries": [{"level": "INFO", "target": "rs_delivery", "message": "ring"}]
-            })),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "entries": [{"level": "INFO", "target": "rs_delivery", "message": "ring"}]
+        })))
         .mount(&mock)
         .await;
     Mock::given(method("GET"))
