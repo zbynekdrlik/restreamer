@@ -247,23 +247,28 @@ impl MirrorBackoff {
 
 /// The audit row of a backup push death. Its own action, so neither the
 /// outage notifier nor the CI death gates count it as an endpoint death.
+/// #449: `chunk` names the chunk the backup was pushing and its wire span,
+/// like the primary's `endpoint_rtmp_push_died`.
 fn backup_died_row(
     alias: &str,
     error: &str,
     backoff_ms: u64,
     reconnect_count: u32,
+    chunk: crate::endpoint_audit::DeathChunk,
 ) -> RingRowParts {
+    let mut detail = serde_json::json!({
+        "ingest": "youtube_backup",
+        "error": error,
+        "backoff_ms": backoff_ms,
+        "reconnect_count": reconnect_count,
+    });
+    chunk.insert_into(&mut detail);
     RingRowParts {
         severity: rs_core::audit::Severity::Warn,
         source: rs_core::audit::Source::Vps,
         endpoint: Some(alias.to_string()),
         action: rs_core::audit::Action::EndpointBackupPushDied,
-        detail: serde_json::json!({
-            "ingest": "youtube_backup",
-            "error": error,
-            "backoff_ms": backoff_ms,
-            "reconnect_count": reconnect_count,
-        }),
+        detail,
     }
 }
 
@@ -310,6 +315,11 @@ async fn run_mirror<P: Pushable>(
             Ok(Err(e)) => e,
             Err(_elapsed) => PushError::Timeout,
         };
+        // #449: read the span the dead push sent BEFORE close().
+        let chunk = crate::endpoint_audit::DeathChunk {
+            chunk_id,
+            wire_span: pusher.attempt_wire_span(),
+        };
         pusher.close().await;
         let Some(delay_ms) = backoff.on_error(&err, Instant::now()) else {
             break;
@@ -324,7 +334,13 @@ async fn run_mirror<P: Pushable>(
             "backup ingest push died; the primary is unaffected (#368)"
         );
         if let Some(ring) = &audit_ring {
-            ring.push_parts(backup_died_row(&alias, &error, delay_ms, reconnect_count));
+            ring.push_parts(backup_died_row(
+                &alias,
+                &error,
+                delay_ms,
+                reconnect_count,
+                chunk,
+            ));
         }
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
@@ -654,6 +670,10 @@ impl<P: Pushable + Send> Pushable for TeePusher<P> {
 
     fn last_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
         self.primary.last_wire_span()
+    }
+
+    fn attempt_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
+        self.primary.attempt_wire_span()
     }
 
     fn label_chunk(&mut self, chunk_id: i64) {

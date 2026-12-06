@@ -503,6 +503,7 @@ fn the_backup_death_row_is_its_own_action() {
         "upstream closed connection mid-stream: x",
         3_000,
         2,
+        crate::endpoint_audit::DeathChunk::default(),
     );
     assert_eq!(row.action, Action::EndpointBackupPushDied);
     assert_eq!(row.severity, rs_core::audit::Severity::Warn);

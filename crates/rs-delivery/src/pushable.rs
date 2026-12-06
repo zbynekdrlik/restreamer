@@ -106,6 +106,10 @@ impl Pushable for RtmpPusher {
         RtmpPusher::last_wire_span(self)
     }
 
+    fn attempt_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
+        RtmpPusher::attempt_wire_span(self)
+    }
+
     fn begin_new_mapping(&mut self) {
         RtmpPusher::begin_new_mapping(self)
     }
