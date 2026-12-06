@@ -345,3 +345,109 @@ async fn an_auto_stop_without_an_instance_claims_nothing() {
     );
     r.mock.verify().await;
 }
+
+/// #446 fourth review: the spawn path rewrites the row status on its own
+/// (`creating -> booting -> initializing -> delivering`, unconditional
+/// writes) and the health monitor writes `failed`. A Stop whose row status
+/// changed between its read and its `stopping` mark used to return
+/// `AlreadyStopping` and do nothing: the operator's Stop then cleared the
+/// flag while the VPS billed on with a live row no sweep ever reaps. A stop
+/// of a row that is not `deleted` always tears it down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_while_the_spawn_rewrites_the_status_still_deletes_the_vps() {
+    let r = rig("booting", Duration::ZERO, 1).await;
+    let pool = r.pool.clone();
+    let instance_id = r.instance_id;
+    let spawn_path = tokio::spawn(async move {
+        loop {
+            for s in ["booting", "initializing"] {
+                db::update_delivery_instance_status(&pool, instance_id, s)
+                    .await
+                    .unwrap();
+                tokio::task::yield_now().await;
+            }
+        }
+    });
+
+    let mut outcomes = Vec::new();
+    for _ in 0..20 {
+        let outcome = r.orch.stop_delivery(r.event_id).await.unwrap();
+        outcomes.push(outcome);
+        if outcome == StopOutcome::Stopped {
+            break;
+        }
+    }
+    spawn_path.abort();
+
+    assert_eq!(
+        outcomes.first(),
+        Some(&StopOutcome::Stopped),
+        "a Stop lost to a status write of the spawn path: {outcomes:?}"
+    );
+    r.mock.verify().await;
+}
+
+/// #446 fourth review: the operator starts again while an auto-stop is held
+/// in the log capture of the old instance (Start takes the `stopping` row as
+/// stale and creates a new instance). The auto-stop must not clear the
+/// delivering flag of the operator's new delivery.
+#[tokio::test]
+async fn an_auto_stop_keeps_the_flag_of_a_newer_instance_started_meanwhile() {
+    let r = rig("delivering", HOLD, 1).await;
+    let event = db::get_streaming_event_by_id(&r.pool, r.event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let orch = Arc::clone(&r.orch);
+    let (audit_tx, _auto_rx) = mpsc::channel(16);
+    let auto = tokio::spawn(async move {
+        orch.stop_after_source_end(
+            Some(&audit_tx),
+            None,
+            &event,
+            Duration::from_secs(40 * 60),
+            "watch",
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !r
+            .mock
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .any(|q| q.url.path() == "/api/logs")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the auto-stop never reached the log capture");
+    let newer = db::create_delivery_instance(
+        &r.pool,
+        HETZNER_ID + 1,
+        "rs-delivery-evt9396",
+        "127.0.0.2",
+        "cpx42",
+        Some(r.event_id),
+        "vps-token-2",
+    )
+    .await
+    .unwrap();
+    db::update_delivery_instance_status(&r.pool, newer, "delivering")
+        .await
+        .unwrap();
+
+    assert!(
+        auto.await.unwrap(),
+        "the auto-stop did not stop the old one"
+    );
+
+    assert_eq!(status(&r).await, "deleted");
+    assert!(
+        delivering(&r).await,
+        "the auto-stop of the old instance cleared the flag of the new delivery"
+    );
+    r.mock.verify().await;
+}
