@@ -333,6 +333,8 @@ mod close_on_error {
         attempt_span: Option<rs_rtmp_push::WireSpan>,
         /// #449: every push pends forever (the write-timeout arm).
         hang: bool,
+        /// #449: the ingest address the mock "dialled".
+        peer: Option<std::net::SocketAddr>,
     }
 
     impl MockPusher {
@@ -381,6 +383,10 @@ mod close_on_error {
 
         fn attempt_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
             self.attempt_span
+        }
+
+        fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+            self.peer
         }
     }
 
@@ -685,6 +691,107 @@ mod close_on_error {
         assert_eq!(d["chunk_id"], 77);
         assert!(d["first_ts"].is_null(), "{d}");
         assert!(d["last_ts"].is_null(), "{d}");
+    }
+
+    /// #449: the death row names the ingest address the session dialled
+    /// (both the error and the write-timeout arm), so several channels dying
+    /// together tell one YouTube ingest server from a route problem.
+    #[tokio::test(start_paused = true)]
+    async fn the_death_rows_name_the_ingest_peer_address() {
+        let peer: std::net::SocketAddr = "142.250.180.204:1935".parse().unwrap();
+        let mut pusher = MockPusher::with_results(vec![Err(PushError::RemoteClosed(
+            io::Error::from(io::ErrorKind::BrokenPipe),
+        ))]);
+        pusher.peer = Some(peer);
+        let rows = death_rows_of(pusher, 1805).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].detail["peer_addr"], "142.250.180.204:1935");
+
+        let pusher = MockPusher {
+            hang: true,
+            peer: Some(peer),
+            ..MockPusher::default()
+        };
+        let rows = death_rows_of(pusher, 1806).await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].detail["error"], "rtmp_push_timeout");
+        assert_eq!(rows[0].detail["peer_addr"], "142.250.180.204:1935");
+
+        // Never dialled (a mock without an address): an explicit null.
+        let pusher = MockPusher::with_results(vec![Err(PushError::RemoteClosed(io::Error::from(
+            io::ErrorKind::BrokenPipe,
+        )))]);
+        let rows = death_rows_of(pusher, 1807).await;
+        assert!(
+            rows[0].detail.get("peer_addr").is_some_and(|v| v.is_null()),
+            "{}",
+            rows[0].detail
+        );
+    }
+
+    /// #449 with a REAL `RtmpPusher` and a real socket: a server that accepts
+    /// the TCP connection and closes it kills the push, and the death row
+    /// carries the server's actual address.
+    #[tokio::test]
+    async fn a_real_push_death_row_carries_the_servers_actual_address() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+        let ring = crate::audit_ring::AuditRing::new(64);
+        let push_ring = Arc::clone(&ring);
+        let push = tokio::spawn(async move {
+            let mut pusher = rs_rtmp_push::RtmpPusher::new(
+                format!("rtmp://{server_addr}/live2/key"),
+                rs_rtmp_push::PusherConfig::default(),
+            );
+            let (stats, mut stop_rx, mut norm, mut ce, mut cw, mut cz) = fresh_state();
+            let mut tel = crate::rtmp_push_telemetry::RtmpPushTelemetry::new();
+            handle_rust_push(
+                &mut pusher,
+                b"chunk-data",
+                1805,
+                2000,
+                "YT NLCH 4K",
+                "YT_RTMP",
+                &mut ce,
+                &mut cw,
+                &mut cz,
+                &stats,
+                &Some(push_ring),
+                &mut tel,
+                &mut stop_rx,
+                &mut norm,
+            )
+            .await;
+        });
+        // The row is written before the reconnect backoff: wait for the
+        // row (a hang bound only), not for the backoff.
+        let row = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let (rows, _) = ring.since(0i64);
+                if let Some(r) = rows
+                    .into_iter()
+                    .find(|r| r.action == rs_core::audit::Action::EndpointRtmpPushDied)
+                {
+                    return r;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no endpoint_rtmp_push_died row within 20 s");
+        push.abort();
+        server.abort();
+        assert_eq!(
+            row.detail["peer_addr"],
+            server_addr.to_string(),
+            "{}",
+            row.detail
+        );
     }
 
     /// #449: the write-timeout arm's death row names the chunk and span too.

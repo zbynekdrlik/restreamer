@@ -676,6 +676,14 @@ impl<P: Pushable + Send> Pushable for TeePusher<P> {
         self.primary.attempt_wire_span()
     }
 
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.primary.peer_addr()
+    }
+
+    fn take_connected_peer(&mut self) -> Option<std::net::SocketAddr> {
+        self.primary.take_connected_peer()
+    }
+
     fn label_chunk(&mut self, chunk_id: i64) {
         self.next_chunk_id = Some(chunk_id);
     }

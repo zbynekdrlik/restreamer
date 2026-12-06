@@ -63,6 +63,17 @@ pub(crate) trait Pushable {
     fn attempt_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
         None
     }
+    /// #449: the ingest address (IP:port) the latest connect attempt dialled,
+    /// kept after the session died (the death rows' `peer_addr`). `None` =
+    /// unknown (a mock) or never dialled.
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+    /// #449: the ingest address of a session that connected since the last
+    /// call, once, for the per-session connect log line.
+    fn take_connected_peer(&mut self) -> Option<std::net::SocketAddr> {
+        None
+    }
     /// #424: the S3 chunk id of the NEXT `push_flv_bytes` payload, so a
     /// mirror (the YouTube backup) can log which chunk it pushed. A plain
     /// pusher logs nothing itself and ignores it.
@@ -108,6 +119,14 @@ impl Pushable for RtmpPusher {
 
     fn attempt_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
         RtmpPusher::attempt_wire_span(self)
+    }
+
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        RtmpPusher::peer_addr(self)
+    }
+
+    fn take_connected_peer(&mut self) -> Option<std::net::SocketAddr> {
+        RtmpPusher::take_connected_peer(self)
     }
 
     fn begin_new_mapping(&mut self) {

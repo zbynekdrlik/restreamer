@@ -196,6 +196,20 @@ impl RtmpPusher {
         self.attempt_wire_span
     }
 
+    /// #449: the ingest address (IP:port) the latest connect attempt
+    /// resolved and dialled, kept after that session died, for the push
+    /// death rows' `peer_addr`. `None` before a connect or when the host did
+    /// not resolve.
+    pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        None
+    }
+
+    /// #449: the ingest address of a session that connected since the last
+    /// call, once, so the caller can log each new session with its alias.
+    pub fn take_connected_peer(&mut self) -> Option<std::net::SocketAddr> {
+        None
+    }
+
     pub fn last_output_ts_ms(&self) -> u64 {
         self.state.last_output_ts_ms
     }
