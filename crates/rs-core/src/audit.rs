@@ -331,7 +331,7 @@ pub enum Action {
     DeliveryBinaryVersionMismatch,
     /// Host-side ERROR (#307): at delivery stop, NEITHER the live VPS HTTP log
     /// fetch NOR the S3 fallback copy (cloud-init uploads rs-delivery.log to
-    /// `delivery-logs/<hostname>.log` every 15s) yielded a post-mortem log, so
+    /// `delivery-logs/<hostname>-<tag>.log` every 15s) yielded a post-mortem log, so
     /// there is no evidence to root-cause why the VPS died. Loud on purpose —
     /// the previous behavior failed silently. Detail JSON:
     /// {instance_name, s3_key, reason}.

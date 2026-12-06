@@ -185,8 +185,8 @@ async fn stop_of_a_failed_instance_captures_the_log_before_the_s3_reap() {
 }
 
 /// The stale-row path: `start_delivery` over a leftover `failed` row deletes
-/// the old VPS (#244). The new VPS for the same event uploads to the SAME
-/// S3 key, so the old log must be captured here or it is overwritten.
+/// the old VPS (#244). The old log must be captured here: its VPS is deleted
+/// right after.
 #[tokio::test]
 async fn stale_row_cleanup_captures_the_log_before_deleting_the_vps() {
     let name = "rs-delivery-evt9397";

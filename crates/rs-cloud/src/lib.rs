@@ -151,6 +151,28 @@ pub struct DeliveryS3Credentials {
     pub secret_access_key: String,
 }
 
+/// Per-instance tag of the S3 delivery-log key (#449): the first 16 hex chars
+/// of SHA-256 over the instance's auth token. Two instances of one event share
+/// the Hetzner name (and so the guest hostname) `rs-delivery-evt{id}`, but each
+/// start draws a fresh auth token, so the tag tells them apart. Hashed because
+/// the S3 key is listable by anyone with the bucket credentials and the token
+/// guards the VPS API.
+pub fn delivery_log_tag(auth_token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("rs-delivery-log:{auth_token}").as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// S3 key of one instance's `rs-delivery.log` copy (#307, #449):
+/// `delivery-logs/{server_name}-{tag}.log`. The guest log-uploader writes
+/// `delivery-logs/$(hostname)-{tag}.log`; the hostname is the server name.
+pub fn delivery_log_s3_key(server_name: &str, auth_token: &str) -> String {
+    format!(
+        "delivery-logs/{server_name}-{}.log",
+        delivery_log_tag(auth_token)
+    )
+}
+
 /// Generate the environment file content for rs-delivery.
 fn delivery_env_file(s3: &DeliveryS3Credentials, auth_token: &str) -> String {
     format!(
@@ -194,7 +216,7 @@ write_files:
       export AWS_SECRET_ACCESS_KEY="$DELIVERY_S3_SECRET_ACCESS_KEY"
       export AWS_DEFAULT_REGION="$DELIVERY_S3_REGION"
       HN=$(hostname)
-      S3_LOG="s3://$DELIVERY_S3_BUCKET/delivery-logs/$HN.log"
+      S3_LOG="s3://$DELIVERY_S3_BUCKET/delivery-logs/$HN-{log_tag}.log"
       while true; do
         if command -v aws >/dev/null 2>&1 && [ -s /opt/restreamer/rs-delivery.log ]; then
           aws s3 cp /opt/restreamer/rs-delivery.log "$S3_LOG" \
@@ -247,6 +269,7 @@ write_files:
 runcmd:
   - /opt/restreamer/setup.sh
 "#,
+        log_tag = delivery_log_tag(auth_token),
         env_lines = env_content
             .lines()
             .map(|l| format!("      {l}"))
@@ -285,7 +308,7 @@ write_files:
       export AWS_SECRET_ACCESS_KEY="$DELIVERY_S3_SECRET_ACCESS_KEY"
       export AWS_DEFAULT_REGION="$DELIVERY_S3_REGION"
       HN=$(hostname)
-      S3_LOG="s3://$DELIVERY_S3_BUCKET/delivery-logs/$HN.log"
+      S3_LOG="s3://$DELIVERY_S3_BUCKET/delivery-logs/$HN-{log_tag}.log"
       while true; do
         if [ -s /opt/restreamer/rs-delivery.log ]; then
           aws s3 cp /opt/restreamer/rs-delivery.log "$S3_LOG" \
@@ -304,6 +327,7 @@ runcmd:
   - bash -c 'set -a; source /opt/restreamer/rs-delivery.env; set +a; nohup /opt/restreamer/rs-delivery > /opt/restreamer/rs-delivery.log 2>&1 &'
   - bash -c 'nohup /opt/restreamer/log-uploader.sh > /var/log/log-uploader.log 2>&1 &'
 "#,
+        log_tag = delivery_log_tag(auth_token),
         env_lines = env_content
             .lines()
             .map(|l| format!("      {l}"))
@@ -467,6 +491,24 @@ mod tests {
             .expect("log-uploader S3_LOG line")
             .trim()
             .to_string()
+    }
+
+    #[test]
+    fn delivery_log_key_is_name_plus_16_hex_tag() {
+        let key = delivery_log_s3_key("rs-delivery-evt42", "tok");
+        let tag = delivery_log_tag("tok");
+        assert_eq!(key, format!("delivery-logs/rs-delivery-evt42-{tag}.log"));
+        assert_eq!(tag.len(), 16);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(tag, delivery_log_tag("tok2"));
+        // Pinned: a host upgrade must keep reading the key an already-running
+        // guest writes.
+        assert_eq!(tag, "e5a1e4cb41786fa1");
+        let line = s3_log_line(&snapshot_cloud_init("https://b", &test_creds(), "tok"));
+        assert_eq!(
+            line,
+            format!("S3_LOG=\"s3://$DELIVERY_S3_BUCKET/delivery-logs/$HN-{tag}.log\"")
+        );
     }
 
     #[test]

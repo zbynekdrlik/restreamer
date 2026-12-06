@@ -48,9 +48,9 @@ impl DeliveryOrchestrator {
         };
 
         // #449: capture the VPS log (HTTP, else the S3 copy, else a loud
-        // delivery_log_lost row) BEFORE the VPS goes. On the stale-row path the
-        // next VPS of the same event uploads to the SAME S3 key, so an
-        // uncaptured log here is overwritten and lost.
+        // delivery_log_lost row) BEFORE the VPS goes. The S3 key carries a
+        // per-instance tag, so the next VPS of the same event never overwrites
+        // this log, and this reap never deletes the next VPS's log.
         let captured = crate::delivery_log_capture::capture_delivery_log_before_delete(
             self.config(),
             self.audit_tx(),

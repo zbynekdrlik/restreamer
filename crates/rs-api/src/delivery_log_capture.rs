@@ -10,10 +10,11 @@
 //!   1. **HTTP** `GET {vps}:8000/api/logs` — the complete, structured, freshest
 //!      log, but needs a live VPS.
 //!   2. **S3 fallback** — the cloud-init `log-uploader.sh` uploads
-//!      `rs-delivery.log` to `s3://{bucket}/delivery-logs/{hostname}.log` every
-//!      15s, so the last snapshot survives the VPS's death. The guest hostname
-//!      equals the Hetzner server name, which is `instance.name`
-//!      (`rs-delivery-evt{event_id}`).
+//!      `rs-delivery.log` to `s3://{bucket}/delivery-logs/{hostname}-{tag}.log`
+//!      every 15s, so the last snapshot survives the VPS's death. The guest
+//!      hostname equals the Hetzner server name, which is `instance.name`
+//!      (`rs-delivery-evt{event_id}`); the tag is derived from the instance's
+//!      auth token, so two instances of one event never share a key (#449).
 //!
 //! Only when BOTH fail do we emit a loud `delivery_log_lost` audit row so the
 //! evidence gap is VISIBLE (the previous behavior failed silently).
@@ -36,10 +37,13 @@ use tracing::{info, warn};
 use crate::delivery_helpers::persist_delivery_log_to_disk;
 
 /// S3 object key under which a VPS uploads its own `rs-delivery.log`
-/// (cloud-init `log-uploader.sh`: `delivery-logs/$(hostname).log`). The guest
-/// hostname equals the Hetzner server name, which is `instance.name`.
-pub(crate) fn delivery_log_s3_key(instance_name: &str) -> String {
-    format!("delivery-logs/{instance_name}.log")
+/// (cloud-init `log-uploader.sh`: `delivery-logs/$(hostname)-{tag}.log`). The
+/// guest hostname equals the Hetzner server name, which is `instance.name`.
+/// The tag comes from the per-instance auth token (#449): a stop then restart,
+/// or the stale-row orphan path, gives two instances of one event the same
+/// name, and a name-only key let one instance's reap delete the other's log.
+pub(crate) fn delivery_log_s3_key(instance: &DeliveryInstance) -> String {
+    rs_cloud::delivery_log_s3_key(&instance.name, &instance.auth_token)
 }
 
 /// Where the capture reads the live VPS log and writes its disk copy.
@@ -161,13 +165,13 @@ async fn fetch_vps_log_http(instance: &DeliveryInstance, port: u16) -> Option<St
     Some(text)
 }
 
-/// Fetch the S3 fallback copy of the VPS log (`delivery-logs/<name>.log`).
+/// Fetch the S3 fallback copy of the VPS log (`delivery-logs/<name>-<tag>.log`).
 /// `Ok(None)` = object absent, `Err` = S3 error.
 async fn fetch_delivery_log_from_s3(
     config: &Config,
-    instance_name: &str,
+    instance: &DeliveryInstance,
 ) -> Result<Option<String>, String> {
-    let key = delivery_log_s3_key(instance_name);
+    let key = delivery_log_s3_key(instance);
     let s3 = rs_endpoint::s3::S3Client::new(&config.s3).map_err(|e| format!("s3 init: {e}"))?;
     match tokio::time::timeout(Duration::from_secs(15), s3.get_object_string(&key)).await {
         Ok(Ok(v)) => Ok(v),
@@ -228,7 +232,7 @@ pub(crate) async fn capture_delivery_log_before_delete(
     instance: &DeliveryInstance,
     env: &LogCaptureEnv,
 ) -> CapturedDeliveryLog {
-    let s3_key = delivery_log_s3_key(&instance.name);
+    let s3_key = delivery_log_s3_key(instance);
     match db::delivery_log_exists(pool, instance.id).await {
         Ok(true) => {
             info!(
@@ -251,7 +255,7 @@ pub(crate) async fn capture_delivery_log_before_delete(
     // Only reach for S3 when HTTP did not already yield a usable log.
     let need_s3 = !matches!(&http_log, Some(t) if !t.is_empty());
     let s3_log = if need_s3 {
-        fetch_delivery_log_from_s3(config, &instance.name).await
+        fetch_delivery_log_from_s3(config, instance).await
     } else {
         Ok(None)
     };
@@ -265,13 +269,13 @@ pub(crate) async fn capture_delivery_log_before_delete(
         LogCaptureOutcome::FromS3(log_text) => {
             info!(
                 instance_id = instance.id,
-                key = %delivery_log_s3_key(&instance.name),
+                key = %delivery_log_s3_key(instance),
                 "Recovered VPS log from S3 after at-stop HTTP fetch failed (#307)"
             );
             Some(persist_captured_log(pool, instance, &log_text, "s3", &env.log_dir).await)
         }
         LogCaptureOutcome::Lost { reason } => {
-            let key = delivery_log_s3_key(&instance.name);
+            let key = delivery_log_s3_key(instance);
             warn!(
                 instance_id = instance.id,
                 key = %key,
@@ -381,10 +385,25 @@ mod tests {
     }
 
     #[test]
-    fn s3_key_uses_hostname_stem() {
+    fn s3_key_uses_hostname_stem_plus_instance_tag() {
+        let instance = DeliveryInstance {
+            id: 1,
+            hetzner_id: 1,
+            name: "rs-delivery-evt42".into(),
+            ipv4: String::new(),
+            status: "running".into(),
+            server_type: "cpx22".into(),
+            event_id: Some(42),
+            auth_token: "tok".into(),
+            created_at: String::new(),
+            last_health_at: None,
+        };
         assert_eq!(
-            delivery_log_s3_key("rs-delivery-evt42"),
-            "delivery-logs/rs-delivery-evt42.log"
+            delivery_log_s3_key(&instance),
+            format!(
+                "delivery-logs/rs-delivery-evt42-{}.log",
+                rs_cloud::delivery_log_tag("tok")
+            )
         );
     }
 

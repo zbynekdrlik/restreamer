@@ -528,7 +528,7 @@ impl S3Client {
     /// when the object is absent (HTTP 404), `Err` on any other failure. Used
     /// by the host to recover a delivery VPS's own log from S3 after the VPS is
     /// unreachable at stop (#307) — the cloud-init log-uploader.sh uploads
-    /// `rs-delivery.log` to `delivery-logs/<hostname>.log` every 15s, so the
+    /// `rs-delivery.log` to `delivery-logs/<hostname>-<tag>.log` every 15s, so the
     /// last snapshot survives the VPS's death.
     pub async fn get_object_string(&self, key: &str) -> Result<Option<String>, EndpointError> {
         match self.bucket.get_object(key).await {
@@ -550,7 +550,7 @@ impl S3Client {
 
     /// Delete a single object by key. A 404 (already gone) is treated as
     /// success so cleanup is idempotent. Used to reap the per-VPS S3 log object
-    /// (`delivery-logs/<hostname>.log`) when its instance is deleted so the
+    /// (`delivery-logs/<hostname>-<tag>.log`) when its instance is deleted so the
     /// `delivery-logs/` prefix does not accumulate (#307).
     pub async fn delete_object(&self, key: &str) -> Result<(), EndpointError> {
         let response = self
