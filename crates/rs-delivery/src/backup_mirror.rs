@@ -295,6 +295,14 @@ async fn run_mirror<P: Pushable>(
         // taken). They are not audited: the endpoint's push-stage invariant
         // episode belongs to the primary (outage-notifier keying).
         let _ = pusher.take_av_invariant_events();
+        // #449: one line per new backup session, with its ingest address.
+        if let Some(line) = crate::chunk_push_log::session_connected_line(
+            &alias,
+            Ingest::Backup,
+            pusher.take_connected_peer(),
+        ) {
+            tracing::info!(target: "chunk_push", "{line}");
+        }
         let err = match result {
             Ok(Ok(())) => {
                 backoff.on_ok(Instant::now());
@@ -319,6 +327,7 @@ async fn run_mirror<P: Pushable>(
         let chunk = crate::endpoint_audit::DeathChunk {
             chunk_id,
             wire_span: pusher.attempt_wire_span(),
+            peer_addr: pusher.peer_addr(),
         };
         pusher.close().await;
         let Some(delay_ms) = backoff.on_error(&err, Instant::now()) else {

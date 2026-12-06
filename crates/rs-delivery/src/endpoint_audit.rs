@@ -341,11 +341,15 @@ pub fn emit_rtmp_push_died(
 /// already put on the wire (`Pushable::attempt_wire_span`), `None` when it
 /// sent no media. Both land in the detail as `chunk_id` / `first_ts` /
 /// `last_ts` (null when unknown), the same names as the #424 `chunk_push`
-/// log line, so several endpoints' deaths line up by chunk.
+/// log line, so several endpoints' deaths line up by chunk. `peer_addr` is
+/// the ingest IP:port the dead session dialled (`Pushable::peer_addr`),
+/// `None` when it never dialled: several channels dying on one ingest IP
+/// point at YouTube, on several at the route.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeathChunk {
     pub chunk_id: Option<i64>,
     pub wire_span: Option<rs_rtmp_push::WireSpan>,
+    pub peer_addr: Option<std::net::SocketAddr>,
 }
 
 impl DeathChunk {
@@ -362,6 +366,10 @@ impl DeathChunk {
         obj.insert(
             "last_ts".into(),
             serde_json::json!(self.wire_span.map(|s| s.last_ts_ms)),
+        );
+        obj.insert(
+            "peer_addr".into(),
+            serde_json::json!(self.peer_addr.map(|a| a.to_string())),
         );
     }
 }

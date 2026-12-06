@@ -51,9 +51,42 @@ pub(crate) fn chunk_push_line(
     ))
 }
 
+/// #449: the log line of a newly connected push session, naming the ingest
+/// address (IP:port) it dialled, or `None` when no new session connected.
+/// With it, several channels dropping together can be told apart: one
+/// YouTube ingest IP (an ingest-server event) or several (the route).
+pub(crate) fn session_connected_line(
+    alias: &str,
+    ingest: Ingest,
+    peer: Option<std::net::SocketAddr>,
+) -> Option<String> {
+    let peer = peer?;
+    Some(format!(
+        "push_connect alias={alias} ingest={} peer_addr={peer}",
+        ingest.label()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connect_line_names_alias_ingest_and_peer_address() {
+        let peer: std::net::SocketAddr = "142.250.180.204:1935".parse().unwrap();
+        assert_eq!(
+            session_connected_line("YT NLCH 4K", Ingest::Backup, Some(peer)).as_deref(),
+            Some("push_connect alias=YT NLCH 4K ingest=backup peer_addr=142.250.180.204:1935")
+        );
+        assert_eq!(
+            session_connected_line("YT NLCH 4K", Ingest::Primary, Some(peer)).as_deref(),
+            Some("push_connect alias=YT NLCH 4K ingest=primary peer_addr=142.250.180.204:1935")
+        );
+        assert_eq!(
+            session_connected_line("YT NLCH 4K", Ingest::Primary, None),
+            None
+        );
+    }
 
     const SPAN: WireSpan = WireSpan {
         first_ts_ms: 41_000,

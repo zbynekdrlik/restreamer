@@ -96,8 +96,14 @@ impl Session {
     ///
     /// `url` must be `rtmp://host[:port]/app/stream`.
     /// `timeout_ms` is applied to the TCP connect step only; the full
-    /// negotiate sequence has its own 30-second deadline.
-    pub async fn connect(url: &str, timeout_ms: u64) -> Result<Self, PushError> {
+    /// negotiate sequence has its own 30-second deadline. `peer` gets the
+    /// resolved address as soon as it is known, so a failed dial names it too
+    /// (#449).
+    pub async fn connect(
+        url: &str,
+        timeout_ms: u64,
+        peer: &mut Option<std::net::SocketAddr>,
+    ) -> Result<Self, PushError> {
         // --- 1. Parse URL ---------------------------------------------------
         let (scheme, host, port, app, stream_name) = parse_rtmp_url(url)?;
 
@@ -118,6 +124,8 @@ impl Session {
         .ok_or_else(|| {
             PushError::HandshakeFailed(io::Error::other(format!("no addresses for {addr}")))
         })?;
+
+        *peer = Some(socket_addr);
 
         let socket = if socket_addr.is_ipv4() {
             TcpSocket::new_v4()

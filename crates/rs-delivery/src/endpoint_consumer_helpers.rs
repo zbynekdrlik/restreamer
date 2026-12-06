@@ -171,7 +171,16 @@ pub(super) async fn handle_rust_push(
     let death_chunk = endpoint_audit::DeathChunk {
         chunk_id: Some(chunk_id),
         wire_span: pusher.attempt_wire_span(),
+        peer_addr: pusher.peer_addr(),
     };
+    // #449: one line per new session, with the ingest address it dialled.
+    if let Some(line) = crate::chunk_push_log::session_connected_line(
+        alias,
+        crate::chunk_push_log::Ingest::Primary,
+        pusher.take_connected_peer(),
+    ) {
+        tracing::info!(target: "chunk_push", "{line}");
+    }
 
     match push_result {
         Ok(Ok(())) => {

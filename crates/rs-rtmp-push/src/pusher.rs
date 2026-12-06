@@ -32,6 +32,12 @@ pub struct RtmpPusher {
     /// far, noted per sent tag (cancel-safe) and kept when the push failed
     /// or was cut off, for the push death row's `first_ts` / `last_ts`.
     attempt_wire_span: Option<crate::WireSpan>,
+    /// #449: the ingest address the latest connect attempt dialled, kept
+    /// after the session died (`peer_addr`).
+    peer_addr: Option<std::net::SocketAddr>,
+    /// #449: the address of a session connected since the last
+    /// `take_connected_peer` call.
+    connected_peer: Option<std::net::SocketAddr>,
 }
 
 /// Catch-up factor expressed as percent of real-time. 120 = at most 1.2×
@@ -180,6 +186,8 @@ impl RtmpPusher {
             av_events: Vec::new(),
             last_wire_span: None,
             attempt_wire_span: None,
+            peer_addr: None,
+            connected_peer: None,
         }
     }
 
@@ -201,13 +209,13 @@ impl RtmpPusher {
     /// death rows' `peer_addr`. `None` before a connect or when the host did
     /// not resolve.
     pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
-        None
+        self.peer_addr
     }
 
     /// #449: the ingest address of a session that connected since the last
     /// call, once, so the caller can log each new session with its alias.
     pub fn take_connected_peer(&mut self) -> Option<std::net::SocketAddr> {
-        None
+        self.connected_peer.take()
     }
 
     pub fn last_output_ts_ms(&self) -> u64 {
@@ -547,12 +555,20 @@ impl RtmpPusher {
         // Lazy connect.
         if self.session.is_none() {
             let is_reconnect = self.state.last_output_ts_ms > 0;
-            let connect_result = Session::connect(&self.url, self.config.timeout_ms).await;
+            self.peer_addr = None;
+            let connect_result =
+                Session::connect(&self.url, self.config.timeout_ms, &mut self.peer_addr).await;
             if is_reconnect {
                 self.state.reconnect_count = self.state.reconnect_count.saturating_add(1);
             }
             let s = connect_result?;
             self.session = Some(s);
+            self.connected_peer = self.peer_addr;
+            tracing::info!(
+                peer_addr = ?self.peer_addr,
+                is_reconnect,
+                "rtmp_push: session connected (#449)"
+            );
             self.on_fresh_session();
         }
 
