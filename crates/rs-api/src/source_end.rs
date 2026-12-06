@@ -251,6 +251,16 @@ impl SourceEndWatch {
         }
     }
 
+    /// [`SourceEndWatch::tick`] at wall-clock time `wall`.
+    pub async fn tick_at(
+        &self,
+        tracker: &mut Tracker,
+        now: Instant,
+        _wall: chrono::DateTime<chrono::Utc>,
+    ) -> Option<i64> {
+        self.tick(tracker, now).await
+    }
+
     /// One look: announce the end when it is due. Returns the chunk the VPS
     /// accepted, if any.
     pub async fn tick(&self, tracker: &mut Tracker, now: Instant) -> Option<i64> {

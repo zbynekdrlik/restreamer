@@ -48,6 +48,11 @@ pub struct ObsState {
     /// about another publisher dropping now (CI's ffmpeg publisher).
     #[serde(skip)]
     pub stopped_at: Option<std::time::Instant>,
+    /// The connect-time `GetStreamStatus` said the stream output is neither
+    /// active nor reconnecting (#446 upgrade adoption). Missing fields count
+    /// as unknown (false).
+    #[serde(skip)]
+    pub stream_idle_at_connect: bool,
 }
 
 impl ObsState {
@@ -61,6 +66,21 @@ impl ObsState {
         self.output_state = None;
         self.stopped_deliberately = false;
         self.stopped_at = None;
+        self.stream_idle_at_connect = false;
+    }
+
+    /// OBS says for sure that its stream output is not running (#446): the
+    /// last `outputState` is STOPPED, or no state event came yet and the
+    /// connect-time status was idle and not reconnecting. Disconnected,
+    /// unknown, starting or reconnecting (an outage, OBS retrying) is `false`.
+    pub fn stream_output_stopped(&self) -> bool {
+        if !self.connected {
+            return false;
+        }
+        match self.output_state.as_deref() {
+            Some(state) => state == OUTPUT_STOPPED,
+            None => self.stream_idle_at_connect,
+        }
     }
 
     /// Record the verdict for the new stream-output state at `now`: the
@@ -464,8 +484,12 @@ async fn handle_obs_message(
                     let timecode = response_data["outputTimecode"]
                         .as_str()
                         .map(|s| s.to_string());
+                    let reconnecting = response_data["outputReconnecting"].as_bool();
                     let mut s = state.write().await;
                     s.streaming = active;
+                    s.stream_idle_at_connect = response_data["outputActive"].as_bool()
+                        == Some(false)
+                        && reconnecting == Some(false);
                     s.stream_timecode = if active { timecode } else { None };
                     let _ = ws_tx.send(s.to_ws_event());
                 }
@@ -910,3 +934,7 @@ mod tests {
         assert!(state.read().await.recording);
     }
 }
+
+#[cfg(test)]
+#[path = "obs_output_stopped_tests.rs"]
+mod output_stopped_tests;

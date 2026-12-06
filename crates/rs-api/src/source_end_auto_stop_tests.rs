@@ -509,3 +509,6 @@ async fn the_resume_is_recorded_once_and_only_after_a_stop() {
 
 #[path = "source_end_boot_tests.rs"]
 mod boot;
+
+#[path = "source_end_column_tests.rs"]
+mod column;

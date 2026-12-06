@@ -649,9 +649,9 @@ fn same_flags_compares_both_flags() {
     assert!(!same_flags(&ev(true, false), &ev(true, true)));
 }
 
-/// Chunks 1..=3 of the event sent, and the deliberate stop at chunk 3
-/// persisted `minutes_ago` (the `source_stopped_deliberately` row).
-async fn persist_deliberate_stop(
+/// Chunks 1..=3 of the event sent, and the deliberate end at chunk 3 on the
+/// instance row `minutes_ago` (`delivery_instances.source_ended_at`).
+async fn persist_source_end(
     pool: &sqlx::SqlitePool,
     event_id: i64,
     instance_id: i64,
@@ -663,40 +663,32 @@ async fn persist_deliberate_stop(
             .unwrap();
         db::set_chunk_sent(pool, id).await.unwrap();
     }
-    let (ws, _) = broadcast::channel(4);
-    let ts = (Utc::now() - chrono::Duration::minutes(minutes_ago))
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string();
-    db::audit::insert_batch(
-        pool,
-        &[AuditRow {
-            severity: rs_core::audit::Severity::Info,
-            source: rs_core::audit::Source::Delivery,
-            event_id: Some(event_id),
-            instance_id: Some(instance_id),
-            endpoint: None,
-            action: Action::SourceStoppedDeliberately,
-            detail: json!({ "ended_at_chunk_id": 3, "resume_tracked": true }),
-            ts_override: Some(ts),
-        }],
-        &ws,
-    )
-    .await
-    .unwrap();
+    let mark = db::SourceEndMark {
+        at: Utc::now() - chrono::Duration::minutes(minutes_ago),
+        chunk_id: 3,
+    };
+    assert!(
+        db::set_delivery_instance_source_end(pool, instance_id, Some(mark))
+            .await
+            .unwrap()
+    );
 }
 
-/// Review of #446, the 2.12. case at the next boot: the VPS of the failed
-/// instance still answers and the event still "delivers", but its source
-/// ended on purpose 3 h ago with no chunk since. The sweep stops the
-/// delivery instead of re-arming it.
+/// The 2.12. case at the next boot, after the architecture rework: the VPS
+/// of the failed instance still answers and the event still "delivers", but
+/// its source ended on purpose 3 h ago. The sweep never stops inline (a
+/// publisher may be reconnecting after the restart) and never re-arms: it
+/// hands the instance to the source-end watch, which stops it after the
+/// grace. Replaces `failed_instance_whose_source_ended_long_ago_is_stopped_not_rearmed`
+/// (an inline stop from the audit-derived state).
 #[tokio::test]
-async fn failed_instance_whose_source_ended_long_ago_is_stopped_not_rearmed() {
+async fn failed_instance_whose_source_ended_long_ago_is_handed_to_the_watch() {
     let mock = MockServer::start().await;
     mount_list(&mock, vec![server_json(HETZNER_ID)]).await;
-    mount_vps_and_s3(&mock, 200, 1).await;
+    mount_vps_and_s3(&mock, 200, 0).await;
     let pool = pool().await;
     let (event_id, instance_id) = seed(&pool, "failed", 3 * 60).await;
-    persist_deliberate_stop(&pool, event_id, instance_id, 3 * 60).await;
+    persist_source_end(&pool, event_id, instance_id, 3 * 60).await;
     let dir = tempfile::tempdir().unwrap();
     let (orch, mut rx) = orchestrator(pool.clone(), &mock, &dir);
     let (ws, _) = broadcast::channel(16);
@@ -705,26 +697,19 @@ async fn failed_instance_whose_source_ended_long_ago_is_stopped_not_rearmed() {
 
     assert_eq!(
         status(&pool, instance_id).await,
-        "deleted",
-        "a delivery whose source ended on purpose long ago was re-armed"
+        "failed",
+        "the sweep stopped inline or re-armed a delivery whose source ended long ago"
     );
-    assert!(!delivering(&pool, event_id).await);
+    assert!(delivering(&pool, event_id).await);
     assert!(orch.poll_handles().lock().await.is_empty());
     let rows = drain(&mut rx);
     assert!(
         !rows
             .iter()
-            .any(|r| r.action == Action::FailedDeliveryRearmed),
+            .any(|r| r.action == Action::FailedDeliveryRearmed
+                || r.action == Action::DeliveryAutoStoppedAfterSourceEnd
+                || r.action == Action::FailedDeliveryTornDown),
         "{rows:?}"
-    );
-    let deleted = rows
-        .iter()
-        .find(|r| r.action == Action::VpsDeleted)
-        .expect("no vps_deleted row");
-    assert_eq!(deleted.detail["reason"], "source_end_auto_stop");
-    assert!(
-        rows.iter()
-            .any(|r| r.action == Action::DeliveryAutoStoppedAfterSourceEnd)
     );
     mock.verify().await;
 }

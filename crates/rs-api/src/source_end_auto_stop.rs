@@ -33,6 +33,11 @@ use crate::delivery_stop::StopOutcome;
 /// The `vps_deleted` reason of an auto-stop.
 pub const AUTO_STOP_REASON: &str = "source_end_auto_stop";
 
+/// How long a publisher has to come back before a persisted end that is
+/// already over the window stops the delivery (a deploy restart drops it
+/// for seconds).
+pub const HANDOFF_GRACE: Duration = Duration::from_secs(60);
+
 /// What the watch needs to stop a delivery itself.
 pub struct AutoStop {
     /// How long a deliberate stop must last; zero disables the auto-stop.

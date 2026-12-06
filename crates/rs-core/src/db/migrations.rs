@@ -22,7 +22,7 @@ use migration_sql::*;
 
 /// Maximum schema version. Must equal the highest version in the migration list.
 /// Tests assert that `run_migrations` reaches this exact value.
-pub const MAX_SCHEMA_VERSION: i32 = 31;
+pub const MAX_SCHEMA_VERSION: i32 = 32;
 
 /// Returns true if the column exists on the table, false otherwise.
 ///
@@ -398,6 +398,7 @@ pub(crate) async fn run_migrations_up_to(pool: &SqlitePool, target: i32) -> Resu
             29 => migrate_v29(&mut tx).await?,
             30 => execute_sql_statements(&mut tx, MIGRATION_V30_SQL).await?,
             31 => migrate_v31(&mut tx).await?,
+            32 => migrate_v32(&mut tx).await?,
             _ => unreachable!("unhandled migration version {version}"),
         }
         sqlx::query("INSERT OR REPLACE INTO schema_version (version) VALUES (?1)")
@@ -881,4 +882,25 @@ async fn migrate_v31(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> sqlx::Resu
         "v31: rebuilt endpoint_configs, service_type CHECK now allows CUSTOM_RTMP (#444)"
     );
     Ok(())
+}
+
+/// V32 (#446): the deliberate source end of a delivery instance, the state
+/// the auto-stop window is computed from (`source_ended_at` RFC 3339 UTC,
+/// `source_ended_chunk_id`). NULL: no deliberate end, or the source resumed.
+/// Idempotent column adds, safe on a `schema_version` rewind.
+async fn migrate_v32(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> sqlx::Result<()> {
+    add_column_if_missing(
+        tx,
+        "delivery_instances",
+        "source_ended_at",
+        "source_ended_at TEXT",
+    )
+    .await?;
+    add_column_if_missing(
+        tx,
+        "delivery_instances",
+        "source_ended_chunk_id",
+        "source_ended_chunk_id INTEGER",
+    )
+    .await
 }
