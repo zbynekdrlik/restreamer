@@ -648,3 +648,116 @@ fn same_flags_compares_both_flags() {
     assert!(!same_flags(&ev(false, true), &ev(true, true)));
     assert!(!same_flags(&ev(true, false), &ev(true, true)));
 }
+
+/// Chunks 1..=3 of the event sent, and the deliberate stop at chunk 3
+/// persisted `minutes_ago` (the `source_stopped_deliberately` row).
+async fn persist_deliberate_stop(
+    pool: &sqlx::SqlitePool,
+    event_id: i64,
+    instance_id: i64,
+    minutes_ago: i64,
+) {
+    for n in 0..3 {
+        let id = db::insert_chunk(pool, event_id, &format!("/tmp/{n}.bin"), 10, "m", 2000)
+            .await
+            .unwrap();
+        db::set_chunk_sent(pool, id).await.unwrap();
+    }
+    let (ws, _) = broadcast::channel(4);
+    let ts = (Utc::now() - chrono::Duration::minutes(minutes_ago))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    db::audit::insert_batch(
+        pool,
+        &[AuditRow {
+            severity: rs_core::audit::Severity::Info,
+            source: rs_core::audit::Source::Delivery,
+            event_id: Some(event_id),
+            instance_id: Some(instance_id),
+            endpoint: None,
+            action: Action::SourceStoppedDeliberately,
+            detail: json!({ "ended_at_chunk_id": 3 }),
+            ts_override: Some(ts),
+        }],
+        &ws,
+    )
+    .await
+    .unwrap();
+}
+
+/// Review of #446, the 2.12. case at the next boot: the VPS of the failed
+/// instance still answers and the event still "delivers", but its source
+/// ended on purpose 3 h ago with no chunk since. The sweep stops the
+/// delivery instead of re-arming it.
+#[tokio::test]
+async fn failed_instance_whose_source_ended_long_ago_is_stopped_not_rearmed() {
+    let mock = MockServer::start().await;
+    mount_list(&mock, vec![server_json(HETZNER_ID)]).await;
+    mount_vps_and_s3(&mock, 200, 1).await;
+    let pool = pool().await;
+    let (event_id, instance_id) = seed(&pool, "failed", 3 * 60).await;
+    persist_deliberate_stop(&pool, event_id, instance_id, 3 * 60).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (orch, mut rx) = orchestrator(pool.clone(), &mock, &dir);
+    let (ws, _) = broadcast::channel(16);
+
+    sweep(&orch, &ws).await;
+
+    assert_eq!(
+        status(&pool, instance_id).await,
+        "deleted",
+        "a delivery whose source ended on purpose long ago was re-armed"
+    );
+    assert!(!delivering(&pool, event_id).await);
+    assert!(orch.poll_handles().lock().await.is_empty());
+    let rows = drain(&mut rx);
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.action == Action::FailedDeliveryRearmed),
+        "{rows:?}"
+    );
+    let deleted = rows
+        .iter()
+        .find(|r| r.action == Action::VpsDeleted)
+        .expect("no vps_deleted row");
+    assert_eq!(deleted.detail["reason"], "source_end_auto_stop");
+    assert!(
+        rows.iter()
+            .any(|r| r.action == Action::DeliveryAutoStoppedAfterSourceEnd)
+    );
+    mock.verify().await;
+}
+
+/// Review of #446: a failed row that answers while a NEWER instance of the
+/// event exists is not the event's delivery any more. It is torn down, not
+/// re-armed next to the newer one.
+#[tokio::test]
+async fn failed_instance_that_answers_but_is_not_the_newest_is_torn_down() {
+    let mock = MockServer::start().await;
+    mount_list(&mock, vec![server_json(HETZNER_ID)]).await;
+    mount_vps_and_s3(&mock, 200, 1).await;
+    let pool = pool().await;
+    let (event_id, old_id) = seed(&pool, "failed", 3 * 60).await;
+    let newer = seed_instance(&pool, HETZNER_ID + 1, Some(event_id), "delivering", 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (orch, mut rx) = orchestrator(pool.clone(), &mock, &dir);
+    let (ws, _) = broadcast::channel(16);
+
+    sweep(&orch, &ws).await;
+
+    assert_eq!(
+        status(&pool, old_id).await,
+        "deleted",
+        "an older failed instance was re-armed next to the newer one"
+    );
+    assert!(!orch.poll_handles().lock().await.contains_key(&old_id));
+    assert_eq!(status(&pool, newer).await, "delivering");
+    assert!(delivering(&pool, event_id).await);
+    assert!(
+        !drain(&mut rx)
+            .iter()
+            .any(|r| r.action == Action::FailedDeliveryRearmed)
+    );
+    mock.verify().await;
+}

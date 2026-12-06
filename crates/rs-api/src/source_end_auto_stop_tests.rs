@@ -287,3 +287,147 @@ fn the_window_defaults_to_30_minutes() {
     let config: Config = serde_json::from_str(json).unwrap();
     assert_eq!(config.delivery.source_end_auto_stop_secs, 1800);
 }
+
+/// A new delivery instance of the event (the operator's Start), `delivering`,
+/// on Hetzner server `hetzner_id`.
+async fn restart(r: &Rig, hetzner_id: i64) -> i64 {
+    let id = db::create_delivery_instance(
+        &r.watch.pool,
+        hetzner_id,
+        "rs-delivery-evt9396",
+        "127.0.0.1",
+        "cpx42",
+        Some(r.event_id),
+        "vps-token-2",
+    )
+    .await
+    .unwrap();
+    db::update_delivery_instance_status(&r.watch.pool, id, "delivering")
+        .await
+        .unwrap();
+    db::set_delivering_activated(&r.watch.pool, r.event_id, true)
+        .await
+        .unwrap();
+    id
+}
+
+async fn status_of(r: &Rig, instance_id: i64) -> String {
+    db::get_delivery_instance(&r.watch.pool, instance_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .status
+}
+
+fn orch_of(r: &Rig) -> Arc<DeliveryOrchestrator> {
+    Arc::clone(&r.watch.auto_stop.as_ref().unwrap().orch)
+}
+
+/// Review of #446: after the auto-stop the operator starts the delivery
+/// again before OBS publishes. The old window belonged to the stopped
+/// instance: the new one stays up.
+#[tokio::test]
+async fn a_restart_after_the_auto_stop_is_not_stopped_again() {
+    let mut r = rig(1).await;
+    let mut tracker = Tracker::default();
+    let t0 = Instant::now();
+    r.watch.tick(&mut tracker, t0).await;
+    assert_eq!(r.watch.tick(&mut tracker, t0 + SETTLE).await, Some(3));
+    let announced = t0 + SETTLE;
+    r.watch.tick(&mut tracker, announced + AFTER).await;
+    assert_eq!(instance_status(&r).await, "deleted", "precondition");
+
+    let new_id = restart(&r, HETZNER_ID + 1).await;
+    r.watch.tick(&mut tracker, announced + AFTER + SETTLE).await;
+    r.watch.tick(&mut tracker, announced + AFTER * 3).await;
+
+    assert!(
+        delivering(&r).await,
+        "a re-Start after the auto-stop was stopped by the old window"
+    );
+    assert_eq!(status_of(&r, new_id).await, "delivering");
+    r.mock.verify().await;
+}
+
+/// Review of #446: the operator stops the delivery by hand inside the window
+/// and starts it again later. The old stop's window must not stop the new
+/// delivery.
+#[tokio::test]
+async fn a_manual_stop_and_restart_drops_the_old_window() {
+    let mut r = rig(1).await;
+    let mut tracker = Tracker::default();
+    let t0 = Instant::now();
+    r.watch.tick(&mut tracker, t0).await;
+    assert_eq!(r.watch.tick(&mut tracker, t0 + SETTLE).await, Some(3));
+    let announced = t0 + SETTLE;
+    r.watch
+        .tick(&mut tracker, announced + Duration::from_secs(60))
+        .await;
+
+    orch_of(&r).stop_delivery(r.event_id).await.unwrap();
+    db::set_delivering_activated(&r.watch.pool, r.event_id, false)
+        .await
+        .unwrap();
+    r.watch
+        .tick(&mut tracker, announced + Duration::from_secs(120))
+        .await;
+    let new_id = restart(&r, HETZNER_ID + 1).await;
+    r.watch
+        .tick(&mut tracker, announced + AFTER + Duration::from_secs(60))
+        .await;
+
+    assert!(
+        delivering(&r).await,
+        "a re-Start after a manual stop was stopped by the old window"
+    );
+    assert_eq!(status_of(&r, new_id).await, "delivering");
+    r.mock.verify().await;
+}
+
+/// Review of #446: the auto-stop's `vps_deleted` row names it, not
+/// `operator_stop`.
+#[tokio::test]
+async fn the_auto_stop_deletes_the_vps_with_its_own_reason() {
+    let mut r = rig(1).await;
+    let mut tracker = Tracker::default();
+    let t0 = Instant::now();
+    r.watch.tick(&mut tracker, t0).await;
+    r.watch.tick(&mut tracker, t0 + SETTLE).await;
+    r.watch.tick(&mut tracker, t0 + SETTLE + AFTER).await;
+
+    let rows = drain(&mut r.audit_rx);
+    let deleted = rows
+        .iter()
+        .find(|row| row.action == Action::VpsDeleted)
+        .expect("no vps_deleted row");
+    assert_eq!(deleted.detail["reason"], "source_end_auto_stop");
+    r.mock.verify().await;
+}
+
+/// Review of #446: an operator Stop and the auto-stop at the same moment.
+/// Only one of them captures the log and deletes the VPS.
+#[tokio::test]
+async fn two_concurrent_stops_delete_the_vps_once() {
+    let mut r = rig(1).await;
+    let orch = orch_of(&r);
+    let (a, b) = tokio::join!(
+        orch.stop_delivery(r.event_id),
+        orch.stop_delivery(r.event_id)
+    );
+    a.unwrap();
+    b.unwrap();
+
+    assert_eq!(instance_status(&r).await, "deleted");
+    let rows = drain(&mut r.audit_rx);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.action == Action::VpsDeleted)
+            .count(),
+        1,
+        "two stops both deleted the VPS: {rows:?}"
+    );
+    r.mock.verify().await;
+}
+
+#[path = "source_end_boot_tests.rs"]
+mod boot;
