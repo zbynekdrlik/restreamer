@@ -17,7 +17,7 @@
 //! instead of re-arming it.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rs_core::audit::{Action, AuditRow, Severity, Source};
@@ -39,13 +39,6 @@ pub struct AutoStop {
     pub after: Duration,
     pub orch: Arc<DeliveryOrchestrator>,
     pub ws_tx: broadcast::Sender<WsEvent>,
-}
-
-/// Whether the deliberate stop announced at `ended_at` has lasted `after`.
-/// Never without an announced stop (an outage keeps the rescue path), never
-/// with `after` zero (disabled).
-pub fn auto_stop_due(ended_at: Option<Instant>, now: Instant, after: Duration) -> bool {
-    ended_at.is_some_and(|at| ended_for_due(now.saturating_duration_since(at), after))
 }
 
 /// Whether a deliberate stop that has lasted `ended_for` has lasted `after`
@@ -112,6 +105,7 @@ impl DeliveryOrchestrator {
     /// review). Returns whether it stopped: only a [`StopOutcome::Stopped`]
     /// clears the flag, tells the dashboard and writes the row. A stop
     /// already in flight, or no instance, claims nothing.
+    #[allow(clippy::too_many_arguments)]
     pub async fn stop_after_source_end(
         &self,
         audit_tx: Option<&mpsc::Sender<AuditRow>>,

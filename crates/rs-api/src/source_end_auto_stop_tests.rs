@@ -252,22 +252,16 @@ async fn a_publisher_back_within_the_window_cancels_the_auto_stop() {
     r.mock.verify().await;
 }
 
-/// Without an announced deliberate stop nothing is ever auto-stopped (an
-/// outage keeps the rescue path), and `0` disables it.
+/// The window edge: due at exactly `after`, not a millisecond before, and
+/// never with `after` zero (disabled). Without an announced stop there is
+/// no `ended_for` at all (`Tracker::ended_for`), so an outage never gets here.
 #[test]
-fn auto_stop_due_only_after_the_window_of_an_announced_stop() {
-    let t0 = Instant::now();
-    assert!(!auto_stop_due(None, t0 + AFTER * 4, AFTER));
-    assert!(!auto_stop_due(
-        Some(t0),
-        t0 + AFTER - Duration::from_millis(1),
-        AFTER
-    ));
-    assert!(auto_stop_due(Some(t0), t0 + AFTER, AFTER));
-    assert!(auto_stop_due(Some(t0), t0 + AFTER * 2, AFTER));
-    assert!(!auto_stop_due(Some(t0), t0 + AFTER * 2, Duration::ZERO));
-    // A clock that reads earlier than the stop never fires.
-    assert!(!auto_stop_due(Some(t0 + AFTER), t0, AFTER));
+fn ended_for_due_only_from_the_window_on() {
+    assert!(!ended_for_due(AFTER - Duration::from_millis(1), AFTER));
+    assert!(ended_for_due(AFTER, AFTER));
+    assert!(ended_for_due(AFTER * 2, AFTER));
+    assert!(!ended_for_due(AFTER * 2, Duration::ZERO));
+    assert!(!ended_for_due(Duration::ZERO, Duration::ZERO));
 }
 
 #[test]

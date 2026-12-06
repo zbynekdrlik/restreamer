@@ -84,11 +84,6 @@ impl StopTracker {
         })
     }
 
-    /// Whether a stop of `instance_id` is in flight in this process.
-    pub(crate) fn in_flight(&self, instance_id: i64) -> bool {
-        lock(&self.in_flight).contains(&instance_id)
-    }
-
     /// Run `task` in the background, tracked (boot must not wait ~25 s of
     /// log capture plus the Hetzner delete before the #352 sweep).
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
@@ -284,7 +279,8 @@ impl DeliveryOrchestrator {
 
     /// Finish every teardown a dead stop left behind: a `stopping` row with
     /// no stop of it in flight in this process (a crash, a DB error, a
-    /// dropped future, or older code). The VPS is deleted (log capture
+    /// dropped future, or older code). A row whose stop is in flight is left
+    /// to it by the in-flight claim of `stop_instance`. The VPS is deleted (log capture
     /// best-effort), the row `deleted`, and the event's `delivering_activated`
     /// cleared when no newer or live instance exists. Boot reconcile and the
     /// failed-instance sweep call it.
@@ -296,10 +292,7 @@ impl DeliveryOrchestrator {
                 return;
             }
         };
-        for inst in rows
-            .into_iter()
-            .filter(|r| r.status == "stopping" && !self.stops().in_flight(r.id))
-        {
+        for inst in rows.into_iter().filter(|r| r.status == "stopping") {
             let event_id = inst.event_id.unwrap_or_default();
             let before = match inst.event_id {
                 Some(id) => db::get_streaming_event_by_id(self.pool(), id)
@@ -310,18 +303,27 @@ impl DeliveryOrchestrator {
                     }),
                 None => None,
             };
-            warn!(
+            // A stop of it still in flight in this process owns the row:
+            // `stop_instance` then returns `AlreadyStopping` and does nothing.
+            info!(
                 event_id,
                 instance_id = inst.id,
                 hetzner_id = inst.hetzner_id,
-                "orphaned stops: a stop died after marking the row stopping, finishing \
-                 its teardown (#446)"
+                "orphaned stops: a stopping row, finishing its teardown unless a stop of \
+                 it is in flight (#446)"
             );
             match self
                 .stop_instance(event_id, inst.id, ORPHANED_STOP_REASON)
                 .await
             {
                 Ok(StopOutcome::Stopped) => {
+                    warn!(
+                        event_id,
+                        instance_id = inst.id,
+                        hetzner_id = inst.hetzner_id,
+                        "orphaned stops: a stop had died after marking the row stopping, its \
+                         teardown is finished (#446)"
+                    );
                     if let Some(before) = before.as_ref() {
                         let cleared = self
                             .clear_delivering_if_no_live_instance(event_id, inst.id, before, ws_tx)
@@ -338,7 +340,7 @@ impl DeliveryOrchestrator {
                     event_id,
                     instance_id = inst.id,
                     ?outcome,
-                    "orphaned stops: nothing to finish"
+                    "orphaned stops: nothing to finish (a live stop owns it, or it is gone)"
                 ),
                 Err(e) => error!(
                     event_id,
