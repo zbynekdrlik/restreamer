@@ -57,6 +57,12 @@ pub(crate) trait Pushable {
     fn last_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
         None
     }
+    /// #449: first/last outgoing media ts the LATEST push put on the wire,
+    /// kept when that push failed or was cancelled (the death row's
+    /// `first_ts` / `last_ts`). `None` = unknown (a mock) or nothing sent.
+    fn attempt_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
+        None
+    }
     /// #424: the S3 chunk id of the NEXT `push_flv_bytes` payload, so a
     /// mirror (the YouTube backup) can log which chunk it pushed. A plain
     /// pusher logs nothing itself and ignores it.

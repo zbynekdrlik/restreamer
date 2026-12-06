@@ -36,6 +36,8 @@ struct Mock {
     /// #437: each push first takes one permit (none = no gate), so a test
     /// can hold the backup on a push and release it later.
     gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// #449: the wire span the mock's latest push "put on the wire".
+    attempt_span: Option<rs_rtmp_push::WireSpan>,
 }
 
 /// Set when the mock (and so its "session") is dropped.
@@ -90,6 +92,10 @@ impl Pushable for Mock {
 
     fn begin_new_mapping(&mut self) {
         self.log.lock().unwrap().push(Event::NewMapping);
+    }
+
+    fn attempt_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
+        self.attempt_span
     }
 }
 
@@ -444,6 +450,49 @@ fn a_successful_backup_push_resets_the_error_streak() {
         b.on_error(&remote_closed(), t0 + Duration::from_secs(60)),
         Some(0),
         "after a success the next close is the FIRST again"
+    );
+}
+
+/// #449: a backup death row names the chunk the backup was pushing (null
+/// for a clip segment) and the wire span it already sent, like the primary's
+/// `endpoint_rtmp_push_died`, so primary and backup deaths line up by chunk.
+#[tokio::test(start_paused = true)]
+async fn a_backup_death_row_names_the_chunk_and_its_wire_span() {
+    let ring = AuditRing::new(32);
+    let backup = Mock {
+        fail_rest: true,
+        attempt_span: Some(rs_rtmp_push::WireSpan {
+            first_ts_ms: 3_610_000,
+            last_ts_ms: 3_611_240,
+        }),
+        ..Mock::default()
+    };
+    let mut mirror = tee_with(Mock::default(), backup, Some(Arc::clone(&ring)));
+    mirror.label_chunk(1805);
+    mirror
+        .push_flv_bytes(&chunk(1))
+        .await
+        .expect("primary push");
+    // An unlabelled payload is a rescue / warmup clip segment.
+    mirror
+        .push_flv_bytes(&chunk(2))
+        .await
+        .expect("primary push");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let (rows, _) = ring.since(0);
+    let died: Vec<_> = rows
+        .iter()
+        .filter(|r| r.action == Action::EndpointBackupPushDied)
+        .collect();
+    assert_eq!(died.len(), 2, "one row per backup death: {rows:?}");
+    assert_eq!(died[0].detail["chunk_id"], 1805);
+    assert_eq!(died[0].detail["first_ts"], 3_610_000);
+    assert_eq!(died[0].detail["last_ts"], 3_611_240);
+    assert!(
+        died[1].detail.get("chunk_id").is_some_and(|v| v.is_null()),
+        "a clip segment records chunk_id as null: {:?}",
+        died[1].detail
     );
 }
 

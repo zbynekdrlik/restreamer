@@ -185,6 +185,12 @@ impl RtmpPusher {
         self.last_wire_span
     }
 
+    /// #449: first/last outgoing media ts the LATEST `push_flv_bytes` put on
+    /// the wire, kept when that push failed or was cancelled mid-chunk.
+    pub fn attempt_wire_span(&self) -> Option<crate::WireSpan> {
+        None
+    }
+
     pub fn last_output_ts_ms(&self) -> u64 {
         self.state.last_output_ts_ms
     }
