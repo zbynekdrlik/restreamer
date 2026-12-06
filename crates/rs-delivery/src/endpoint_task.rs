@@ -796,7 +796,7 @@ pub async fn endpoint_loop<F: ChunkFetcher + 'static, P: OutputProcessFactory + 
     // rescue video (with countdown) during the initial cache fill. Without
     // this, viewers see nothing until ~120s of buffer has accumulated.
     if delivery_delay_ms > 0 {
-        let stopped = crate::rescue::run_warmup_loop(
+        let stopped = crate::warmup_gate::run_warmup(
             &fetcher,
             &alias,
             &ep_cfg,
@@ -807,6 +807,7 @@ pub async fn endpoint_loop<F: ChunkFetcher + 'static, P: OutputProcessFactory + 
             &stats,
             &mut stop_rx,
             audit_ring.as_ref(),
+            buffer_state.start_kind,
         )
         .await;
         if stopped {

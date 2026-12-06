@@ -59,6 +59,9 @@ pub struct BufferState {
     /// every endpoint of the event (`EndpointHandle::spawn` hands in the
     /// event `DiskCache`'s). Each test gets its own, never announced.
     pub source_end: crate::source_end::SourceEnd,
+    /// #445: how the endpoint task started. A mid-run add whose delay is
+    /// already buffered skips the cold-start warmup (`warmup_gate`).
+    pub start_kind: crate::warmup_gate::StartKind,
 }
 
 impl BufferState {
@@ -73,6 +76,7 @@ impl BufferState {
             fast_delay_requested_secs: AtomicU64::new(0),
             refill_deficit_secs: AtomicU64::new(0),
             source_end: crate::source_end::SourceEnd::new(),
+            start_kind: crate::warmup_gate::StartKind::EventStart,
         }
     }
 

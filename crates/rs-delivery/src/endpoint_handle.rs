@@ -44,6 +44,7 @@ impl EndpointHandle {
         rescue_video_url: Option<String>,
         audit_ring: Option<Arc<AuditRing>>,
         disk_cache: Arc<crate::disk_cache::DiskCache>,
+        start_kind: crate::warmup_gate::StartKind,
     ) -> Self {
         let (stop_tx, stop_rx) = watch::channel(false);
         let initial_mode = initial_delivery_mode(
@@ -55,7 +56,10 @@ impl EndpointHandle {
             start_chunk_id,
             initial_mode,
         )));
-        let buffer_state = Arc::new(BufferState::with_source_end(disk_cache.source_end.clone()));
+        let buffer_state = Arc::new(BufferState {
+            start_kind,
+            ..BufferState::with_source_end(disk_cache.source_end.clone())
+        });
         // Fast endpoints skip the delay entirely.
         let effective_delay = if ep_cfg.is_fast { 0 } else { delivery_delay_ms };
         let window = disk_cache.window_chunks;
