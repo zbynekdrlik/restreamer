@@ -77,9 +77,11 @@ async fn probe_prebuffer<F: ChunkFetcher>(
 }
 
 /// The mid-run-add shortcut. `Some(stopped)` when it decided the warmup
-/// (buffer ready, or a stop), `None` to run the cold warmup.
+/// (buffer ready, or a stop), `None` to run the cold warmup (always for an
+/// event start).
 #[allow(clippy::too_many_arguments)]
 async fn mid_run_add_prebuffered<F: ChunkFetcher>(
+    kind: StartKind,
     fetcher: &F,
     alias: &str,
     start_chunk_id: i64,
@@ -88,6 +90,9 @@ async fn mid_run_add_prebuffered<F: ChunkFetcher>(
     stop_rx: &tokio::sync::watch::Receiver<bool>,
     audit_ring: Option<&std::sync::Arc<crate::audit_ring::AuditRing>>,
 ) -> Option<bool> {
+    if kind != StartKind::MidRunAdd {
+        return None;
+    }
     match probe_prebuffer(fetcher, alias, start_chunk_id, delivery_delay_ms, stop_rx).await {
         Prebuffer::Ready {
             buffered_ms,
@@ -155,17 +160,17 @@ pub async fn run_warmup<F: ChunkFetcher>(
     audit_ring: Option<&std::sync::Arc<crate::audit_ring::AuditRing>>,
     kind: StartKind,
 ) -> bool {
-    if kind == StartKind::MidRunAdd
-        && let Some(stopped) = mid_run_add_prebuffered(
-            fetcher,
-            alias,
-            start_chunk_id,
-            delivery_delay_ms,
-            stats,
-            stop_rx,
-            audit_ring,
-        )
-        .await
+    if let Some(stopped) = mid_run_add_prebuffered(
+        kind,
+        fetcher,
+        alias,
+        start_chunk_id,
+        delivery_delay_ms,
+        stats,
+        stop_rx,
+        audit_ring,
+    )
+    .await
     {
         return stopped;
     }
@@ -202,17 +207,17 @@ pub(crate) async fn run_warmup_with_pusher<
     kind: StartKind,
     pusher: Option<P>,
 ) -> bool {
-    if kind == StartKind::MidRunAdd
-        && let Some(stopped) = mid_run_add_prebuffered(
-            fetcher,
-            alias,
-            start_chunk_id,
-            delivery_delay_ms,
-            stats,
-            stop_rx,
-            audit_ring,
-        )
-        .await
+    if let Some(stopped) = mid_run_add_prebuffered(
+        kind,
+        fetcher,
+        alias,
+        start_chunk_id,
+        delivery_delay_ms,
+        stats,
+        stop_rx,
+        audit_ring,
+    )
+    .await
     {
         return stopped;
     }
