@@ -125,7 +125,7 @@ async fn persist_deliberate_stop(
             instance_id: Some(instance_id),
             endpoint: None,
             action: Action::SourceStoppedDeliberately,
-            detail: serde_json::json!({ "ended_at_chunk_id": chunk }),
+            detail: serde_json::json!({ "ended_at_chunk_id": chunk, "resume_tracked": true }),
             ts_override: Some(ts),
         }],
         &ws,
@@ -314,5 +314,49 @@ async fn boot_after_an_unresumed_stop_stops_whatever_the_chunks_say() {
     assert!(!take_rearmed(&b).await, "boot re-armed it");
     assert_eq!(row_status(&b).await, "deleted");
     assert!(!flag(&b).await);
+    b.mock.verify().await;
+}
+
+/// #446 upgrade risk: the only deliberate stop of the instance was written 3
+/// days ago by a release before #446 (no `resume_tracked` marker). That
+/// release never wrote `source_resumed`, so OBS may well have come back
+/// since: the first boot after the upgrade re-arms the delivery, it never
+/// stops it on that row.
+#[tokio::test]
+async fn boot_after_an_upgrade_ignores_a_stop_row_of_the_older_release() {
+    let b = boot(0, 0).await;
+    sqlx::query("DELETE FROM audit_log")
+        .execute(&b.pool)
+        .await
+        .unwrap();
+    let (ws, _) = broadcast::channel(4);
+    let ts = (Utc::now() - chrono::Duration::days(3))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    db::audit::insert_batch(
+        &b.pool,
+        &[AuditRow {
+            severity: Severity::Info,
+            source: Source::Delivery,
+            event_id: Some(b.event_id),
+            instance_id: Some(b.instance_id),
+            endpoint: None,
+            action: Action::SourceStoppedDeliberately,
+            detail: serde_json::json!({ "ended_at_chunk_id": 3 }),
+            ts_override: Some(ts),
+        }],
+        &ws,
+    )
+    .await
+    .unwrap();
+
+    reconcile(&b).await;
+
+    assert!(take_rearmed(&b).await, "boot did not re-arm the delivery");
+    assert!(
+        flag(&b).await,
+        "boot stopped a delivery on a stop row of the older release"
+    );
+    assert_ne!(row_status(&b).await, "deleted");
     b.mock.verify().await;
 }

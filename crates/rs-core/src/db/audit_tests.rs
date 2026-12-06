@@ -539,7 +539,8 @@ async fn last_deliberate_source_end_is_the_newest_of_that_instance() {
         detail,
         ts_override: Some(ts.to_string()),
     };
-    let end = |chunk: i64| serde_json::json!({ "ended_at_chunk_id": chunk });
+    let end =
+        |chunk: i64| serde_json::json!({ "ended_at_chunk_id": chunk, "resume_tracked": true });
     assert_eq!(
         audit::last_deliberate_source_end(&pool, 1, 7)
             .await
@@ -602,7 +603,7 @@ async fn a_resume_after_the_deliberate_stop_closes_it() {
         instance_id: Some(instance_id),
         endpoint: None,
         action,
-        detail: serde_json::json!({ "ended_at_chunk_id": 10 }),
+        detail: serde_json::json!({ "ended_at_chunk_id": 10, "resume_tracked": true }),
         ts_override: Some(ts.to_string()),
     };
     let stop = Action::SourceStoppedDeliberately;
@@ -650,5 +651,63 @@ async fn a_resume_after_the_deliberate_stop_closes_it() {
             .map(|e| e.ts),
         Some("2026-12-02T20:30:00.000Z".to_string()),
         "a new stop after the resume counts again"
+    );
+}
+
+/// #446 upgrade risk: a `source_stopped_deliberately` row written by a
+/// release before #446 (no `resume_tracked` marker) has no `source_resumed`
+/// counterpart: that release never wrote one, even when OBS came back. It
+/// never counts as a deliberate end, so the first boot after the upgrade
+/// cannot stop a delivery whose OBS resumed before it. A row with the marker
+/// counts.
+#[tokio::test]
+async fn a_stop_row_of_an_older_release_is_not_a_deliberate_end() {
+    let pool = create_memory_pool().await.unwrap();
+    run_migrations(&pool).await.unwrap();
+    let (ws_tx, _ws_rx) = broadcast::channel(16);
+    let row = |instance_id, detail| AuditRow {
+        severity: Severity::Info,
+        source: Source::Delivery,
+        event_id: Some(1),
+        instance_id: Some(instance_id),
+        endpoint: None,
+        action: Action::SourceStoppedDeliberately,
+        detail,
+        ts_override: Some("2026-12-02T19:37:00.000Z".to_string()),
+    };
+    audit::insert_batch(
+        &pool,
+        &[
+            row(7, serde_json::json!({ "ended_at_chunk_id": 10 })),
+            row(
+                8,
+                serde_json::json!({ "ended_at_chunk_id": 10, "resume_tracked": false }),
+            ),
+            row(
+                9,
+                serde_json::json!({ "ended_at_chunk_id": 10, "resume_tracked": true }),
+            ),
+        ],
+        &ws_tx,
+    )
+    .await
+    .unwrap();
+    for old in [7, 8] {
+        assert_eq!(
+            audit::last_deliberate_source_end(&pool, 1, old)
+                .await
+                .unwrap(),
+            None,
+            "instance {old}: a stop row without the resume marker counted"
+        );
+    }
+    assert_eq!(
+        audit::last_deliberate_source_end(&pool, 1, 9)
+            .await
+            .unwrap(),
+        Some(audit::DeliberateSourceEnd {
+            ts: "2026-12-02T19:37:00.000Z".to_string(),
+            ended_at_chunk_id: 10,
+        })
     );
 }

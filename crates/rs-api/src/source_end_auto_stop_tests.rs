@@ -426,7 +426,7 @@ async fn persist_row(
             instance_id: Some(instance_id),
             endpoint: None,
             action,
-            detail: serde_json::json!({ "ended_at_chunk_id": 3 }),
+            detail: serde_json::json!({ "ended_at_chunk_id": 3, "resume_tracked": true }),
             ts_override: Some(ts),
         }],
         &ws,

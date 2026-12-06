@@ -283,7 +283,11 @@ async fn a_deliberate_stop_is_announced_once_and_recorded_once() {
     let row = r.audit_rx.try_recv().expect("one audit row");
     assert_eq!(row.action, Action::SourceStoppedDeliberately);
     assert_eq!(row.event_id, Some(r.event_id));
-    assert_eq!(row.detail, serde_json::json!({ "ended_at_chunk_id": 3 }));
+    // #446: the marker that the release writing it also writes the resume.
+    assert_eq!(
+        row.detail,
+        serde_json::json!({ "ended_at_chunk_id": 3, "resume_tracked": true })
+    );
     assert!(r.audit_rx.try_recv().is_err(), "recorded once");
 }
 

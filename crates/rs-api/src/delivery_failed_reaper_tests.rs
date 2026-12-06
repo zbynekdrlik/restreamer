@@ -676,7 +676,7 @@ async fn persist_deliberate_stop(
             instance_id: Some(instance_id),
             endpoint: None,
             action: Action::SourceStoppedDeliberately,
-            detail: json!({ "ended_at_chunk_id": 3 }),
+            detail: json!({ "ended_at_chunk_id": 3, "resume_tracked": true }),
             ts_override: Some(ts),
         }],
         &ws,
