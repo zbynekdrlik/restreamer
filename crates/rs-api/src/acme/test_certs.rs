@@ -123,9 +123,25 @@ pub async fn https_get(
     ca_pem: &str,
     path: &str,
 ) -> Result<(String, String), String> {
+    https_get_with(addr, name, ca_pem, path, &[]).await
+}
+
+/// [`https_get`] with extra request headers.
+pub async fn https_get_with(
+    addr: std::net::SocketAddr,
+    name: &str,
+    ca_pem: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<(String, String), String> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let mut stream = connect(addr, name, ca_pem, true).await?;
-    let request = format!("GET {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
+    let extra: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: {name}\r\n{extra}Connection: close\r\n\r\n");
     stream
         .write_all(request.as_bytes())
         .await

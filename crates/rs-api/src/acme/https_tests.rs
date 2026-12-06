@@ -88,3 +88,86 @@ fn a_taken_port_is_a_bind_error() {
     let addr = taken.local_addr().unwrap();
     assert!(Https::bind(addr, app()).is_err());
 }
+
+/// Review of #448: the old `api.tls` + `https_domain` redirect layer sits on
+/// the same router the :443 listener serves. A request for the domain that
+/// already arrived over TLS must be served, never redirected to itself (a
+/// 308 loop on every page of the dashboard).
+#[tokio::test]
+async fn a_request_over_the_tls_listener_is_never_redirected_to_https() {
+    let ca = TestCa::new();
+    let app = app().layer(axum::middleware::from_fn(|req, next| {
+        crate::https_redirect(req, next, NAME.to_string())
+    }));
+    let https = Https::bind("127.0.0.1:0".parse().unwrap(), app).unwrap();
+    https.set_cert(&ca.pem(NAME, 60)).unwrap();
+
+    let (status, body) = https_get(https.addr(), NAME, &ca.pem, "/hello")
+        .await
+        .unwrap();
+
+    assert_eq!(status, "HTTP/1.1 200 OK", "redirect loop over :443: {body}");
+    assert!(body.contains("hello over tls"), "{body}");
+    https.stop(Duration::from_millis(10));
+    assert!(https.stopped(Duration::from_secs(5)).await);
+}
+
+/// The access gate applies through the real :443 listener (#273,
+/// access-control.md): a tunneled request (`cf-connecting-ip`, no Access
+/// assertion) is refused, a LAN peer is served. A real non-LAN peer address
+/// cannot be produced over loopback, so the peer `ConnectInfo` the gate
+/// classifies from is asserted directly: without it every peer counts as
+/// loopback and the gate silently opens.
+#[tokio::test]
+async fn the_access_gate_applies_through_the_tls_listener() {
+    use std::net::SocketAddr;
+    use std::sync::{Arc, Mutex};
+
+    let ca = TestCa::new();
+    let seen: Arc<Mutex<Vec<Option<SocketAddr>>>> = Arc::default();
+    let record = Arc::clone(&seen);
+    let app = crate::router::build_router(crate::access_tests::test_state().await).layer(
+        axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let record = Arc::clone(&record);
+                async move {
+                    let peer = req
+                        .extensions()
+                        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+                        .map(|c| c.0);
+                    record.lock().unwrap().push(peer);
+                    next.run(req).await
+                }
+            },
+        ),
+    );
+    let https = Https::bind("127.0.0.1:0".parse().unwrap(), app).unwrap();
+    https.set_cert(&ca.pem(NAME, 60)).unwrap();
+
+    let (lan, _) = https_get(https.addr(), NAME, &ca.pem, "/api/v1/status")
+        .await
+        .unwrap();
+    assert_eq!(
+        lan, "HTTP/1.1 200 OK",
+        "a LAN peer must never be authenticated"
+    );
+    let (tunneled, body) = crate::acme::test_certs::https_get_with(
+        https.addr(),
+        NAME,
+        &ca.pem,
+        "/api/v1/status",
+        &[("cf-connecting-ip", "203.0.113.7")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(tunneled, "HTTP/1.1 403 Forbidden", "{body}");
+    assert!(body.contains("no_access_token"), "{body}");
+    let peers = seen.lock().unwrap().clone();
+    assert_eq!(peers.len(), 2, "{peers:?}");
+    for peer in peers {
+        let peer = peer.expect("no ConnectInfo on :443: the access gate would see loopback");
+        assert!(peer.ip().is_loopback(), "{peer}");
+    }
+    https.stop(Duration::from_millis(10));
+    assert!(https.stopped(Duration::from_secs(5)).await);
+}
