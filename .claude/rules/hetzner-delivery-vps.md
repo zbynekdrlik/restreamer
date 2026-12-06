@@ -49,10 +49,20 @@ to CI's own `client_uuid` (#137), so it never covers production.
 row `!= 'deleted'`, and two `poll_and_init` error paths (`stream_handlers.rs` event Start,
 `delivery_recovery.rs` boot reconcile) write `failed` without deleting the server. The
 `delivery_failed_reaper.rs` sweep (same timer) tears such a row down after 30 min without health:
-Hetzner list first (fail-closed), one `/api/health` probe (an answering VPS is kept), then
-`cleanup_orphan_delivery_vps(.., "failed_no_health")`, clears `delivering_activated`, writes
-`failed_delivery_torn_down` (standalone Discord). Never make it delete instantly: at boot the host
-may be offline while the VPS still pushes the rescue clip.
+Hetzner list first (fail-closed), one `/api/health` probe, then:
+
+- **answers + event still `delivering_activated`** → RE-ARM (`failed -> delivering`, health monitor
+  restarted in `poll_handles`, `vps_reachable` + `failed_delivery_rearmed`). Only refreshing the
+  health time (the first version) left the row `failed` forever: the monitor had exited and boot
+  reconcile skips non-active rows. 2.12.: the HOST lost contact, the VPS kept running.
+- **answers but the event stopped / is gone, or does not answer** → claim the row
+  (`claim_delivery_instance_status(failed -> deleted)`, skip if another path changed it first),
+  `cleanup_orphan_delivery_vps(.., "failed_no_health")`, clear `delivering_activated` (not when a
+  newer instance row exists or the event flags changed since the sweep read them), write
+  `failed_delivery_torn_down` (standalone Discord).
+
+Never make it delete instantly: at boot the host may be offline while the VPS still pushes the
+rescue clip. A healthy VPS whose source ended (#408) is NOT auto-stopped: owner decision on #446.
 
 Diagnosis shortcut: `GET /api/v1/delivery/instances` returning **zero rows** while Hetzner shows
 servers with this box's `client_uuid` is the orphan signature.

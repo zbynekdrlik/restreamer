@@ -206,3 +206,57 @@ async fn the_custom_rtmp_url_round_trips_through_create_update_and_every_read() 
     }
     assert_eq!(listed[0].rtmp_url, "", "a fixed-service row has no URL");
 }
+
+/// #446: the status claim writes only while the row is still in `from`, and
+/// reports who won.
+#[tokio::test]
+async fn claim_delivery_instance_status_is_compare_and_set() {
+    let pool = setup().await;
+    let id = create_delivery_instance(
+        &pool,
+        1,
+        "rs-delivery-evt1",
+        "127.0.0.1",
+        "cpx22",
+        None,
+        "t",
+    )
+    .await
+    .unwrap();
+    update_delivery_instance_status(&pool, id, "failed")
+        .await
+        .unwrap();
+    assert!(
+        !claim_delivery_instance_status(&pool, id, "delivering", "deleted")
+            .await
+            .unwrap(),
+        "a claim from the wrong status must lose"
+    );
+    assert_eq!(
+        get_delivery_instance(&pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+    assert!(
+        claim_delivery_instance_status(&pool, id, "failed", "deleted")
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        get_delivery_instance(&pool, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "deleted"
+    );
+    assert!(
+        !claim_delivery_instance_status(&pool, id, "failed", "delivering")
+            .await
+            .unwrap(),
+        "a second claim of the same row must lose"
+    );
+}

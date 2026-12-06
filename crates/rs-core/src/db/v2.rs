@@ -331,6 +331,25 @@ pub async fn update_delivery_instance_status(
     Ok(())
 }
 
+/// Compare-and-set the instance status (#446): writes `to` only while the row
+/// is still `from`. Returns whether this caller won the row; `false` means
+/// another path (Start, Stop, a concurrent sweep) changed it first.
+pub async fn claim_delivery_instance_status(
+    pool: &SqlitePool,
+    id: i64,
+    from: &str,
+    to: &str,
+) -> Result<bool> {
+    let done =
+        sqlx::query("UPDATE delivery_instances SET status = ?1 WHERE id = ?2 AND status = ?3")
+            .bind(to)
+            .bind(id)
+            .bind(from)
+            .execute(pool)
+            .await?;
+    Ok(done.rows_affected() == 1)
+}
+
 pub async fn update_delivery_instance_health(pool: &SqlitePool, id: i64) -> Result<()> {
     sqlx::query("UPDATE delivery_instances SET last_health_at = datetime('now') WHERE id = ?1")
         .bind(id)

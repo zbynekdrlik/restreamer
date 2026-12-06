@@ -631,3 +631,20 @@ fn teardown_due_only_for_failed_past_the_grace() {
         None
     );
 }
+
+#[test]
+fn same_flags_compares_both_flags() {
+    let ev = |receiving, delivering| StreamingEvent {
+        id: 1,
+        name: "e".to_string(),
+        received_bytes: 0,
+        receiving_activated: receiving,
+        delivering_activated: delivering,
+        cache_delay_secs: None,
+        created_from: None,
+        rescue_video_url: None,
+    };
+    assert!(same_flags(&ev(true, true), &ev(true, true)));
+    assert!(!same_flags(&ev(false, true), &ev(true, true)));
+    assert!(!same_flags(&ev(true, false), &ev(true, true)));
+}

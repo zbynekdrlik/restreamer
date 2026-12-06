@@ -14,22 +14,33 @@
 //!   (fail-closed: the host may simply be offline);
 //! - picks the `failed` rows with no successful health for the grace period
 //!   ([`failed_teardown_due`]);
-//! - probes the VPS health once: a VPS that answers is kept (it may still push
-//!   the rescue clip), only its health time is refreshed;
-//! - tears the rest down through the normal cleanup path (#449 log capture,
-//!   Hetzner delete, row `deleted`, `vps_deleted` row), or just closes the row
-//!   when its server is already gone;
-//! - clears the event's `delivering_activated` flag (no other live instance)
-//!   so the dashboard goes idle, and writes `failed_delivery_torn_down` (a
-//!   standalone Discord heads-up).
+//! - probes the VPS health once. A VPS that answers while its event still
+//!   delivers is RE-ARMED (`failed -> delivering`, health monitor restarted,
+//!   `failed_delivery_rearmed`): the 2.12. loss was host-side and the VPS kept
+//!   running, so normal monitoring resumes. An answering VPS whose event no
+//!   longer delivers (or has no event row) is torn down like a silent one;
+//! - claims the row atomically (`failed -> deleted`) before any teardown, so a
+//!   concurrent Start stale-row cleanup, Stop or re-arm wins and the sweep
+//!   skips it;
+//! - tears it down through the normal cleanup path (#449 log capture, Hetzner
+//!   delete, row `deleted`, `vps_deleted` row), or just closes the row when its
+//!   server is already gone;
+//! - clears the event's `delivering_activated` flag (no newer or live
+//!   instance, flags unchanged since the sweep read them) so the dashboard
+//!   goes idle, and writes `failed_delivery_torn_down` (a standalone Discord
+//!   heads-up).
+//!
+//! A healthy VPS whose source ended (#408 `ended`) is NOT stopped here: that
+//! auto-stop is a pending owner decision on #446.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use rs_core::audit::{Action, AuditRow, Severity, Source};
 use rs_core::db;
-use rs_core::models::{DeliveryInstance, WsEvent};
+use rs_core::models::{DeliveryInstance, StreamingEvent, WsEvent};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
@@ -66,7 +77,10 @@ pub(crate) fn failed_teardown_due(
 
 impl DeliveryOrchestrator {
     /// One sweep over the `failed` delivery instances (see the module doc).
-    pub async fn reap_failed_delivery_instances(&self, ws_tx: Option<&broadcast::Sender<WsEvent>>) {
+    pub async fn reap_failed_delivery_instances(
+        self: &Arc<Self>,
+        ws_tx: Option<&broadcast::Sender<WsEvent>>,
+    ) {
         let rows = match db::list_delivery_instances(self.pool()).await {
             Ok(rows) => rows,
             Err(e) => {
@@ -116,29 +130,73 @@ impl DeliveryOrchestrator {
     }
 
     async fn reap_one_failed(
-        &self,
+        self: &Arc<Self>,
         inst: &DeliveryInstance,
         secs_without_health: u64,
         server_exists: bool,
         ws_tx: Option<&broadcast::Sender<WsEvent>>,
     ) {
         let event_id = inst.event_id.unwrap_or_default();
+        // The event as the sweep found it: the delivering flag is cleared
+        // below only if nobody changed the flags meanwhile.
+        let event_before = match self.event_of(inst).await {
+            Ok(event) => event,
+            Err(e) => {
+                warn!(
+                    event_id,
+                    instance_id = inst.id,
+                    "failed-instance reaper: event read failed, skipping this row: {e}"
+                );
+                return;
+            }
+        };
+
         if server_exists && self.vps_answers_health(inst).await {
-            warn!(
-                event_id,
-                instance_id = inst.id,
-                hetzner_id = inst.hetzner_id,
-                "failed-instance reaper: the VPS of a failed instance still answers its \
-                 health; NOT tearing it down (it may be pushing the rescue clip), \
-                 health time refreshed (#446)"
-            );
-            if let Err(e) = db::update_delivery_instance_health(self.pool(), inst.id).await {
+            // Re-read after the probe: the operator may have stopped meanwhile.
+            match self.event_of(inst).await {
+                Ok(Some(event)) if event.delivering_activated => {
+                    self.rearm_failed(inst, secs_without_health, ws_tx).await;
+                    return;
+                }
+                Ok(_) => warn!(
+                    event_id,
+                    instance_id = inst.id,
+                    hetzner_id = inst.hetzner_id,
+                    "failed-instance reaper: the VPS of a failed instance answers, but its \
+                     event no longer delivers (or is gone): tearing it down (#446)"
+                ),
+                Err(e) => {
+                    warn!(
+                        event_id,
+                        instance_id = inst.id,
+                        "failed-instance reaper: event read failed, skipping this row: {e}"
+                    );
+                    return;
+                }
+            }
+        }
+
+        // Claim the row before any teardown: Start's stale-row cleanup, Stop
+        // or a re-arm may have taken it while the probe ran. Only the winner
+        // of `failed -> deleted` deletes the VPS.
+        match db::claim_delivery_instance_status(self.pool(), inst.id, "failed", "deleted").await {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(
+                    event_id,
+                    instance_id = inst.id,
+                    "failed-instance reaper: the row is no longer failed (another path took \
+                     it), skipping the teardown"
+                );
+                return;
+            }
+            Err(e) => {
                 error!(
                     instance_id = inst.id,
-                    "failed-instance reaper: health update failed: {e}"
+                    "failed-instance reaper: row claim failed: {e}"
                 );
+                return;
             }
-            return;
         }
 
         warn!(
@@ -147,25 +205,19 @@ impl DeliveryOrchestrator {
             hetzner_id = inst.hetzner_id,
             secs_without_health,
             server_exists,
-            "failed-instance reaper: tearing down a failed delivery instance with no \
-             health past the grace (#446)"
+            "failed-instance reaper: tearing down a failed delivery instance (#446)"
         );
         if server_exists {
             self.cleanup_orphan_delivery_vps(inst.id, event_id, FAILED_TEARDOWN_TRIGGER)
                 .await;
-        } else if let Err(e) =
-            db::update_delivery_instance_status(self.pool(), inst.id, "deleted").await
-        {
-            error!(
-                instance_id = inst.id,
-                "failed-instance reaper: row close failed: {e}"
-            );
-            return;
         }
 
-        let delivering_cleared = match inst.event_id {
-            Some(id) => self.clear_delivering_if_no_live_instance(id, ws_tx).await,
-            None => false,
+        let delivering_cleared = match (inst.event_id, event_before.as_ref()) {
+            (Some(id), Some(before)) => {
+                self.clear_delivering_if_no_live_instance(id, inst.id, before, ws_tx)
+                    .await
+            }
+            _ => false,
         };
 
         if let Some(tx) = self.audit_tx() {
@@ -184,6 +236,115 @@ impl DeliveryOrchestrator {
                         "secs_without_health": secs_without_health,
                         "server_existed": server_exists,
                         "delivering_cleared": delivering_cleared,
+                    }),
+                    ts_override: None,
+                },
+            );
+        }
+    }
+
+    /// The instance's event row (`None` without an event id or row).
+    async fn event_of(&self, inst: &DeliveryInstance) -> anyhow::Result<Option<StreamingEvent>> {
+        match inst.event_id {
+            Some(id) => Ok(db::get_streaming_event_by_id(self.pool(), id).await?),
+            None => Ok(None),
+        }
+    }
+
+    /// Put a `failed` instance whose VPS answers again, of an event that still
+    /// delivers, back under normal monitoring: `failed -> delivering`
+    /// (claimed, so a concurrent Start / Stop wins), health refreshed, the
+    /// health monitor restarted and tracked in `poll_handles` (Stop aborts
+    /// it), `vps_reachable` closes the reachability episode the loss opened,
+    /// and `failed_delivery_rearmed` records it.
+    async fn rearm_failed(
+        self: &Arc<Self>,
+        inst: &DeliveryInstance,
+        secs_without_health: u64,
+        ws_tx: Option<&broadcast::Sender<WsEvent>>,
+    ) {
+        let Some(event_id) = inst.event_id else {
+            return;
+        };
+        // One lock over check, claim, spawn and insert: the task's own
+        // `remove` cannot run before its handle is in the map.
+        let handles = self.poll_handles();
+        let mut handles = handles.lock().await;
+        if handles.contains_key(&inst.id) {
+            info!(
+                event_id,
+                instance_id = inst.id,
+                "failed-instance reaper: a delivery task is already tracked for this \
+                 instance, not re-arming"
+            );
+            return;
+        }
+        match db::claim_delivery_instance_status(self.pool(), inst.id, "failed", "delivering").await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                info!(
+                    event_id,
+                    instance_id = inst.id,
+                    "failed-instance reaper: the row is no longer failed, not re-arming"
+                );
+                return;
+            }
+            Err(e) => {
+                error!(
+                    instance_id = inst.id,
+                    "failed-instance reaper: re-arm claim failed: {e}"
+                );
+                return;
+            }
+        }
+        if let Err(e) = db::update_delivery_instance_health(self.pool(), inst.id).await {
+            error!(
+                instance_id = inst.id,
+                "failed-instance reaper: health update failed: {e}"
+            );
+        }
+        warn!(
+            event_id,
+            instance_id = inst.id,
+            hetzner_id = inst.hetzner_id,
+            secs_without_health,
+            "failed-instance reaper: the VPS of a failed instance answers and its event \
+             still delivers: re-armed, health monitor restarted (#446)"
+        );
+
+        let orch = Arc::clone(self);
+        let instance_id = inst.id;
+        let ws = ws_tx.cloned().unwrap_or_else(|| broadcast::channel(1).0);
+        let cached = Arc::new(std::sync::RwLock::new(
+            crate::state::CachedDeliveryStatus::default(),
+        ));
+        let handle = tokio::spawn(async move {
+            orch.monitor_delivery_health(event_id, instance_id, cached, ws)
+                .await;
+            orch.poll_handles().lock().await.remove(&instance_id);
+        });
+        handles.insert(instance_id, handle);
+        drop(handles);
+
+        if let Some(tx) = self.audit_tx() {
+            rs_core::audit::record(
+                tx,
+                crate::delivery_monitor::vps_reachable_row(event_id, instance_id, 0),
+            );
+            rs_core::audit::record(
+                tx,
+                AuditRow {
+                    severity: Severity::Warn,
+                    source: Source::Delivery,
+                    event_id: Some(event_id),
+                    instance_id: Some(instance_id),
+                    endpoint: None,
+                    action: Action::FailedDeliveryRearmed,
+                    detail: serde_json::json!({
+                        "hetzner_id": inst.hetzner_id,
+                        "last_health_at": inst.last_health_at,
+                        "secs_without_health": secs_without_health,
                     }),
                     ts_override: None,
                 },
@@ -216,16 +377,25 @@ impl DeliveryOrchestrator {
         }
     }
 
-    /// Clear the event's `delivering_activated` flag unless another instance
-    /// of it is live or spawning, and tell the dashboard. Returns whether the
-    /// flag was cleared.
+    /// Clear the event's `delivering_activated` flag after the teardown of
+    /// instance `torn_down_id`, and tell the dashboard. Left alone when a
+    /// newer instance row of the event exists or another one is live or
+    /// spawning (an operator restart owns the flag), or when the event's flags
+    /// changed since the sweep read them (`before`). Returns whether the flag
+    /// was cleared.
     async fn clear_delivering_if_no_live_instance(
         &self,
         event_id: i64,
+        torn_down_id: i64,
+        before: &StreamingEvent,
         ws_tx: Option<&broadcast::Sender<WsEvent>>,
     ) -> bool {
         match db::get_delivery_instance_by_event(self.pool(), event_id).await {
-            Ok(Some(other)) if is_delivery_or_spawning(&other.status) => return false,
+            Ok(Some(other))
+                if other.id > torn_down_id || is_delivery_or_spawning(&other.status) =>
+            {
+                return false;
+            }
             Ok(_) => {}
             Err(e) => {
                 error!(
@@ -236,7 +406,7 @@ impl DeliveryOrchestrator {
             }
         }
         let event = match db::get_streaming_event_by_id(self.pool(), event_id).await {
-            Ok(Some(e)) if e.delivering_activated => e,
+            Ok(Some(e)) if e.delivering_activated && same_flags(&e, before) => e,
             Ok(_) => return false,
             Err(e) => {
                 error!(event_id, "failed-instance reaper: event read failed: {e}");
@@ -260,6 +430,12 @@ impl DeliveryOrchestrator {
         }
         true
     }
+}
+
+/// The receiving / delivering flags are unchanged between two reads.
+pub(crate) fn same_flags(now: &StreamingEvent, before: &StreamingEvent) -> bool {
+    now.receiving_activated == before.receiving_activated
+        && now.delivering_activated == before.delivering_activated
 }
 
 #[cfg(test)]
