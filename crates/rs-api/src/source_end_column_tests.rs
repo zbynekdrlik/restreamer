@@ -41,10 +41,13 @@ async fn set_obs(r: &Rig, state: Option<ObsState>) {
     *r.watch.obs.write().await = state.map(|s| Arc::new(ObsClient::with_state(s)));
 }
 
+/// OBS in `state`. A STOPPED is the operator's Stop (reached through
+/// STOPPING, #408), the only STOPPED that may adopt a source end.
 fn obs_output(state: &str) -> ObsState {
     ObsState {
         connected: true,
         output_state: Some(state.to_string()),
+        stopped_deliberately: state == "OBS_WEBSOCKET_OUTPUT_STOPPED",
         ..ObsState::default()
     }
 }
