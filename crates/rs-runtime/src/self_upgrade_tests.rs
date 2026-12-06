@@ -506,6 +506,30 @@ fn the_deb_lets_the_user_service_bind_443() {
     );
     // No file capability: it would make the GUI a secure-exec process.
     assert!(!postinst.contains("setcap"));
+    // Removing (or purging) the package puts the kernel default back; an
+    // upgrade does not (postrm then gets `upgrade`).
+    assert_eq!(
+        conf.pointer("/bundle/linux/deb/postRemoveScript")
+            .and_then(Value::as_str),
+        Some("linux/postrm")
+    );
+    let postrm = linux_file("postrm");
+    assert!(postrm.starts_with("#!/bin/sh\n"), "{postrm}");
+    assert!(postrm.contains("set -eu"), "{postrm}");
+    assert!(
+        postrm.lines().any(|l| l.trim() == "remove|purge)"),
+        "{postrm}"
+    );
+    assert!(
+        postrm.contains("sysctl -q -w net.ipv4.ip_unprivileged_port_start=1024"),
+        "{postrm}"
+    );
+    assert!(
+        !postrm.lines().any(|l| l.trim().contains("upgrade")
+            && l.trim().ends_with(')')
+            && !l.trim_start().starts_with('#')),
+        "{postrm}"
+    );
 }
 
 /// The journal line of a restart onto a package that was already installed

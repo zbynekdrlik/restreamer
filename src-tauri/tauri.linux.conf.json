@@ -22,7 +22,8 @@
           "/usr/lib/sysctl.d/60-restreamer-https.conf": "linux/60-restreamer-https.conf"
         },
         "postInstallScript": "linux/postinst",
-        "preRemoveScript": "linux/prerm"
+        "preRemoveScript": "linux/prerm",
+        "postRemoveScript": "linux/postrm"
       }
     }
   }

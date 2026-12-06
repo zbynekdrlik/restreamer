@@ -1,0 +1,13 @@
+#!/bin/sh
+# #448: on removal or purge (not on an upgrade), undo the :443 sysctl. The
+# drop-in /usr/lib/sysctl.d/60-restreamer-https.conf is gone by now; put the
+# kernel default (1024) back so no local user can bind 443-1023 any more.
+# A container with a read-only /proc/sys never took the value: nothing to do.
+set -eu
+case "${1:-}" in
+    remove|purge)
+        if [ -w /proc/sys/net/ipv4/ip_unprivileged_port_start ]; then
+            sysctl -q -w net.ipv4.ip_unprivileged_port_start=1024
+        fi
+        ;;
+esac
