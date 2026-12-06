@@ -15,6 +15,12 @@ use tokio::task::JoinHandle;
 
 use super::cert::Pem;
 
+/// Marks a request that arrived over one of our TLS listeners (this one, or
+/// the static `api.tls` one), so the `https_redirect` layer of the shared
+/// router never redirects it to itself (#448 review).
+#[derive(Debug, Clone, Copy)]
+pub struct OverTls;
+
 /// The listener: bound, serving once it has a certificate.
 pub struct Https {
     addr: SocketAddr,
@@ -77,6 +83,7 @@ impl Https {
             .serve(
                 self.app
                     .clone()
+                    .layer(axum::Extension(OverTls))
                     .into_make_service_with_connect_info::<SocketAddr>(),
             );
         *lock(&self.task) = Some(tokio::spawn(server));
