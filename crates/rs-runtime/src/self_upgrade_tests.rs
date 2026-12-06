@@ -524,6 +524,14 @@ fn the_deb_lets_the_user_service_bind_443() {
         postrm.contains("sysctl -q -w net.ipv4.ip_unprivileged_port_start=1024"),
         "{postrm}"
     );
+    // Under `set -e` a failing sysctl must never fail the package removal.
+    assert!(
+        postrm
+            .lines()
+            .filter(|l| l.contains("sysctl -q -w"))
+            .all(|l| l.trim_end().ends_with("|| true")),
+        "{postrm}"
+    );
     assert!(
         !postrm.lines().any(|l| l.trim().contains("upgrade")
             && l.trim().ends_with(')')
