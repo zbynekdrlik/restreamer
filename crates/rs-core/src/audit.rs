@@ -105,6 +105,12 @@ pub enum Action {
     /// forced kill mid-stop). Severity::Warn. Detail JSON:
     /// `{hetzner_id, name, ipv4, age_secs, auto_deleted}`.
     VpsOrphanDetected,
+    /// Host-side (#446): the failed-instance reaper tore down a delivery VPS
+    /// whose instance was `failed` with no successful health for the grace
+    /// period (the 2.12.2026 event 9396 VPS billed ~3 days this way).
+    /// Severity::Warn. Detail: `{hetzner_id, last_health_at, secs_without_health,
+    /// delivering_cleared}`. A standalone Discord heads-up, not an outage episode.
+    FailedDeliveryTornDown,
     DeliveryInitSent,
     DeliveryInitResponse,
     EndpointStarted,

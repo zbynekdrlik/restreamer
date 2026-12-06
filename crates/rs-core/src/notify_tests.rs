@@ -149,6 +149,7 @@ fn every_classified_action_has_its_own_text() {
         Action::AvInvariantRestored,
         Action::LongStreamWarning,
         Action::VpsReachable,
+        Action::FailedDeliveryTornDown,
     ];
     let mut seen = std::collections::HashSet::new();
     for action in routed {
@@ -892,6 +893,19 @@ fn long_stream_warning_is_standalone_not_an_outage() {
     // The emitter owns dedup (once per delivery), so the notifier itself
     // does NOT suppress a second standalone warning.
     assert!(n.observe(&row(Action::LongStreamWarning), None).is_some());
+}
+
+// #446: the failed-instance teardown is a standalone heads-up (the VPS is
+// already gone, nothing can recover), never an outage episode.
+#[test]
+fn failed_delivery_teardown_is_a_standalone_heads_up() {
+    assert!(matches!(
+        classify(Action::FailedDeliveryTornDown),
+        Some(Signal::Standalone(_))
+    ));
+    let mut n = notifier();
+    assert!(n.observe(&row(Action::FailedDeliveryTornDown), None).is_some());
+    assert!(n.episodes.is_empty());
 }
 
 // #311: a CI test event's long-stream warning must never reach the
