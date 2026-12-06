@@ -130,6 +130,56 @@ async fn a_placement_failure_in_the_first_location_creates_the_vps_in_the_next()
     assert!(rows.iter().all(|r| r.action != Action::VpsCreateFailed));
 }
 
+/// The server type is not offered in the first location (Hetzner 422
+/// unsupported location): the create moves on, like on a 412 placement.
+#[tokio::test]
+async fn an_unsupported_location_for_the_server_type_moves_to_the_next() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/servers"))
+        .and(body_partial_json(serde_json::json!({"location": "fsn1"})))
+        .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+            "error": {
+                "code": "unsupported_location_for_server_type",
+                "message": "unsupported location for server type"
+            }
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/servers"))
+        .and(body_partial_json(serde_json::json!({"location": "nbg1"})))
+        .respond_with(
+            ResponseTemplate::new(201).set_body_json(server_body(4412, "rs-delivery-evt441")),
+        )
+        .mount(&mock)
+        .await;
+    let client = HetznerClient::with_base_url("tok", &mock.uri())
+        .with_retry(2, std::time::Duration::from_millis(1));
+    let (tx, mut rx) = mpsc::channel(64);
+    let keys = vec!["restreamer".to_string()];
+
+    let (server, location) = create_delivery_server(
+        &client,
+        &hz("fsn1", &["nbg1"]),
+        Some(&tx),
+        441,
+        request(&keys),
+    )
+    .await
+    .expect("the VPS is created in the next location");
+
+    assert_eq!(server.id, 4412);
+    assert_eq!(location, "nbg1");
+    assert_eq!(posted_locations(&mock).await, ["fsn1", "nbg1"]);
+    let rows = drain(&mut rx);
+    assert!(
+        rows.iter()
+            .any(|r| r.action == Action::VpsLocationUnavailable && r.detail["location"] == "fsn1"),
+        "{rows:?}"
+    );
+}
+
 /// Every location without capacity: the create fails and the audit table
 /// names each location and the final failure.
 #[tokio::test]

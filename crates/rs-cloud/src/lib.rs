@@ -402,6 +402,29 @@ mod tests {
             "unable to authenticate"
         )));
         assert!(!is_location_unavailable(&api(422, "invalid input")));
+        // The server type is not offered in this location (Hetzner 422).
+        assert!(is_location_unavailable(&api(
+            422,
+            "unsupported location for server type"
+        )));
+        assert!(is_location_unavailable(&api(
+            422,
+            "server type cpx22 is not supported in location fsn1"
+        )));
+        assert!(is_location_unavailable(&api(
+            422,
+            "invalid input [unsupported_location_for_server_type]"
+        )));
+        assert!(is_location_unavailable(&api(
+            412,
+            "server type is not available in location hel1"
+        )));
+        // A location named in an unrelated input error is not a capacity
+        // signal.
+        assert!(!is_location_unavailable(&api(
+            422,
+            "invalid location 'xyz1'"
+        )));
         assert!(!is_location_unavailable(&api(413, "too large")));
         assert!(!is_location_unavailable(&CloudError::Other(
             "error during placement".to_string()
