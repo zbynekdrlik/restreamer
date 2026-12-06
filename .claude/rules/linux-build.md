@@ -17,6 +17,8 @@ paths:
   - `/usr/bin/Restreamer`
   - resources under `/usr/lib/Restreamer/` (`www/`, `rs-delivery-linux`)
   - `/usr/lib/systemd/user/restreamer.service`
+  - `/usr/lib/sysctl.d/60-restreamer-https.conf` (#448: unprivileged ports from 443, so the
+    user service can serve the dashboard's HTTPS; see `dashboard-https.md`)
   - Tauri writes the dpkg paths without a leading `./`.
   - `www_dir::www_candidates` and `delivery_binary::bundled_candidates` both look at
     `<exe_dir>/../lib/Restreamer/`.
