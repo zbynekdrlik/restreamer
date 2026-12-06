@@ -273,6 +273,9 @@ impl DeliveryOrchestrator {
             // calling delete_server, so the orphaned VPS vanished from the
             // dashboard (deleted rows are filtered) while still billing. Delete
             // the VPS, mark the row deleted, and audit before spawning fresh.
+            // The cleanup captures the old VPS log first (#449), so this start
+            // can wait up to ~10 s on the HTTP fetch of an unreachable failed
+            // instance plus up to 15 s per S3 GET; S3 is the real source here.
             tracing::warn!(
                 event_id,
                 instance_id = existing.id,

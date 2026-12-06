@@ -51,6 +51,9 @@ impl DeliveryOrchestrator {
         // delivery_log_lost row) BEFORE the VPS goes. The S3 key carries a
         // per-instance tag, so the next VPS of the same event never overwrites
         // this log, and this reap never deletes the next VPS's log.
+        // Cost: on the stale-row start path the instance is usually failed and
+        // unreachable, so the HTTP fetch waits up to ~10 s before the S3 read
+        // (up to 15 s per GET), which is the real source of the log there.
         let captured = crate::delivery_log_capture::capture_delivery_log_before_delete(
             self.config(),
             self.audit_tx(),
