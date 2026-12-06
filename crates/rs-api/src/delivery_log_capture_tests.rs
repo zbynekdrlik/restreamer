@@ -239,3 +239,101 @@ async fn a_log_persisted_to_disk_only_is_reaped() {
     );
     assert_eq!(count(&mock, "DELETE", &key_path()).await, 1);
 }
+
+/// The untagged key a VPS started by a pre-#449 host uploads to.
+fn legacy_key_path() -> String {
+    format!(r"^/{BUCKET}/delivery-logs/{NAME}\.log$")
+}
+
+/// Upgrade gap: a VPS started by an older host uploads to the legacy key
+/// `delivery-logs/{name}.log`. The tagged key is 404, so the capture must
+/// read the legacy key once, and the reap must delete that key.
+#[tokio::test]
+async fn a_legacy_key_log_is_captured_and_reaped() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/logs"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(key_path()))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(legacy_key_path()))
+        .respond_with(ResponseTemplate::new(200).set_body_string("legacy vps log"))
+        .mount(&mock)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(legacy_key_path()))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&mock)
+        .await;
+    let (pool, instance) = seeded_instance().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut rx = capture_and_reap(&mock, &pool, &instance, &env(&mock, dir.path().into())).await;
+
+    assert_eq!(
+        db::get_delivery_log(&pool, instance.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("legacy vps log"),
+        "the legacy-key log of an older host's VPS was not captured"
+    );
+    assert_eq!(lost_rows(&mut rx), 0, "a captured log is not lost");
+    assert_eq!(
+        count(&mock, "DELETE", &legacy_key_path()).await,
+        1,
+        "the reap must delete the legacy key it read"
+    );
+    assert_eq!(count(&mock, "DELETE", &key_path()).await, 0);
+}
+
+/// The HTTP ring is only the session head + newest tail; the S3 copy is the
+/// whole on-disk file. When S3 holds more, persist S3, then reap it.
+#[tokio::test]
+async fn a_longer_s3_log_beats_the_http_ring() {
+    let mock = MockServer::start().await;
+    // Newest-first, as /api/logs answers.
+    Mock::given(method("GET"))
+        .and(path("/api/logs"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [
+                    {"level": "INFO", "target": "rs_delivery", "message": "tail"},
+                    {"level": "INFO", "target": "rs_delivery", "message": "head"},
+                ]
+            })),
+        )
+        .mount(&mock)
+        .await;
+    let full = "head\nincident window line 1\nincident window line 2\ntail";
+    Mock::given(method("GET"))
+        .and(path_regex(key_path()))
+        .respond_with(ResponseTemplate::new(200).set_body_string(full))
+        .mount(&mock)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(key_path()))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&mock)
+        .await;
+    let (pool, instance) = seeded_instance().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    capture_and_reap(&mock, &pool, &instance, &env(&mock, dir.path().into())).await;
+
+    assert_eq!(
+        db::get_delivery_log(&pool, instance.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(full),
+        "the short HTTP ring was persisted although S3 held the full log"
+    );
+    assert_eq!(count(&mock, "DELETE", &key_path()).await, 1);
+}
