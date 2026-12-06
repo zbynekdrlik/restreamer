@@ -47,7 +47,9 @@ async fn start_delivery_deletes_orphaned_stale_vps() {
         &pool,
         4242,
         "rs-delivery-evt-old",
-        "1.2.3.4",
+        // Loopback with nothing on :8000: the #449 log capture that now runs
+        // before the delete fails fast instead of waiting out a blackholed IP.
+        "127.0.0.1",
         "cx23",
         Some(event_id),
         "tok",
