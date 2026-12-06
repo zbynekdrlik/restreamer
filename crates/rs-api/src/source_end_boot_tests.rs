@@ -360,3 +360,6 @@ async fn boot_after_an_upgrade_ignores_a_stop_row_of_the_older_release() {
     assert_ne!(row_status(&b).await, "deleted");
     b.mock.verify().await;
 }
+
+#[path = "source_end_review_tests.rs"]
+mod review;

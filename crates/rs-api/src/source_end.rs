@@ -18,7 +18,7 @@ use rs_core::db;
 use rs_core::models::InpointState;
 use sqlx::SqlitePool;
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::obs::ObsClient;
 
@@ -305,6 +305,21 @@ impl SourceEndWatch {
                     chrono::Utc::now(),
                 )
                 .await;
+                // #446 fifth review: a stop row of the release before the
+                // resume record, with no publisher back (this tick sees none
+                // and none was seen for the instance), starts the window now.
+                let persisted = match persisted {
+                    Some(ended_for) => Some(ended_for),
+                    None => {
+                        crate::source_end_auto_stop::adopt_untracked_stop(
+                            &self.pool,
+                            &self.audit_tx,
+                            event.id,
+                            instance.id,
+                        )
+                        .await
+                    }
+                };
                 if let Some(ended_for) = persisted {
                     info!(
                         event = event.id,
@@ -317,9 +332,13 @@ impl SourceEndWatch {
             }
             if let Some(ended_for) = tracker.ended_for(instance.id, now) {
                 if crate::source_end_auto_stop::ended_for_due(ended_for, auto.after) {
+                    // Stopped, a stop already in flight (it owns the
+                    // teardown) or no instance left: the window is over.
+                    // Only a failed stop is retried on the next tick.
                     if auto
                         .stop(&self.audit_tx, &event, instance.id, ended_for)
                         .await
+                        .is_some()
                     {
                         tracker.end_window();
                     }
@@ -341,19 +360,25 @@ impl SourceEndWatch {
             ended_at, "source end: OBS stopped on purpose, endpoints play out to chunk {ended_at}"
         );
         if tracker.accepted_at(ended_at, now, instance.id) {
-            rs_core::audit::record(
-                &self.audit_tx,
-                AuditRow {
-                    severity: Severity::Info,
-                    source: Source::Delivery,
-                    event_id: Some(event.id),
-                    instance_id: Some(instance.id),
-                    endpoint: None,
-                    action: Action::SourceStoppedDeliberately,
-                    detail: db::audit::deliberate_stop_detail(ended_at),
-                    ts_override: None,
-                },
-            );
+            // #446 fifth review: awaited, never dropped by a full channel
+            // (a later boot reads it back to stop the delivery).
+            let row = AuditRow {
+                severity: Severity::Info,
+                source: Source::Delivery,
+                event_id: Some(event.id),
+                instance_id: Some(instance.id),
+                endpoint: None,
+                action: Action::SourceStoppedDeliberately,
+                detail: db::audit::deliberate_stop_detail(ended_at),
+                ts_override: None,
+            };
+            if let Err(e) = rs_core::audit::record_awaited(&self.audit_tx, row).await {
+                error!(
+                    event = event.id,
+                    instance = instance.id,
+                    "source end: writing the deliberate stop row failed: {e}"
+                );
+            }
         }
         Some(ended_at)
     }
@@ -411,19 +436,27 @@ impl SourceEndWatch {
                 ?stopped_at,
                 "source end: a publisher is back after a deliberate stop, recording the resume"
             );
-            rs_core::audit::record(
-                &self.audit_tx,
-                AuditRow {
-                    severity: Severity::Info,
-                    source: Source::Delivery,
-                    event_id: Some(event.id),
-                    instance_id: Some(instance.id),
-                    endpoint: None,
-                    action: Action::SourceResumed,
-                    detail: serde_json::json!({ "stopped_at": stopped_at }),
-                    ts_override: None,
-                },
-            );
+            // #446 fifth review: awaited, never dropped by a full channel (a
+            // lost resume makes a later boot stop a wanted delivery), and in
+            // the channel's order after the stop row it closes.
+            let row = AuditRow {
+                severity: Severity::Info,
+                source: Source::Delivery,
+                event_id: Some(event.id),
+                instance_id: Some(instance.id),
+                endpoint: None,
+                action: Action::SourceResumed,
+                detail: serde_json::json!({ "stopped_at": stopped_at }),
+                ts_override: None,
+            };
+            if let Err(e) = rs_core::audit::record_awaited(&self.audit_tx, row).await {
+                error!(
+                    event = event.id,
+                    instance = instance.id,
+                    "source end: writing the resume row failed, retrying next tick: {e}"
+                );
+                return None;
+            }
         }
         Some(Some((event.id, instance.id)))
     }

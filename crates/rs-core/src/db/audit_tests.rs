@@ -711,3 +711,103 @@ async fn a_stop_row_of_an_older_release_is_not_a_deliberate_end() {
         })
     );
 }
+
+/// #446 fifth review: a stop row of the release before the resume record is
+/// found only while it is the instance's newest stop/resume row.
+#[tokio::test]
+async fn last_untracked_deliberate_stop_is_an_old_shape_newest_row() {
+    let pool = create_memory_pool().await.unwrap();
+    run_migrations(&pool).await.unwrap();
+    let (ws_tx, _ws_rx) = broadcast::channel(16);
+    let row = |instance_id, action, detail, ts: &str| AuditRow {
+        severity: Severity::Info,
+        source: Source::Delivery,
+        event_id: Some(1),
+        instance_id: Some(instance_id),
+        endpoint: None,
+        action,
+        detail,
+        ts_override: Some(ts.to_string()),
+    };
+    let stop = Action::SourceStoppedDeliberately;
+    let old = serde_json::json!({ "ended_at_chunk_id": 10 });
+    let tracked = serde_json::json!({ "ended_at_chunk_id": 11, "resume_tracked": true });
+    assert_eq!(
+        audit::last_untracked_deliberate_stop(&pool, 1, 7)
+            .await
+            .unwrap(),
+        None
+    );
+    audit::insert_batch(
+        &pool,
+        &[
+            row(7, stop, old.clone(), "2026-12-02T19:37:00.000Z"),
+            row(8, stop, tracked.clone(), "2026-12-02T19:38:00.000Z"),
+        ],
+        &ws_tx,
+    )
+    .await
+    .unwrap();
+    let found = Some(audit::DeliberateSourceEnd {
+        ts: "2026-12-02T19:37:00.000Z".to_string(),
+        ended_at_chunk_id: 10,
+    });
+    assert_eq!(
+        audit::last_untracked_deliberate_stop(&pool, 1, 7)
+            .await
+            .unwrap(),
+        found
+    );
+    assert_eq!(
+        audit::last_untracked_deliberate_stop(&pool, 1, 8)
+            .await
+            .unwrap(),
+        None,
+        "a new-shape stop is not an old one"
+    );
+    assert_eq!(
+        audit::last_untracked_deliberate_stop(&pool, 2, 7)
+            .await
+            .unwrap(),
+        None,
+        "another event"
+    );
+
+    audit::insert_batch(
+        &pool,
+        &[row(7, stop, tracked, "2026-12-06T10:00:00.000Z")],
+        &ws_tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        audit::last_untracked_deliberate_stop(&pool, 1, 7)
+            .await
+            .unwrap(),
+        None,
+        "an adopted (new-shape) stop after it"
+    );
+
+    audit::insert_batch(
+        &pool,
+        &[
+            row(9, stop, old, "2026-12-02T19:37:00.000Z"),
+            row(
+                9,
+                Action::SourceResumed,
+                serde_json::json!({}),
+                "2026-12-02T19:40:00.000Z",
+            ),
+        ],
+        &ws_tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        audit::last_untracked_deliberate_stop(&pool, 1, 9)
+            .await
+            .unwrap(),
+        None,
+        "a resume after it"
+    );
+}

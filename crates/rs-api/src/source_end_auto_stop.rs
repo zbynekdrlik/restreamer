@@ -73,6 +73,62 @@ pub async fn persisted_source_end(
     Some(Duration::from_secs(secs))
 }
 
+/// #446 fifth review: upgraded while OBS was already stopped on purpose. The
+/// stop row of the older release (no `resume_tracked`) never counts for boot
+/// or the failed reaper, so without this the delivery billed until the
+/// operator's Stop. The watch calls it when it seeds an instance whose
+/// publisher it has not seen and that has no publisher now: such a row, still
+/// the instance's newest stop/resume row, is adopted as a new-shape stop row
+/// written now, and the window starts now (`Some(ZERO)`). Never from the old
+/// row's time: the deploy restart itself drops the publisher for a few
+/// seconds, and an old stop would then stop a live program at once.
+/// `None`: nothing to adopt, or a DB / channel error (logged).
+pub async fn adopt_untracked_stop(
+    pool: &SqlitePool,
+    audit_tx: &mpsc::Sender<AuditRow>,
+    event_id: i64,
+    instance_id: i64,
+) -> Option<Duration> {
+    let old = match db::audit::last_untracked_deliberate_stop(pool, event_id, instance_id).await {
+        Ok(old) => old?,
+        Err(e) => {
+            warn!(
+                event_id,
+                instance_id, "source end: reading an old-release deliberate stop failed: {e}"
+            );
+            return None;
+        }
+    };
+    info!(
+        event_id,
+        instance_id,
+        old_ts = %old.ts,
+        ended_at_chunk_id = old.ended_at_chunk_id,
+        "source end: adopting a deliberate stop of the older release, no publisher is back, \
+         the auto-stop window starts now"
+    );
+    let mut detail = db::audit::deliberate_stop_detail(old.ended_at_chunk_id);
+    detail["adopted_from_ts"] = serde_json::Value::String(old.ts);
+    let row = AuditRow {
+        severity: Severity::Info,
+        source: Source::Delivery,
+        event_id: Some(event_id),
+        instance_id: Some(instance_id),
+        endpoint: None,
+        action: Action::SourceStoppedDeliberately,
+        detail,
+        ts_override: None,
+    };
+    if let Err(e) = rs_core::audit::record_awaited(audit_tx, row).await {
+        error!(
+            event_id,
+            instance_id, "source end: writing the adopted deliberate stop failed: {e}"
+        );
+        return None;
+    }
+    Some(Duration::ZERO)
+}
+
 impl DeliveryOrchestrator {
     /// The configured auto-stop window (`0` disables it).
     pub fn source_end_window(&self) -> Duration {
@@ -88,6 +144,16 @@ impl DeliveryOrchestrator {
         event_id: i64,
         instance_id: i64,
     ) -> Option<Duration> {
+        // #446 fifth review: a publisher is connected, so the source is back
+        // (the watch records the resume on its first tick): never a stop.
+        if self.publisher_connected() {
+            info!(
+                event_id,
+                instance_id,
+                "source end: a publisher is connected, a persisted deliberate stop does not count"
+            );
+            return None;
+        }
         let ended_for =
             persisted_source_end(self.pool(), event_id, instance_id, Utc::now()).await?;
         ended_for_due(ended_for, self.source_end_window()).then_some(ended_for)
@@ -115,6 +181,25 @@ impl DeliveryOrchestrator {
         ended_for: Duration,
         trigger: &str,
     ) -> bool {
+        self.stop_after_source_end_outcome(audit_tx, ws_tx, event, instance_id, ended_for, trigger)
+            .await
+            == Some(StopOutcome::Stopped)
+    }
+
+    /// [`DeliveryOrchestrator::stop_after_source_end`] with the stop's
+    /// outcome: `None` when the stop failed (retry), otherwise whether it
+    /// stopped, met a stop in flight, or found no instance (#446 fifth
+    /// review: the watch's window is over in all three).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn stop_after_source_end_outcome(
+        &self,
+        audit_tx: Option<&mpsc::Sender<AuditRow>>,
+        ws_tx: Option<&broadcast::Sender<WsEvent>>,
+        event: &StreamingEvent,
+        instance_id: i64,
+        ended_for: Duration,
+        trigger: &str,
+    ) -> Option<StopOutcome> {
         let after = self.source_end_window();
         warn!(
             event = event.id,
@@ -137,14 +222,14 @@ impl DeliveryOrchestrator {
                     ?outcome,
                     "source end: the auto-stop stopped nothing, claiming nothing"
                 );
-                return false;
+                return Some(outcome);
             }
             Err(e) => {
                 error!(
                     event = event.id,
                     instance_id, trigger, "source end: auto-stop of the delivery failed: {e}"
                 );
-                return false;
+                return None;
             }
         }
         // The VPS is gone: from here on the stop is claimed whatever the flag
@@ -184,28 +269,28 @@ impl DeliveryOrchestrator {
                 },
             );
         }
-        true
+        Some(StopOutcome::Stopped)
     }
 }
 
 impl AutoStop {
     /// The watch's auto-stop: [`DeliveryOrchestrator::stop_after_source_end`]
-    /// with the watch's audit channel and window. A failed stop is retried
-    /// on the next tick.
+    /// with the watch's audit channel and window. `None`: the stop failed
+    /// and is retried on the next tick; any outcome ends the window.
     pub async fn stop(
         &self,
         audit_tx: &mpsc::Sender<AuditRow>,
         event: &StreamingEvent,
         instance_id: i64,
         ended_for: Duration,
-    ) -> bool {
+    ) -> Option<StopOutcome> {
         info!(
             event = event.id,
             after_secs = self.after.as_secs(),
             "source end: the auto-stop window ran out"
         );
         self.orch
-            .stop_after_source_end(
+            .stop_after_source_end_outcome(
                 Some(audit_tx),
                 Some(&self.ws_tx),
                 event,
