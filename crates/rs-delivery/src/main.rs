@@ -53,6 +53,7 @@ pub mod s3_fetch_profile;
 mod source_end;
 mod source_end_tail;
 mod test_file_sink;
+pub(crate) mod warmup_gate;
 pub(crate) mod warmup_push;
 
 #[cfg(test)]

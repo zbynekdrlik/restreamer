@@ -536,6 +536,60 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn live_stepback_works_on_chunks_the_production_uploader_marked_sent() {
+        // #445: the production uploader marks a chunk sent with
+        // `record_upload_success`, not `set_chunk_sent`. The #279 session
+        // clamp reads `sent_at`; if that writer leaves it NULL, a mid-run add
+        // finds no session chunks and starts at the LIVE EDGE, and the VPS
+        // then waits the whole delay for new chunks (2.12.: 120 s of warmup
+        // clip for an add while the delay was already buffered).
+        let pool = create_memory_pool().await.unwrap();
+        run_migrations(&pool).await.unwrap();
+        let event_id = upsert_streaming_event(&pool, "uploader-sent-at-test")
+            .await
+            .unwrap();
+        rs_core::db::create_delivery_instance(
+            &pool,
+            445,
+            "rs-delivery-evt445",
+            "192.0.2.45",
+            "cpx22",
+            Some(event_id),
+            "tok",
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE delivery_instances SET created_at = datetime('now','-10 minutes')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for i in 1..=200 {
+            let cid = insert_chunk(
+                &pool,
+                event_id,
+                &format!("/tmp/up{i}.bin"),
+                100,
+                &format!("md5_up_{i}"),
+                2000,
+            )
+            .await
+            .unwrap();
+            rs_core::db::record_upload_success(&pool, cid, 1_000 + i, 50)
+                .await
+                .unwrap();
+        }
+
+        let start = resolve_start_chunk_id(&pool, event_id, &StartPosition::Live, 120_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            start, 141,
+            "a mid-run add must step back 120 s (60 chunks of 2 s) from the \
+             live edge, not start AT the live edge (201)"
+        );
+    }
+
     #[test]
     fn start_position_serde_roundtrip() {
         let positions = vec![
