@@ -58,6 +58,10 @@ pub struct DeliveryOrchestrator {
     /// #446: the stops in flight in this process and the stops boot spawned
     /// (`delivery_stop.rs`).
     stops: Arc<crate::delivery_stop::StopTracker>,
+    /// #446 review: the ingest state, so boot reconcile and the failed
+    /// reaper never auto-stop a delivery whose publisher is connected.
+    /// `None` until wired (`set_inpoint`; tests without an ingest).
+    inpoint: std::sync::RwLock<Option<rs_core::models::InpointState>>,
 }
 
 /// Rate limiter for noisy delivery audit rows (VpsUnreachable). Emits at
@@ -149,6 +153,7 @@ impl DeliveryOrchestrator {
             disk_critical: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_capture_env: Default::default(),
             stops: Default::default(),
+            inpoint: Default::default(),
         })
     }
 
@@ -165,6 +170,7 @@ impl DeliveryOrchestrator {
             disk_critical: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_capture_env: Default::default(),
             stops: Default::default(),
+            inpoint: Default::default(),
         }
     }
 
@@ -206,6 +212,22 @@ impl DeliveryOrchestrator {
 
     pub(crate) fn stops(&self) -> &crate::delivery_stop::StopTracker {
         &self.stops
+    }
+
+    /// Wire the ingest state (#446 review). `AppState` calls it again
+    /// whenever its `inpoint_state` is replaced.
+    pub fn set_inpoint(&self, inpoint: rs_core::models::InpointState) {
+        *self.inpoint.write().unwrap_or_else(|e| e.into_inner()) = Some(inpoint);
+    }
+
+    /// Whether a publisher is connected to the ingest now (`false` when no
+    /// ingest state is wired).
+    pub(crate) fn publisher_connected(&self) -> bool {
+        self.inpoint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|i| i.is_connected())
     }
 
     /// Forget the cached endpoint configs of `event_id` (its delivery stopped).
