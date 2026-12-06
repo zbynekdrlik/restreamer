@@ -272,18 +272,18 @@ async fn two_instances_of_one_event_never_share_or_reap_each_others_log_key() {
     crate::delivery_log_capture::cleanup_delivery_log_s3(&config, token).await;
     let all_deletes = log_paths(&mock, "DELETE").await;
     assert_eq!(all_deletes.len(), 2, "two reaps: {all_deletes:?}");
-    let new_deletes = vec![all_deletes[1].clone()];
+    let new_delete = &all_deletes[1];
 
     assert_ne!(
-        old_deletes[0], new_deletes[0],
+        old_deletes[0], *new_delete,
         "two instances of event {event_id} share the S3 log key {}: the old one's reap \
          deletes the new VPS's log",
         old_deletes[0]
     );
     assert!(
-        !old_gets.contains(&new_deletes[0]) && !old_deletes.contains(&new_deletes[0]),
+        !old_gets.contains(new_delete) && !old_deletes.contains(new_delete),
         "the old instance's capture/reap touched the new instance's key {}",
-        new_deletes[0]
+        new_delete
     );
 }
 
