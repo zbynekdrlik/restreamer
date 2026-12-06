@@ -113,6 +113,9 @@ fn classify(action: Action) -> Option<Signal> {
         Action::AvInvariantRestored => Signal::Recovery(action, &[Family::AvInvariant]),
         // #84: standalone heads-up, deliberately OUTSIDE the outage episode.
         Action::LongStreamWarning => Signal::Standalone(action),
+        // #446: a failed delivery VPS was torn down; nothing can recover, so
+        // it is a heads-up, never an outage episode.
+        Action::FailedDeliveryTornDown => Signal::Standalone(action),
         _ => return None,
     };
     Some(signal)
@@ -314,7 +317,11 @@ fn slovak_text(action: Action) -> &'static str {
         Action::AvInvariantRestored => {
             "✅ Synchronizácia zvuku a obrazu v Restreameri je znova v poriadku."
         }
-        // classify() only routes the twelve actions above into this function.
+        Action::FailedDeliveryTornDown => {
+            "🧹 Streamovací server (VPS) zlyhal a dlho neodpovedal — bol zrušený, aby sa \
+             zbytočne neplatil. Ak má vysielanie ešte bežať, spusti delivery znova."
+        }
+        // classify() only routes the thirteen actions above into this function.
         _ => "",
     }
 }

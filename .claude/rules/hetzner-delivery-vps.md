@@ -45,6 +45,15 @@ Lose the row (DB reset, reinstall, crash between server-create and row-write) an
 until someone deletes it by hand. The label-selector sweep in `ci.yml` runs only in CI and is scoped
 to CI's own `client_uuid` (#137), so it never covers production.
 
+**A `failed` row shields its server from the #352 reaper (#446).** The reaper's tracked set is every
+row `!= 'deleted'`, and two `poll_and_init` error paths (`stream_handlers.rs` event Start,
+`delivery_recovery.rs` boot reconcile) write `failed` without deleting the server. The
+`delivery_failed_reaper.rs` sweep (same timer) tears such a row down after 30 min without health:
+Hetzner list first (fail-closed), one `/api/health` probe (an answering VPS is kept), then
+`cleanup_orphan_delivery_vps(.., "failed_no_health")`, clears `delivering_activated`, writes
+`failed_delivery_torn_down` (standalone Discord). Never make it delete instantly: at boot the host
+may be offline while the VPS still pushes the rescue clip.
+
 Diagnosis shortcut: `GET /api/v1/delivery/instances` returning **zero rows** while Hetzner shows
 servers with this box's `client_uuid` is the orphan signature.
 

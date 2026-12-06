@@ -904,7 +904,10 @@ fn failed_delivery_teardown_is_a_standalone_heads_up() {
         Some(Signal::Standalone(_))
     ));
     let mut n = notifier();
-    assert!(n.observe(&row(Action::FailedDeliveryTornDown), None).is_some());
+    assert!(
+        n.observe(&row(Action::FailedDeliveryTornDown), None)
+            .is_some()
+    );
     assert!(n.episodes.is_empty());
 }
 
