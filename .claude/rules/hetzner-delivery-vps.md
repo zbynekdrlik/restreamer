@@ -56,10 +56,11 @@ Hetzner list first (fail-closed), one `/api/health` probe, then:
   health time (the first version) left the row `failed` forever: the monitor had exited and boot
   reconcile skips non-active rows. 2.12.: the HOST lost contact, the VPS kept running.
   Only when the row is the event's NEWEST instance and its source did not end on purpose longer
-  than the auto-stop window ago (persisted `source_stopped_deliberately`, no `source_resumed` after
-  it): then
-  `stop_after_source_end` stops it (`vps_deleted reason=source_end_auto_stop`), and an older row is
-  torn down like the next case.
+  than the auto-stop window ago (the row's `source_ended_at`, #446 rework). Such a row is HANDED to
+  the source-end watch (never stopped inline, never re-armed; the sweep skips it while handed
+  over): the watch stops it after a 60 s grace (`vps_deleted reason=source_end_auto_stop`,
+  trigger `failed_reaper`) or re-arms it when a publisher comes back. An older row is torn down
+  like the next case.
 - **answers but the event stopped / is gone, or does not answer** → claim the row
   (`claim_delivery_instance_status(failed -> deleted)`, skip if another path changed it first),
   `cleanup_orphan_delivery_vps(.., "failed_no_health")`, clear `delivering_activated` (not when a
@@ -75,7 +76,8 @@ skip: a stop that died after it leaked the VPS (#352 reaper counts the row as tr
 Never make it delete instantly: at boot the host may be offline while the VPS still pushes the
 rescue clip. A healthy VPS whose source ended (#408) is stopped by the source-end watch after
 `delivery.source_end_auto_stop_secs`; with the host switched off meanwhile, boot reconcile and this
-reaper stop it at the next boot from the persisted stop (`deliberate-obs-stop.md`).
+reaper hand it to the watch at the next boot from the instance row's end, which stops it unless a
+publisher comes back within 60 s (`deliberate-obs-stop.md`).
 
 Diagnosis shortcut: `GET /api/v1/delivery/instances` returning **zero rows** while Hetzner shows
 servers with this box's `client_uuid` is the orphan signature.

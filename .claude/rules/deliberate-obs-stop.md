@@ -47,8 +47,8 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
    - The deliberate stop is LATCHED at the first tick of the disconnect: an
      operator who stops the stream and quits OBS within seconds still gets an end.
    - While a publisher is connected, the tick reads no DB, except once per
-     connect for the #446 resume record (below); otherwise it only calls
-     `Tracker::publisher_connected`.
+     connect (the #446 clear of the instance row's end, below) and while a write of
+     it is still owed; otherwise it only calls `Tracker::publisher_connected`.
    - The end is `get_last_sent_sequence_for_event`, the last chunk on S3.
    - A late chunk re-announces it. A reconnecting publisher resets the tracker.
    - A refused POST is retried next tick and writes no audit row.
@@ -90,68 +90,67 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
 
 ## Auto-stop after the end (#446, owner decision 6.12.2026)
 
-- A deliberate stop whose end the VPS accepted starts a window
-  (`Tracker::accepted_at` -> `ended_for`). When no publisher came back within
-  `delivery.source_end_auto_stop_secs` (default 1800 s, `0` disables, config
-  snapshot: restart to apply), `SourceEndWatch` stops the delivery itself
-  (`DeliveryOrchestrator::stop_after_source_end`):
-  `stop_delivery_with_reason(.., "source_end_auto_stop")` (#449 log capture,
-  VPS delete, `vps_deleted reason=source_end_auto_stop`),
-  `delivering_activated` cleared, `delivering_deactivated` WS event, and a
+- A deliberate stop whose end the VPS accepted starts a window. When no
+  publisher came back within `delivery.source_end_auto_stop_secs` (default
+  1800 s, `0` disables, config snapshot: restart to apply), `SourceEndWatch`
+  stops the delivery itself (`DeliveryOrchestrator::stop_after_source_end`):
+  `stop_instance(.., "source_end_auto_stop")` (#449 log capture, VPS delete,
+  `vps_deleted reason=source_end_auto_stop`), `delivering_activated` cleared,
+  `delivering_deactivated` WS event, and a
   `delivery_auto_stopped_after_source_end` row (standalone Discord heads-up,
   `trigger` watch / boot / failed_reaper).
-- **The window belongs to ONE delivery instance** (`Tracker::ended_instance`).
-  A re-Start is a new instance and never inherits it, so an operator who
-  starts again after the auto-stop or after a manual Stop is not stopped by
-  the old window; only a NEW deliberate stop starts a new one. The auto-stop
-  that fired drops the window (`Tracker::end_window`).
-- **The window survives a host restart.** Its fact is the instance's
-  `source_stopped_deliberately` audit row (`ts`;
-  `db::audit::last_deliberate_source_end`). The resume is a fact too: the
-  first tick of a connect (`Tracker::pending_resume`,
-  `SourceEndWatch::note_resumed`) writes a `source_resumed` row for the
-  event's current instance when it has a deliberate stop (its in-memory
-  window, or a persisted stop with no resume after it). The stop counts only
-  while it is the NEWER of the instance's two rows (`persisted_source_end`).
-  **Never use the chunk records as the proof:** the boot prunes sent chunks
-  older than an hour (`migrations.rs`) and a wipe restarts the sequence at 1,
-  so "no chunk after `ended_at_chunk_id`" would stop a delivery whose OBS came
-  back (third review). The tracker keeps `seeded_for` across a connect: an
-  instance whose publisher was seen is never re-seeded from its old row.
-  **Upgrade guard:** a stop row written by code older than the resume record
-  has no resume after it even when OBS came back, so only stop rows carrying
-  `"resume_tracked": true` (`db::audit::deliberate_stop_detail`) count; an
-  older row is ignored, and the first boot after an upgrade (the deploy
-  restart) never stops a delivery on it. The rig is often switched off right after the
-  program (2.12., event 9396: stop 19:37 UTC, rig off 19:51, VPS ran ~3 days):
-  - boot reconcile and the failed-instance reaper (an answering `failed` row
-    of a delivering event) STOP the delivery when that stop is older than the
-    window (`source_end_window_over`), instead of re-arming it;
-  - a younger one is re-armed, and the watch reads the row back once per
-    instance (`Tracker::seed`, `ended_carry`) and keeps counting from the
-    persisted time, not from the boot.
-- **Fifth review (#446):**
-  - The stop row and the `source_resumed` row are DECISION rows: written with
-    `rs_core::audit::record_awaited` (waits for channel room), never
-    `record`, which drops Info rows when the 1024 channel is full. A lost
-    resume made a later boot stop a wanted delivery. Both stay on the channel
-    (not a direct DB insert) so the resume always lands after the stop it
-    closes. A failed resume write is retried next tick.
-  - **Upgrade while OBS is already stopped:** the watch's seed of an instance
-    (no publisher now, none seen for it) adopts a stop row of the older
-    release (`db::audit::last_untracked_deliberate_stop`, still the newest
-    stop/resume row): `source_end_auto_stop::adopt_untracked_stop` writes a
-    new-shape row now (`adopted_from_ts`) and the window starts NOW, never
-    from the old row's time (the deploy restart itself drops the publisher
-    for seconds). A publisher seen first (`resume_noted`) never adopts it.
-  - The watch ends the window on ANY stop outcome (`Stopped`,
-    `AlreadyStopping`: the stop in flight owns the teardown, `NoInstance`);
-    only a failed stop is retried (`stop_after_source_end_outcome`).
-  - `source_end_window_over` is `None` while the ingest publisher is
-    connected (`DeliveryOrchestrator::publisher_connected`, wired by
-    `AppState` via `set_inpoint`): boot and the failed reaper re-arm, the
-    watch records the resume.
-  - Tests: `source_end_review_tests.rs`.
+- **The state lives on the instance row, never in the audit log**
+  (architecture rework, ROZHODNUTÉ 6.12.; five review rounds kept finding
+  lost audit rows: a full channel, a batch dropped on SQLITE_BUSY).
+  `delivery_instances.source_ended_at` (RFC 3339 UTC) +
+  `source_ended_chunk_id` (migration V32, `rs_core::db::source_end`). The
+  window is `now - source_ended_at` of the event's NEWEST instance, so it
+  belongs to one instance (a re-Start is a new row with no end) and survives
+  a host restart. `source_stopped_deliberately` / `source_resumed` audit rows
+  stay as a plain trail (Info, `record`); nothing reads them to decide.
+- **One writer, reconciled every tick** (`source_end_mark.rs`). The watch keeps
+  a desired value (`Tracker::desired`): the end at the VPS's first acceptance
+  (an end already on the row wins, the earlier one), `None` on the first tick
+  of a connect. Every tick reads the row and rewrites it while the two differ
+  (plain awaited UPDATE). A failed write heals on the next tick and keeps the
+  acceptance time. An end older than a publisher this watch saw
+  (`Tracker::last_publisher`) is stale and cleared, never counted.
+- **Boot reconcile and the failed reaper never stop inline.** When the row's
+  end is over the window and no publisher is connected
+  (`source_end_window_over`), they HAND the instance to the watch
+  (`Handoffs` on the orchestrator, `source_end_handoff.rs`) and do not
+  re-arm it (boot's `poll_and_init` re-init would push rescue). The watch,
+  per hand-off and tick:
+  - a publisher connected: re-arm what was skipped (boot: `rearm_on_boot`;
+    failed reaper: `rearm_failed`), drop the hand-off; the resume clears the
+    row's end;
+  - inside `HANDOFF_GRACE` (60 s after the hand-off): nothing (a deploy
+    restart drops the publisher for seconds);
+  - the instance gone / `stopping`, or its event no longer delivers: drop;
+  - otherwise stop it (trigger `boot` / `failed_reaper`); `AlreadyStopping`
+    or a failed stop keeps the hand-off for the next tick.
+  The failed sweep skips a handed-off row. The watch's own window stop skips
+  handed-off instances and also waits `HANDOFF_GRACE` after the watch
+  started, so a restart never stops before a publisher could reconnect.
+- **Upgrade adoption.** The release before the rework kept the end only in
+  the audit log. An instance is adopted (end = NOW, never an older time)
+  when: the event delivers, the newest instance is `delivering` and existed
+  when the watch started, no publisher was seen since the watch started, the
+  event has a sent chunk, and OBS reports its stream output definitely
+  stopped (`ObsState::stream_output_stopped`: last `outputState` STOPPED, or
+  the connect-time `GetStreamStatus` inactive AND `outputReconnecting:false`).
+  OBS disconnected / unknown / starting / reconnecting (an outage, rescue):
+  not adopted, re-checked next tick. Known limit: an operator who started
+  the delivery before OBS (pre-show), with a restreamer restart in between
+  and chunks already sent for the event, is adopted and auto-stopped after
+  the window unless OBS publishes.
+- **`AlreadyStopping` keeps the window**: the row's end stays, the next tick
+  checks again; it ends only when the instance is `stopping` / deleted or
+  the event no longer delivers. Another stop that fails before it marks the
+  row (`StopTracker` claim dropped) is therefore followed by the watch's stop.
+- **Never use the chunk records as the proof** that the source came back: the
+  boot prunes sent chunks older than an hour (`migrations.rs`) and a wipe
+  restarts the sequence at 1.
 - **Stops are deduplicated in memory, never by a persistent claim**
   (`delivery_stop.rs`, third review). `StopTracker` holds the instances whose
   stop is in flight in this process (an `InFlight` guard leaves the set on
@@ -163,47 +162,35 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
   with no owner. The mark overwrites ANY status but `deleted`
   (`db::mark_delivery_instance_stopping`, after the poll task is aborted):
   `poll_and_init` and the health monitor write the status unconditionally,
-  and a CAS from the status the stop had read lost to them, so an operator
-  Stop during the spawn deleted nothing and the VPS billed on (fourth
-  review). Only a `deleted` row (the failed reaper's claim, Start's stale
-  cleanup: both delete the VPS themselves) makes the stop back off.
+  and a CAS from the status the stop had read lost to them (fourth review).
   `resume_orphaned_stops` finishes it (`vps_deleted reason=orphaned_stop`,
   flag cleared when no newer or live instance) at boot (a tracked background
   task) and at the start of every failed-instance sweep; an operator Stop on
-  such a row runs the teardown again. Before, every later Stop returned Ok
-  and boot, the failed reaper and the #352 reaper all skipped the row.
-- `stop_after_source_end` takes the INSTANCE whose window ran out (watch,
-  boot and the failed reaper all name it) and stops only that one, never the
-  event's newest row at stop time: an operator Start after the verdict is
-  never stopped (fourth review). It writes
-  `delivery_auto_stopped_after_source_end` ONLY on `StopOutcome::Stopped`,
-  and clears the flag + sends the WS event through
+  such a row runs the teardown again.
+- `stop_after_source_end` takes the INSTANCE whose window ran out and stops
+  only that one, never the event's newest row at stop time (fourth review).
+  It writes `delivery_auto_stopped_after_source_end` ONLY on
+  `StopOutcome::Stopped`, and clears the flag + sends the WS event through
   `clear_delivering_if_no_live_instance` on the event re-read AFTER the
   teardown: a Start during the ~25 s capture made a newer instance, which
-  keeps the flag. An auto-stop that meets a stop in flight, or no
-  instance, claims nothing.
-- Boot reconcile spawns the source-end stop into the same tracked background
-  set (`StopTracker::spawn`, result logged): boot never waits for the capture
-  and the Hetzner delete before the #352 sweep. Tests wait with
-  `join_background_stops`.
-- A publisher that connects resets the tracker and so cancels it. An outage
-  (no deliberate stop) never starts the window.
+  keeps the flag.
+- An outage (no deliberate stop, OBS not reporting STOPPED) never starts the
+  window. Rescue and the outgoing stream speed are untouched.
 - CI: the #408 gate's 210 s of dead air is far below the window; nothing in CI
   waits for the auto-stop.
-- Tests: `source_end_auto_stop_tests.rs` (window edge, normal stop path and
-  its reason, cancel on return, re-Start after auto-stop / manual Stop, the
-  resume record once per connect, a resumed stop never re-read at a later
-  outage), `source_end_boot_tests.rs` (boot: older stop stopped whatever the
-  chunks say, younger resumes the window, a resume with pruned chunks keeps
-  it, a pre-#446 stop row without `resume_tracked` is ignored),
-  `delivery_failed_reaper_tests.rs` (answering failed row with an old
-  deliberate stop is stopped, not re-armed), `delivery_stop_tests.rs` (two
-  concurrent stops with the first held in the capture by a delayed
-  `/api/logs`: one delete; orphaned `stopping` row finished by an operator
-  Stop, boot and the sweep; a stop in flight left alone; the auto-stop
-  claims nothing on `AlreadyStopping` / `NoInstance`; a Stop while a task
-  flips the status `booting`/`initializing` still deletes the VPS; the
-  auto-stop stops only its own instance and keeps a newer one's flag).
+- Tests: `source_end_column_tests.rs` (row survives a restart and the window
+  resumes from it; failed write / clear heal next tick; boot with an old end:
+  publisher inside the grace keeps it, none stops after the grace; failed
+  reaper hand-off stopped / re-armed; adoption with OBS stopped, not with
+  OBS reconnecting / unknown or after a publisher; `AlreadyStopping` keeps
+  the window; a stale end older than a seen publisher is cleared),
+  `source_end_auto_stop_tests.rs` (window edge, normal stop path and its
+  reason, cancel on return, re-Start after auto-stop / manual Stop),
+  `source_end_boot_tests.rs` (younger end re-armed and counted from the row,
+  audit rows never decide, a connected publisher re-arms),
+  `delivery_failed_reaper_tests.rs` (an answering failed row with an old end
+  is handed over, not stopped inline), `delivery_stop_tests.rs`,
+  `obs_output_stopped_tests.rs`, rs-core `db/source_end_tests.rs`.
 
 ## Mapping and alerts
 
