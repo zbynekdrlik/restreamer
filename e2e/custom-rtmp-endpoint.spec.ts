@@ -11,7 +11,7 @@ const ALLOWED_CONSOLE = [
 ];
 
 const CASTR_URL = "rtmp://fr.castr.io/static";
-const CASTR_KEY = "live_castr_fixture_key_9xYz";
+const CASTR_KEY = "CUSTOM-RTMP-FIXTURE-KEY-001";
 
 function collectConsoleErrors(page: Page): string[] {
   const msgs: string[] = [];
@@ -86,7 +86,7 @@ test.describe("Custom RTMP endpoint (#444)", () => {
     const ep = await storedCastr(page);
     expect(ep.service_type).toBe("CUSTOM_RTMP");
     expect(ep.rtmp_url).toBe(CASTR_URL);
-    expect(ep.stream_key).toBe("***9xYz");
+    expect(ep.stream_key).toBe("***-001");
 
     // The form is cleared and the URL field goes away for a fixed service.
     const form = section.locator(".create-form");
