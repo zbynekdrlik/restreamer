@@ -6,3 +6,11 @@ if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
     systemctl enable --now restreamer-upgrade.timer
 fi
+# #448: apply the :443 sysctl now (systemd-sysctl applies it at every boot).
+# A container with a read-only /proc/sys cannot take it: say so and go on.
+HTTPS_SYSCTL=/usr/lib/sysctl.d/60-restreamer-https.conf
+if [ -w /proc/sys/net/ipv4/ip_unprivileged_port_start ]; then
+    sysctl -q -p "$HTTPS_SYSCTL"
+else
+    echo "restreamer: /proc/sys is read-only here; $HTTPS_SYSCTL applies at the next boot" >&2
+fi

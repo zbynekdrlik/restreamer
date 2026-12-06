@@ -18,7 +18,8 @@
         "files": {
           "/usr/lib/systemd/user/restreamer.service": "linux/restreamer.service",
           "/usr/lib/systemd/system/restreamer-upgrade.service": "linux/restreamer-upgrade.service",
-          "/usr/lib/systemd/system/restreamer-upgrade.timer": "linux/restreamer-upgrade.timer"
+          "/usr/lib/systemd/system/restreamer-upgrade.timer": "linux/restreamer-upgrade.timer",
+          "/usr/lib/sysctl.d/60-restreamer-https.conf": "linux/60-restreamer-https.conf"
         },
         "postInstallScript": "linux/postinst",
         "preRemoveScript": "linux/prerm"
