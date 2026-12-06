@@ -65,12 +65,39 @@ pub fn start(
     app: Router,
     state: &Arc<TlsState>,
 ) -> Option<Arc<https::Https>> {
+    start_for(api, config_dir, app, state, cfg!(unix))
+}
+
+/// Why the feature cannot run on this platform, or `None` on Unix. The key
+/// files (`key.pem`, `acme_account.json`) are written owner-only (0600) only
+/// on Unix; on Windows they would inherit the folder's ACL, so the feature is
+/// refused there until that is handled.
+pub(crate) fn platform_problem(unix: bool) -> Option<String> {
+    (!unix).then(|| {
+        "api.acme is Linux-only for now: the private key files would not be \
+         owner-only on this platform"
+            .to_string()
+    })
+}
+
+/// [`start`] with the platform given (`unix`), so both branches are tested
+/// on every platform.
+pub(crate) fn start_for(
+    api: &ApiConfig,
+    config_dir: &Path,
+    app: Router,
+    state: &Arc<TlsState>,
+    unix: bool,
+) -> Option<Arc<https::Https>> {
     let cfg = &api.acme;
     if !cfg.enabled {
         return None;
     }
     let hostname = cfg.hostname.as_deref().map(str::trim).unwrap_or_default();
     state.enable(hostname, api.https_port);
+    if let Some(problem) = platform_problem(unix) {
+        return turned_off(state, problem);
+    }
     if hostname.is_empty() {
         return turned_off(state, "api.acme.hostname is not set".to_string());
     }

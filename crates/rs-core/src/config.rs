@@ -444,6 +444,10 @@ pub struct ApiConfig {
 /// The Cloudflare API token is NEVER in the config: `token_file` is the PATH of
 /// the file holding it (mode 600). Relative paths resolve against the config
 /// directory (`~/.config/restreamer` on Linux).
+///
+/// Linux-only for now: `key.pem` and `acme_account.json` are written
+/// owner-only (0600) only on Unix, so on Windows `enabled` is refused with a
+/// `tls.problem` in `/api/v1/status` and nothing is bound.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcmeConfig {
     /// Serve HTTPS on `api.https_port` with an ACME certificate. When the

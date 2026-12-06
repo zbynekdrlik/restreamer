@@ -31,6 +31,50 @@ fn router() -> Router {
     Router::new().route("/hello", axum::routing::get(|| async { "hello" }))
 }
 
+/// The start-up wiring on a Unix host, on every test platform (the Windows
+/// refusal has its own tests below).
+fn start(
+    api: &ApiConfig,
+    config_dir: &Path,
+    app: Router,
+    state: &Arc<TlsState>,
+) -> Option<Arc<https::Https>> {
+    start_for(api, config_dir, app, state, true)
+}
+
+/// Linux-only for now: on Windows the key files would not be owner-only, so
+/// the feature refuses to start there with a clear status problem, and binds
+/// nothing.
+#[tokio::test]
+async fn off_unix_the_feature_refuses_to_start_with_a_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("acme-cloudflare-token"), "t").unwrap();
+    let state = Arc::new(TlsState::default());
+    assert!(start_for(&api(), dir.path(), router(), &state, false).is_none());
+    let status = state.snapshot().unwrap();
+    assert_eq!(status.problem, platform_problem(false));
+    assert!(
+        status.problem.as_deref().unwrap().contains("Linux-only"),
+        "{status:?}"
+    );
+    assert!(!status.serving);
+    assert_eq!(platform_problem(true), None);
+}
+
+/// The real entry point applies this platform's rule.
+#[tokio::test]
+async fn the_entry_point_applies_this_platforms_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(TlsState::default());
+    assert!(super::start(&api(), dir.path(), router(), &state).is_none());
+    let problem = state.snapshot().unwrap().problem.unwrap();
+    if cfg!(unix) {
+        assert!(problem.starts_with("no Cloudflare token file"), "{problem}");
+    } else {
+        assert_eq!(Some(problem), platform_problem(false));
+    }
+}
+
 #[test]
 fn relative_paths_resolve_under_the_config_dir() {
     let dir = Path::new("/home/newlevel/.config/restreamer");
