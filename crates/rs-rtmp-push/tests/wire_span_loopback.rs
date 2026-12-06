@@ -15,6 +15,10 @@ use std::time::Duration;
 /// (every 20 ms).
 const TAGS_PER_CHUNK: usize = 38;
 
+/// Tags of chunk 2 the server must have recorded before the cut test drops
+/// the push future.
+const CUT_AFTER: usize = 5;
+
 /// Wait (bounded) until the recording server holds `n` tags: the server
 /// records asynchronously, and a starved runner may lag behind the push.
 async fn wait_recorded(recorded: &tokio::sync::Mutex<Vec<RecordedTag>>, n: usize) {
@@ -108,14 +112,31 @@ async fn a_push_cut_off_mid_chunk_keeps_its_attempt_span() {
     );
     wait_recorded(&recorded, TAGS_PER_CHUNK).await;
 
-    // Chunk 2 carries 3 s of media paced at real time: a 1 s bound drops
-    // the push future part way through, like the consumer's write timeout.
-    let cut = tokio::time::timeout(
-        Duration::from_secs(1),
-        pusher.push_flv_bytes(&av_chunk(500, 500, 3_500, 1)),
-    )
-    .await;
-    assert!(cut.is_err(), "the 3 s chunk must still be pacing after 1 s");
+    // Chunk 2 carries 10 s of media paced at real time. Cut the push (drop
+    // its future, like the consumer's write timeout) once the server has
+    // RECORDED `CUT_AFTER` of its tags: a count, never a wall-clock window,
+    // so a starved runner cannot let zero or all of chunk 2 out (#382 rule).
+    // The bound only catches a hang.
+    let chunk2 = av_chunk(500, 500, 10_500, 1);
+    let watch = async {
+        while recorded.lock().await.len() < TAGS_PER_CHUNK + CUT_AFTER {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let cut = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            res = pusher.push_flv_bytes(&chunk2) => Some(res),
+            () = watch => None,
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("liveness: the server never recorded {CUT_AFTER} tags of chunk 2 within 30 s")
+    });
+    assert!(
+        cut.is_none(),
+        "the 10 s chunk finished before the server recorded {CUT_AFTER} of its tags: {cut:?}"
+    );
     assert_eq!(
         pusher.last_wire_span(),
         None,
@@ -124,7 +145,6 @@ async fn a_push_cut_off_mid_chunk_keeps_its_attempt_span() {
     let attempt = pusher
         .attempt_wire_span()
         .expect("the cut push already put media on the wire");
-    wait_recorded(&recorded, TAGS_PER_CHUNK + 1).await;
     let rec = recorded.lock().await;
     assert_eq!(
         attempt.first_ts_ms,
@@ -135,8 +155,13 @@ async fn a_push_cut_off_mid_chunk_keeps_its_attempt_span() {
         attempt.first_ts_ms > first.last_ts_ms,
         "{first:?} {attempt:?}"
     );
+    let recorded_max = u64::from(rec.iter().map(|r| r.timestamp_ms).max().unwrap());
     assert!(
-        attempt.last_ts_ms < attempt.first_ts_ms + 2_500,
+        attempt.last_ts_ms >= recorded_max,
+        "the attempt span covers every tag the server got: {attempt:?} max {recorded_max}"
+    );
+    assert!(
+        attempt.last_ts_ms < attempt.first_ts_ms + 9_000,
         "only part of chunk 2 went out: {attempt:?}"
     );
 }
