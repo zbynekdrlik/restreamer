@@ -168,17 +168,32 @@ async fn a_deliberate_stop_that_lasts_the_window_stops_the_delivery() {
     let mut r = rig(1).await;
     let mut tracker = Tracker::default();
     let t0 = Instant::now();
-    assert_eq!(r.watch.tick(&mut tracker, t0).await, None, "settling");
-    assert_eq!(r.watch.tick(&mut tracker, t0 + SETTLE).await, Some(3));
+    assert_eq!(
+        r.watch.tick_at(&mut tracker, t0, wall(t0)).await,
+        None,
+        "settling"
+    );
+    assert_eq!(
+        r.watch
+            .tick_at(&mut tracker, t0 + SETTLE, wall(t0 + SETTLE))
+            .await,
+        Some(3)
+    );
 
     let announced = t0 + SETTLE;
     r.watch
-        .tick(&mut tracker, announced + AFTER - Duration::from_secs(1))
+        .tick_at(
+            &mut tracker,
+            announced + AFTER - Duration::from_secs(1),
+            wall(announced + AFTER - Duration::from_secs(1)),
+        )
         .await;
     assert!(delivering(&r).await, "stopped before the window ended");
     assert_ne!(instance_status(&r).await, "deleted");
 
-    r.watch.tick(&mut tracker, announced + AFTER).await;
+    r.watch
+        .tick_at(&mut tracker, announced + AFTER, wall(announced + AFTER))
+        .await;
 
     assert!(
         !delivering(&r).await,
@@ -212,7 +227,13 @@ async fn a_deliberate_stop_that_lasts_the_window_stops_the_delivery() {
     assert!(deactivated, "no delivering_deactivated WS event");
 
     // Stopped once: the event no longer delivers, later ticks do nothing.
-    r.watch.tick(&mut tracker, announced + AFTER + SETTLE).await;
+    r.watch
+        .tick_at(
+            &mut tracker,
+            announced + AFTER + SETTLE,
+            wall(announced + AFTER + SETTLE),
+        )
+        .await;
     assert_eq!(
         drain(&mut r.audit_rx)
             .iter()
@@ -230,17 +251,28 @@ async fn a_publisher_back_within_the_window_cancels_the_auto_stop() {
     let mut r = rig(0).await;
     let mut tracker = Tracker::default();
     let t0 = Instant::now();
-    r.watch.tick(&mut tracker, t0).await;
-    assert_eq!(r.watch.tick(&mut tracker, t0 + SETTLE).await, Some(3));
+    r.watch.tick_at(&mut tracker, t0, wall(t0)).await;
+    assert_eq!(
+        r.watch
+            .tick_at(&mut tracker, t0 + SETTLE, wall(t0 + SETTLE))
+            .await,
+        Some(3)
+    );
 
     r.watch.inpoint.set_connected(true);
     r.watch
-        .tick(&mut tracker, t0 + Duration::from_secs(10 * 60))
+        .tick_at(
+            &mut tracker,
+            t0 + Duration::from_secs(10 * 60),
+            wall(t0 + Duration::from_secs(10 * 60)),
+        )
         .await;
     r.watch.inpoint.set_connected(false);
     let later = t0 + AFTER + SETTLE;
-    r.watch.tick(&mut tracker, later).await;
-    r.watch.tick(&mut tracker, later + AFTER).await;
+    r.watch.tick_at(&mut tracker, later, wall(later)).await;
+    r.watch
+        .tick_at(&mut tracker, later + AFTER, wall(later + AFTER))
+        .await;
 
     assert!(delivering(&r).await, "a returned publisher must cancel it");
     assert_ne!(instance_status(&r).await, "deleted");
@@ -325,15 +357,34 @@ async fn a_restart_after_the_auto_stop_is_not_stopped_again() {
     let r = rig(1).await;
     let mut tracker = Tracker::default();
     let t0 = Instant::now();
-    r.watch.tick(&mut tracker, t0).await;
-    assert_eq!(r.watch.tick(&mut tracker, t0 + SETTLE).await, Some(3));
+    r.watch.tick_at(&mut tracker, t0, wall(t0)).await;
+    assert_eq!(
+        r.watch
+            .tick_at(&mut tracker, t0 + SETTLE, wall(t0 + SETTLE))
+            .await,
+        Some(3)
+    );
     let announced = t0 + SETTLE;
-    r.watch.tick(&mut tracker, announced + AFTER).await;
+    r.watch
+        .tick_at(&mut tracker, announced + AFTER, wall(announced + AFTER))
+        .await;
     assert_eq!(instance_status(&r).await, "deleted", "precondition");
 
     let new_id = restart(&r, HETZNER_ID + 1).await;
-    r.watch.tick(&mut tracker, announced + AFTER + SETTLE).await;
-    r.watch.tick(&mut tracker, announced + AFTER * 3).await;
+    r.watch
+        .tick_at(
+            &mut tracker,
+            announced + AFTER + SETTLE,
+            wall(announced + AFTER + SETTLE),
+        )
+        .await;
+    r.watch
+        .tick_at(
+            &mut tracker,
+            announced + AFTER * 3,
+            wall(announced + AFTER * 3),
+        )
+        .await;
 
     assert!(
         delivering(&r).await,
@@ -351,11 +402,20 @@ async fn a_manual_stop_and_restart_drops_the_old_window() {
     let r = rig(1).await;
     let mut tracker = Tracker::default();
     let t0 = Instant::now();
-    r.watch.tick(&mut tracker, t0).await;
-    assert_eq!(r.watch.tick(&mut tracker, t0 + SETTLE).await, Some(3));
+    r.watch.tick_at(&mut tracker, t0, wall(t0)).await;
+    assert_eq!(
+        r.watch
+            .tick_at(&mut tracker, t0 + SETTLE, wall(t0 + SETTLE))
+            .await,
+        Some(3)
+    );
     let announced = t0 + SETTLE;
     r.watch
-        .tick(&mut tracker, announced + Duration::from_secs(60))
+        .tick_at(
+            &mut tracker,
+            announced + Duration::from_secs(60),
+            wall(announced + Duration::from_secs(60)),
+        )
         .await;
 
     orch_of(&r).stop_delivery(r.event_id).await.unwrap();
@@ -363,11 +423,19 @@ async fn a_manual_stop_and_restart_drops_the_old_window() {
         .await
         .unwrap();
     r.watch
-        .tick(&mut tracker, announced + Duration::from_secs(120))
+        .tick_at(
+            &mut tracker,
+            announced + Duration::from_secs(120),
+            wall(announced + Duration::from_secs(120)),
+        )
         .await;
     let new_id = restart(&r, HETZNER_ID + 1).await;
     r.watch
-        .tick(&mut tracker, announced + AFTER + Duration::from_secs(60))
+        .tick_at(
+            &mut tracker,
+            announced + AFTER + Duration::from_secs(60),
+            wall(announced + AFTER + Duration::from_secs(60)),
+        )
         .await;
 
     assert!(
@@ -385,9 +453,13 @@ async fn the_auto_stop_deletes_the_vps_with_its_own_reason() {
     let mut r = rig(1).await;
     let mut tracker = Tracker::default();
     let t0 = Instant::now();
-    r.watch.tick(&mut tracker, t0).await;
-    r.watch.tick(&mut tracker, t0 + SETTLE).await;
-    r.watch.tick(&mut tracker, t0 + SETTLE + AFTER).await;
+    r.watch.tick_at(&mut tracker, t0, wall(t0)).await;
+    r.watch
+        .tick_at(&mut tracker, t0 + SETTLE, wall(t0 + SETTLE))
+        .await;
+    r.watch
+        .tick_at(&mut tracker, t0 + SETTLE + AFTER, wall(t0 + SETTLE + AFTER))
+        .await;
 
     let rows = drain(&mut r.audit_rx);
     let deleted = rows
@@ -398,58 +470,46 @@ async fn the_auto_stop_deletes_the_vps_with_its_own_reason() {
     r.mock.verify().await;
 }
 
-/// The `action` row of `instance_id` persisted `minutes_ago` (as the watch
-/// writes it; `ended_at_chunk_id` 3).
-async fn persist_row(
-    pool: &sqlx::SqlitePool,
-    event_id: i64,
-    instance_id: i64,
-    action: Action,
-    minutes_ago: i64,
-) {
-    let (ws, _) = broadcast::channel(4);
-    let ts = (chrono::Utc::now() - chrono::Duration::minutes(minutes_ago))
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string();
-    db::audit::insert_batch(
-        pool,
-        &[AuditRow {
-            severity: rs_core::audit::Severity::Info,
-            source: rs_core::audit::Source::Delivery,
-            event_id: Some(event_id),
-            instance_id: Some(instance_id),
-            endpoint: None,
-            action,
-            detail: serde_json::json!({ "ended_at_chunk_id": 3, "resume_tracked": true }),
-            ts_override: Some(ts),
-        }],
-        &ws,
-    )
-    .await
-    .unwrap();
+/// The source end of `instance_id` on its row, `minutes_ago` (chunk 3).
+async fn persist_end(pool: &sqlx::SqlitePool, instance_id: i64, minutes_ago: i64) {
+    let mark = db::SourceEndMark {
+        at: chrono::Utc::now() - chrono::Duration::minutes(minutes_ago),
+        chunk_id: 3,
+    };
+    assert!(
+        db::set_delivery_instance_source_end(pool, instance_id, Some(mark))
+            .await
+            .unwrap()
+    );
 }
 
-/// #446 third review: OBS stopped on purpose 40 min ago (persisted), then
+/// The wall clock of a test instant: one fixed mapping per process, so the
+/// window measured on the row follows the instants the tests pass.
+fn wall(t: Instant) -> chrono::DateTime<chrono::Utc> {
+    static BASE: std::sync::LazyLock<(Instant, chrono::DateTime<chrono::Utc>)> =
+        std::sync::LazyLock::new(|| (Instant::now(), chrono::Utc::now()));
+    let (base_t, base_wall) = *BASE;
+    if t >= base_t {
+        base_wall + chrono::Duration::from_std(t - base_t).unwrap()
+    } else {
+        base_wall - chrono::Duration::from_std(base_t - t).unwrap()
+    }
+}
+
+/// #446 third review: OBS stopped on purpose 40 min ago (on the row), then
 /// a publisher came back (the host was restarted meanwhile, so the tracker
 /// starts fresh). The watch records the resume, and a later outage with no
 /// new deliberate stop never re-reads the old stop and stops the delivery.
 #[tokio::test]
 async fn a_resumed_stop_is_not_read_back_at_a_later_outage() {
     let mut r = rig(0).await;
-    persist_row(
-        &r.watch.pool,
-        r.event_id,
-        r.instance_id,
-        Action::SourceStoppedDeliberately,
-        40,
-    )
-    .await;
+    persist_end(&r.watch.pool, r.instance_id, 40).await;
     *r.watch.obs.write().await = None;
     let mut tracker = Tracker::default();
     let t0 = Instant::now();
 
     r.watch.inpoint.set_connected(true);
-    r.watch.tick(&mut tracker, t0).await;
+    r.watch.tick_at(&mut tracker, t0, wall(t0)).await;
     let rows = drain(&mut r.audit_rx);
     let resumed = rows
         .iter()
@@ -459,9 +519,15 @@ async fn a_resumed_stop_is_not_read_back_at_a_later_outage() {
     assert_eq!(resumed.event_id, Some(r.event_id));
 
     r.watch.inpoint.set_connected(false);
-    r.watch.tick(&mut tracker, t0 + SETTLE).await;
     r.watch
-        .tick(&mut tracker, t0 + Duration::from_secs(5 * 60))
+        .tick_at(&mut tracker, t0 + SETTLE, wall(t0 + SETTLE))
+        .await;
+    r.watch
+        .tick_at(
+            &mut tracker,
+            t0 + Duration::from_secs(5 * 60),
+            wall(t0 + Duration::from_secs(5 * 60)),
+        )
         .await;
 
     assert!(
@@ -481,7 +547,7 @@ async fn the_resume_is_recorded_once_and_only_after_a_stop() {
     let mut tracker = Tracker::default();
     let t0 = Instant::now();
     r.watch.inpoint.set_connected(true);
-    r.watch.tick(&mut tracker, t0).await;
+    r.watch.tick_at(&mut tracker, t0, wall(t0)).await;
     assert!(
         !drain(&mut r.audit_rx)
             .iter()
@@ -490,11 +556,22 @@ async fn the_resume_is_recorded_once_and_only_after_a_stop() {
     );
 
     r.watch.inpoint.set_connected(false);
-    r.watch.tick(&mut tracker, t0 + SETTLE).await;
-    assert_eq!(r.watch.tick(&mut tracker, t0 + SETTLE * 2).await, Some(3));
+    r.watch
+        .tick_at(&mut tracker, t0 + SETTLE, wall(t0 + SETTLE))
+        .await;
+    assert_eq!(
+        r.watch
+            .tick_at(&mut tracker, t0 + SETTLE * 2, wall(t0 + SETTLE * 2))
+            .await,
+        Some(3)
+    );
     r.watch.inpoint.set_connected(true);
-    r.watch.tick(&mut tracker, t0 + SETTLE * 3).await;
-    r.watch.tick(&mut tracker, t0 + SETTLE * 4).await;
+    r.watch
+        .tick_at(&mut tracker, t0 + SETTLE * 3, wall(t0 + SETTLE * 3))
+        .await;
+    r.watch
+        .tick_at(&mut tracker, t0 + SETTLE * 4, wall(t0 + SETTLE * 4))
+        .await;
 
     let rows = drain(&mut r.audit_rx);
     assert_eq!(

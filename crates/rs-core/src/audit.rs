@@ -324,12 +324,10 @@ pub enum Action {
     /// chunk of the source was announced to the VPS. Detail JSON:
     /// `{ended_at_chunk_id}`. Severity::Info. Not an outage.
     SourceStoppedDeliberately,
-    /// Host-side (#446): a publisher connected again on a delivery instance
-    /// that has a persisted deliberate stop (`source_stopped_deliberately`).
-    /// The newest of the two rows of the instance decides whether the stop
-    /// still counts for the auto-stop window after a host restart. Detail
-    /// JSON: `{stopped_at}` (the `ts` of the stop it closes, when known).
-    /// Severity::Info. Informational, no Discord.
+    /// Host-side (#446): a publisher connected again and the instance row's
+    /// deliberate source end (`delivery_instances.source_ended_at`) was
+    /// cleared. A trail row only: nothing decides from it. Detail JSON:
+    /// `{stopped_at}` (the end it cleared). Severity::Info. No Discord.
     SourceResumed,
     /// VPS-side (#408): the endpoint played the source out to the announced
     /// last chunk, closed its publish, and waits for the source. Detail
@@ -514,30 +512,6 @@ pub fn record(tx: &mpsc::Sender<AuditRow>, row: AuditRow) {
     }
 }
 
-/// Push an audit row the system later DECIDES on (#446: the deliberate stop
-/// and the resume rows the auto-stop reads back after a restart). Never
-/// dropped under pressure, whatever its severity: waits for room in the
-/// writer channel and keeps the channel's order with every row before it.
-/// `Err` only when the writer is gone (shutdown); the caller logs it.
-pub async fn record_awaited(tx: &mpsc::Sender<AuditRow>, row: AuditRow) -> Result<(), String> {
-    record_awaited_within(tx, row, AWAITED_AUDIT_BUDGET).await
-}
-
-/// #446: how long an awaited audit row may wait for room. A stalled audit
-/// writer (the SQLite lock storm of 2026-06-19) must never stall the
-/// source-end tick that drives the auto-stop.
-pub const AWAITED_AUDIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
-
-pub async fn record_awaited_within(
-    tx: &mpsc::Sender<AuditRow>,
-    row: AuditRow,
-    budget: std::time::Duration,
-) -> Result<(), String> {
-    tx.send_timeout(row, budget)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 /// #367: `detail.stage` of an A/V invariant row written by the ingest chunker.
 pub const AV_STAGE_INGEST: &str = "ingest";
 /// #367: `detail.stage` of an A/V invariant row written by a VPS pusher. The
@@ -641,10 +615,6 @@ pub async fn audit_writer_task(
         buf.clear();
     }
 }
-
-#[cfg(test)]
-#[path = "audit_awaited_tests.rs"]
-mod awaited_tests;
 
 #[cfg(test)]
 mod tests {

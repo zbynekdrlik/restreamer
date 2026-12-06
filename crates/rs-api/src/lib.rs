@@ -81,6 +81,8 @@ mod router_tests;
 pub mod s3_handlers;
 pub mod source_end;
 pub mod source_end_auto_stop;
+mod source_end_handoff;
+mod source_end_mark;
 pub mod state;
 pub mod status_summary;
 pub mod stream_handlers;

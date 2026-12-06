@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rs_core::db;
-use rs_core::models::WsEvent;
+use rs_core::models::{DeliveryInstance, StreamingEvent, WsEvent};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
@@ -117,41 +117,40 @@ impl DeliveryOrchestrator {
         let instance_id = instance.id;
 
         // #446 (the 2.12. case): the operator ended the program in OBS and the
-        // rig was switched off before the auto-stop window ran out. A
-        // persisted deliberate stop older than the window, with no resume
-        // since, is stopped now instead of re-armed. A younger one is
-        // re-armed and the source-end watch finishes its window. The stop
-        // (up to ~25 s of log capture plus the Hetzner delete) runs in a
-        // tracked background task: boot goes on to the #352 sweep.
-        if let Some(ended_for) = self.source_end_window_over(event_id, instance_id).await {
-            info!(
+        // rig was switched off before the auto-stop window ran out. The
+        // instance's row end is older than the window and no publisher is
+        // connected: boot never stops inline (a publisher may be reconnecting
+        // after a deploy restart) and does not re-arm (the re-init would push
+        // rescue to every destination). It hands the instance to the
+        // source-end watch: stopped after the grace, re-armed when a publisher
+        // comes back. A younger end is re-armed; the watch counts its window
+        // from the row.
+        if self
+            .source_end_window_over(event_id, instance_id)
+            .await
+            .is_some()
+        {
+            self.hand_off_source_end(
                 event_id,
                 instance_id,
-                ended_for_secs = ended_for.as_secs(),
-                "Boot delivery reconcile: the source ended on purpose longer than the \
-                 auto-stop window ago, stopping the delivery instead of re-arming it"
+                crate::source_end_auto_stop::HandoffKind::Boot,
             );
-            let orch = Arc::clone(self);
-            let ws = ws_tx.clone();
-            self.stops().spawn(async move {
-                let stopped = orch
-                    .stop_after_source_end(
-                        orch.audit_tx(),
-                        Some(&ws),
-                        &event,
-                        instance_id,
-                        ended_for,
-                        "boot",
-                    )
-                    .await;
-                info!(
-                    event_id,
-                    instance_id, stopped, "Boot delivery reconcile: source-end auto-stop finished"
-                );
-            });
             return Ok(());
         }
 
+        self.rearm_on_boot(&event, &instance, ws_tx).await
+    }
+
+    /// Boot's re-arm of a live instance (branches 3a-3c below); also the
+    /// source-end watch's when a publisher came back for a boot hand-off.
+    pub(crate) async fn rearm_on_boot(
+        self: &Arc<Self>,
+        event: &StreamingEvent,
+        instance: &DeliveryInstance,
+        ws_tx: broadcast::Sender<WsEvent>,
+    ) -> anyhow::Result<()> {
+        let event_id = event.id;
+        let instance_id = instance.id;
         info!(
             event_id,
             instance_id,

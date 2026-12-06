@@ -58,6 +58,9 @@ pub struct DeliveryOrchestrator {
     /// #446: the stops in flight in this process and the stops boot spawned
     /// (`delivery_stop.rs`).
     stops: Arc<crate::delivery_stop::StopTracker>,
+    /// #446: instances boot reconcile / the failed reaper handed to the
+    /// source-end watch (`source_end_handoff.rs`).
+    source_end_handoffs: crate::source_end_auto_stop::Handoffs,
     /// #446 review: the ingest state, so boot reconcile and the failed
     /// reaper never auto-stop a delivery whose publisher is connected.
     /// `None` until wired (`set_inpoint`; tests without an ingest).
@@ -153,6 +156,7 @@ impl DeliveryOrchestrator {
             disk_critical: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_capture_env: Default::default(),
             stops: Default::default(),
+            source_end_handoffs: Default::default(),
             inpoint: Default::default(),
         })
     }
@@ -170,6 +174,7 @@ impl DeliveryOrchestrator {
             disk_critical: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_capture_env: Default::default(),
             stops: Default::default(),
+            source_end_handoffs: Default::default(),
             inpoint: Default::default(),
         }
     }
@@ -212,6 +217,10 @@ impl DeliveryOrchestrator {
 
     pub(crate) fn stops(&self) -> &crate::delivery_stop::StopTracker {
         &self.stops
+    }
+
+    pub(crate) fn source_end_handoffs(&self) -> &crate::source_end_auto_stop::Handoffs {
+        &self.source_end_handoffs
     }
 
     /// Wire the ingest state (#446 review). `AppState` calls it again

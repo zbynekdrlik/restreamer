@@ -1,12 +1,10 @@
 //! Review of #446, the 2.12.2026 case (event 9396): the operator stopped OBS
 //! on purpose at 19:37 UTC and switched the rig off at 19:51; the VPS kept
-//! running ~3 days. The host was off, so the in-memory window never ran out.
-//! At the next boot the deliberate stop is read back from its persisted
-//! `source_stopped_deliberately` row: older than the window with no
-//! `source_resumed` row after it, the delivery is stopped instead of
-//! re-armed; younger, the window goes on counting from the persisted time; a
-//! resume after it (OBS published again) keeps the old behaviour, whatever
-//! the pruned chunk records say.
+//! running ~3 days. Since the architecture rework the end is read back from
+//! the instance row (`delivery_instances.source_ended_at`): a younger end is
+//! re-armed at boot and the watch counts its window from the row; an older
+//! one is handed to the watch (`source_end_column_tests.rs`); a publisher
+//! already connected re-arms; audit rows never decide.
 
 use chrono::Utc;
 use rs_core::audit::{Severity, Source};
@@ -16,13 +14,32 @@ use super::*;
 const BOOT_HETZNER_ID: i64 = 178693452;
 
 struct Boot {
+    _audit_rx: mpsc::Receiver<AuditRow>,
     pool: sqlx::SqlitePool,
     orch: Arc<DeliveryOrchestrator>,
-    audit_rx: mpsc::Receiver<AuditRow>,
     mock: MockServer,
     event_id: i64,
     instance_id: i64,
     _dir: tempfile::TempDir,
+}
+
+/// The `source_ended_at` end at chunk 3 on the instance row, `minutes_ago`.
+async fn persist_deliberate_stop(
+    pool: &sqlx::SqlitePool,
+    _event_id: i64,
+    instance_id: i64,
+    chunk: i64,
+    minutes_ago: i64,
+) {
+    let mark = db::SourceEndMark {
+        at: Utc::now() - chrono::Duration::minutes(minutes_ago),
+        chunk_id: chunk,
+    };
+    assert!(
+        db::set_delivery_instance_source_end(pool, instance_id, Some(mark))
+            .await
+            .unwrap()
+    );
 }
 
 /// The event delivering with chunks 1..=3 on S3, its instance `delivering`,
@@ -96,42 +113,12 @@ async fn boot(minutes_ago: i64, deletes: u64) -> Boot {
     Boot {
         pool,
         orch: Arc::new(orch),
-        audit_rx,
+        _audit_rx: audit_rx,
         mock,
         event_id,
         instance_id,
         _dir: dir,
     }
-}
-
-/// The `source_stopped_deliberately` row the watch writes, `minutes_ago`.
-async fn persist_deliberate_stop(
-    pool: &sqlx::SqlitePool,
-    event_id: i64,
-    instance_id: i64,
-    chunk: i64,
-    minutes_ago: i64,
-) {
-    let (ws, _) = broadcast::channel(4);
-    let ts = (Utc::now() - chrono::Duration::minutes(minutes_ago))
-        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-        .to_string();
-    db::audit::insert_batch(
-        pool,
-        &[AuditRow {
-            severity: Severity::Info,
-            source: Source::Delivery,
-            event_id: Some(event_id),
-            instance_id: Some(instance_id),
-            endpoint: None,
-            action: Action::SourceStoppedDeliberately,
-            detail: serde_json::json!({ "ended_at_chunk_id": chunk, "resume_tracked": true }),
-            ts_override: Some(ts),
-        }],
-        &ws,
-    )
-    .await
-    .unwrap();
 }
 
 async fn reconcile(b: &Boot) {
@@ -175,39 +162,11 @@ async fn row_status(b: &Boot) -> String {
         .status
 }
 
-/// The 2.12. case: the host boots 3 days after a deliberate stop. The
-/// delivery is stopped (VPS deleted), not re-armed.
-#[tokio::test]
-async fn boot_after_a_deliberate_stop_older_than_the_window_stops_the_delivery() {
-    let mut b = boot(3 * 24 * 60, 1).await;
-
-    reconcile(&b).await;
-
-    assert!(
-        !take_rearmed(&b).await,
-        "boot re-armed a delivery whose source ended on purpose days ago"
-    );
-    assert_eq!(row_status(&b).await, "deleted");
-    assert!(!flag(&b).await, "the dashboard still shows it delivering");
-    let rows = drain(&mut b.audit_rx);
-    let deleted = rows
-        .iter()
-        .find(|r| r.action == Action::VpsDeleted)
-        .expect("no vps_deleted row");
-    assert_eq!(deleted.detail["reason"], "source_end_auto_stop");
-    assert!(
-        rows.iter()
-            .any(|r| r.action == Action::DeliveryAutoStoppedAfterSourceEnd),
-        "the operator is not told: {rows:?}"
-    );
-    b.mock.verify().await;
-}
-
 /// A deliberate stop 10 min before the boot: the delivery is re-armed, and
-/// the watch stops it when the persisted window runs out (20 min later), not
-/// a full window after the boot.
+/// the watch stops it when the window on the row runs out (20 min later),
+/// not a full window after the boot.
 #[tokio::test]
-async fn boot_inside_the_window_resumes_it_from_the_persisted_time() {
+async fn boot_inside_the_window_resumes_it_from_the_row() {
     let b = boot(10, 1).await;
 
     reconcile(&b).await;
@@ -230,121 +189,67 @@ async fn boot_inside_the_window_resumes_it_from_the_persisted_time() {
     };
     let mut tracker = Tracker::default();
     let t0 = Instant::now();
-    watch.tick(&mut tracker, t0).await;
+    let wall0 = Utc::now();
+    watch.tick_at(&mut tracker, t0, wall0).await;
     watch
-        .tick(&mut tracker, t0 + Duration::from_secs(19 * 60))
+        .tick_at(
+            &mut tracker,
+            t0 + Duration::from_secs(19 * 60),
+            wall0 + chrono::Duration::minutes(19),
+        )
         .await;
     assert!(
         flag(&b).await,
-        "stopped before the persisted window ran out"
+        "stopped before the window on the row ran out"
     );
     assert_ne!(row_status(&b).await, "deleted");
 
     watch
-        .tick(&mut tracker, t0 + Duration::from_secs(20 * 60 + 5))
+        .tick_at(
+            &mut tracker,
+            t0 + Duration::from_secs(20 * 60 + 5),
+            wall0 + chrono::Duration::seconds(20 * 60 + 5),
+        )
         .await;
     assert!(
         !flag(&b).await,
-        "the window did not resume from the persisted deliberate stop"
+        "the window did not resume from the instance row"
     );
     assert_eq!(row_status(&b).await, "deleted");
     b.mock.verify().await;
 }
 
-/// Delete every chunk record of the event (the boot prune of sent chunks
-/// older than an hour, or a wipe).
-async fn prune_chunks(b: &Boot) {
-    sqlx::query("DELETE FROM chunk_records WHERE streaming_event_id = ?1")
-        .bind(b.event_id)
-        .execute(&b.pool)
-        .await
-        .unwrap();
-}
-
-/// #446 third review: OBS stopped on purpose 3 days ago and published again
-/// (`source_resumed`), and the boot prune removed the chunk records. The
-/// resume, not the chunks, says the stop no longer counts: boot re-arms.
+/// The audit log never decides: a `source_stopped_deliberately` row of any
+/// release, 3 days old, with no end on the instance row (an OBS that came
+/// back, a lost write of the older release) re-arms at boot.
 #[tokio::test]
-async fn boot_after_a_resumed_stop_with_pruned_chunks_does_not_stop() {
-    let b = boot(3 * 24 * 60, 0).await;
-    persist_row(
-        &b.pool,
-        b.event_id,
-        b.instance_id,
-        Action::SourceResumed,
-        3 * 24 * 60 - 5,
-    )
-    .await;
-    prune_chunks(&b).await;
-
-    reconcile(&b).await;
-
-    assert!(take_rearmed(&b).await, "boot did not re-arm the delivery");
-    assert!(
-        flag(&b).await,
-        "boot stopped a delivery whose OBS came back"
-    );
-    assert_ne!(row_status(&b).await, "deleted");
-    b.mock.verify().await;
-}
-
-/// #446 third review: a deliberate stop with no resume, older than the
-/// window, is stopped at boot whatever the chunk records say (wiped, and the
-/// sequence restarted past its `ended_at_chunk_id`).
-#[tokio::test]
-async fn boot_after_an_unresumed_stop_stops_whatever_the_chunks_say() {
-    let b = boot(3 * 24 * 60, 1).await;
-    prune_chunks(&b).await;
-    for n in 0..5 {
-        let id = db::insert_chunk(
-            &b.pool,
-            b.event_id,
-            &format!("/tmp/w{n}.bin"),
-            10,
-            "m",
-            2000,
-        )
-        .await
-        .unwrap();
-        db::set_chunk_sent(&b.pool, id).await.unwrap();
-    }
-
-    reconcile(&b).await;
-
-    assert!(!take_rearmed(&b).await, "boot re-armed it");
-    assert_eq!(row_status(&b).await, "deleted");
-    assert!(!flag(&b).await);
-    b.mock.verify().await;
-}
-
-/// #446 upgrade risk: the only deliberate stop of the instance was written 3
-/// days ago by a release before #446 (no `resume_tracked` marker). That
-/// release never wrote `source_resumed`, so OBS may well have come back
-/// since: the first boot after the upgrade re-arms the delivery, it never
-/// stops it on that row.
-#[tokio::test]
-async fn boot_after_an_upgrade_ignores_a_stop_row_of_the_older_release() {
+async fn boot_ignores_stop_rows_in_the_audit_log() {
     let b = boot(0, 0).await;
-    sqlx::query("DELETE FROM audit_log")
-        .execute(&b.pool)
-        .await
-        .unwrap();
+    assert!(
+        db::set_delivery_instance_source_end(&b.pool, b.instance_id, None)
+            .await
+            .unwrap()
+    );
     let (ws, _) = broadcast::channel(4);
     let ts = (Utc::now() - chrono::Duration::days(3))
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string();
+    let row = |detail| AuditRow {
+        severity: Severity::Info,
+        source: Source::Delivery,
+        event_id: Some(b.event_id),
+        instance_id: Some(b.instance_id),
+        endpoint: None,
+        action: Action::SourceStoppedDeliberately,
+        detail,
+        ts_override: Some(ts.clone()),
+    };
     db::audit::insert_batch(
         &b.pool,
-        &[AuditRow {
-            severity: Severity::Info,
-            source: Source::Delivery,
-            event_id: Some(b.event_id),
-            instance_id: Some(b.instance_id),
-            endpoint: None,
-            action: Action::SourceStoppedDeliberately,
-            detail: serde_json::json!({ "ended_at_chunk_id": 3 }),
-            ts_override: Some(ts),
-        }],
+        &[
+            row(serde_json::json!({ "ended_at_chunk_id": 3 })),
+            row(serde_json::json!({ "ended_at_chunk_id": 3, "resume_tracked": true })),
+        ],
         &ws,
     )
     .await
@@ -353,13 +258,57 @@ async fn boot_after_an_upgrade_ignores_a_stop_row_of_the_older_release() {
     reconcile(&b).await;
 
     assert!(take_rearmed(&b).await, "boot did not re-arm the delivery");
-    assert!(
-        flag(&b).await,
-        "boot stopped a delivery on a stop row of the older release"
-    );
+    assert!(flag(&b).await, "boot stopped a delivery on an audit row");
+    assert!(!b.orch.source_end_handoffs().contains(b.instance_id));
     assert_ne!(row_status(&b).await, "deleted");
     b.mock.verify().await;
 }
 
-#[path = "source_end_review_tests.rs"]
-mod review;
+/// Boot with an old end but a publisher already connected: the source is
+/// back, the delivery is re-armed (the watch clears the end).
+#[tokio::test]
+async fn boot_with_a_publisher_connected_never_hands_off() {
+    let b = boot(3 * 24 * 60, 0).await;
+    let inpoint = InpointState::new();
+    inpoint.set_connected(true);
+    b.orch.set_inpoint(inpoint);
+
+    reconcile(&b).await;
+
+    assert!(take_rearmed(&b).await, "boot did not re-arm the delivery");
+    assert!(!b.orch.source_end_handoffs().contains(b.instance_id));
+    assert!(flag(&b).await);
+    assert_ne!(row_status(&b).await, "deleted");
+    b.mock.verify().await;
+}
+
+/// The verdict boot and the failed reaper share: over the window from the
+/// row, never while a publisher is connected, never when disabled.
+#[tokio::test]
+async fn the_window_over_verdict_reads_the_row() {
+    let b = boot(3 * 24 * 60, 0).await;
+    let inpoint = InpointState::new();
+    b.orch.set_inpoint(inpoint.clone());
+    assert!(
+        b.orch
+            .source_end_window_over(b.event_id, b.instance_id)
+            .await
+            .is_some()
+    );
+    inpoint.set_connected(true);
+    assert_eq!(
+        b.orch
+            .source_end_window_over(b.event_id, b.instance_id)
+            .await,
+        None
+    );
+    inpoint.set_connected(false);
+    persist_deliberate_stop(&b.pool, b.event_id, b.instance_id, 3, 29).await;
+    assert_eq!(
+        b.orch
+            .source_end_window_over(b.event_id, b.instance_id)
+            .await,
+        None,
+        "29 min is inside the 30 min window"
+    );
+}

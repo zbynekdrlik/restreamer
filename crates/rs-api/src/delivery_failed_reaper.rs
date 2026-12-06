@@ -21,10 +21,12 @@
 //!   `failed_delivery_rearmed`): the 2.12. loss was host-side and the VPS kept
 //!   running, so normal monitoring resumes. Not re-armed: a row that is not
 //!   the event's newest instance (torn down), and one whose source ended on
-//!   purpose longer than the auto-stop window ago with no resume since
-//!   (stopped through `stop_after_source_end`, the 2.12. case at the next
-//!   boot). An answering VPS whose event no longer delivers (or has no event
-//!   row) is torn down like a silent one;
+//!   purpose longer than the auto-stop window ago (the instance row's
+//!   `source_ended_at`): handed to the source-end watch, which stops it
+//!   unless a publisher comes back within the grace (the 2.12. case at the
+//!   next boot; never an inline stop; the sweep skips a handed-over row). An
+//!   answering VPS whose event no longer delivers (or has no event row) is
+//!   torn down like a silent one;
 //! - claims the row atomically (`failed -> deleted`) before any teardown, so a
 //!   concurrent Start stale-row cleanup, Stop or re-arm wins and the sweep
 //!   skips it;
@@ -134,6 +136,13 @@ impl DeliveryOrchestrator {
         };
 
         for (inst, secs) in due {
+            if self.source_end_handoffs().contains(inst.id) {
+                info!(
+                    instance_id = inst.id,
+                    "failed-instance reaper: handed to the source-end watch, skipping (#446)"
+                );
+                continue;
+            }
             self.reap_one_failed(&inst, secs, existing.contains(&inst.hetzner_id), ws_tx)
                 .await;
         }
@@ -170,16 +179,14 @@ impl DeliveryOrchestrator {
                             self.rearm_failed(inst, secs_without_health, ws_tx).await;
                             return;
                         }
-                        Some(Answering::SourceEnded(ended_for)) => {
-                            self.stop_after_source_end(
-                                self.audit_tx(),
-                                ws_tx,
-                                &event,
+                        Some(Answering::SourceEnded) => {
+                            // Never inline: the source-end watch stops it
+                            // unless a publisher comes back within the grace.
+                            self.hand_off_source_end(
+                                event.id,
                                 inst.id,
-                                ended_for,
-                                "failed_reaper",
-                            )
-                            .await;
+                                crate::source_end_auto_stop::HandoffKind::FailedReaper,
+                            );
                             return;
                         }
                         Some(Answering::NotNewest) => warn!(
@@ -296,7 +303,7 @@ impl DeliveryOrchestrator {
             }
         }
         Some(match self.source_end_window_over(event_id, inst.id).await {
-            Some(ended_for) => Answering::SourceEnded(ended_for),
+            Some(_) => Answering::SourceEnded,
             None => Answering::Rearm,
         })
     }
@@ -315,7 +322,7 @@ impl DeliveryOrchestrator {
     /// health monitor restarted and tracked in `poll_handles` (Stop aborts
     /// it), `vps_reachable` closes the reachability episode the loss opened,
     /// and `failed_delivery_rearmed` records it.
-    async fn rearm_failed(
+    pub(crate) async fn rearm_failed(
         self: &Arc<Self>,
         inst: &DeliveryInstance,
         secs_without_health: u64,
@@ -495,8 +502,9 @@ impl DeliveryOrchestrator {
 enum Answering {
     /// The event's newest instance, source not ended past the window.
     Rearm,
-    /// Its source ended on purpose this long ago, past the window: stop it.
-    SourceEnded(Duration),
+    /// Its source ended on purpose longer than the window ago: hand it to
+    /// the source-end watch (#446 rework, never an inline stop).
+    SourceEnded,
     /// A newer instance of the event exists: tear this one down.
     NotNewest,
 }

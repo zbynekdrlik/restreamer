@@ -108,7 +108,7 @@ async fn take_rearmed(r: &Rig) -> bool {
 /// from the row's time, not from the restart.
 #[tokio::test]
 async fn the_mark_survives_a_restart_and_the_window_resumes_from_it() {
-    let mut r = rig(1).await;
+    let r = rig(1).await;
     let wall0 = Utc::now();
     let t0 = Instant::now();
     let mut tracker = Tracker::default();
@@ -158,7 +158,7 @@ async fn the_mark_survives_a_restart_and_the_window_resumes_from_it() {
 /// the VPS accepted the end (not the time of the healing write).
 #[tokio::test]
 async fn a_failed_mark_write_heals_on_the_next_tick() {
-    let mut r = rig(0).await;
+    let r = rig(0).await;
     block_mark_writes(&r).await;
     let wall0 = Utc::now();
     let t0 = Instant::now();
@@ -192,7 +192,7 @@ async fn a_failed_mark_write_heals_on_the_next_tick() {
 /// the next tick of the same connect.
 #[tokio::test]
 async fn a_resume_clears_the_mark_and_a_failed_clear_heals() {
-    let mut r = rig(0).await;
+    let r = rig(0).await;
     let wall0 = Utc::now();
     let t0 = Instant::now();
     let mut tracker = Tracker::default();
@@ -227,6 +227,13 @@ async fn boot_with_an_old_mark_and_a_publisher_back_inside_the_grace_keeps_the_d
     set_mark(&r, minutes(3 * 24 * 60)).await;
     set_obs(&r, None).await;
     orch_of(&r).set_inpoint(r.watch.inpoint.clone());
+    // The re-armed poll_and_init waits on Hetzner (the test aborts it); a
+    // 404 would fail it at once and mark the row `failed`.
+    Mock::given(method("GET"))
+        .and(path(format!("/servers/{HETZNER_ID}")))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(600)))
+        .mount(&r.mock)
+        .await;
 
     boot_reconcile(&r).await;
     assert_eq!(instance_status(&r).await, "delivering");
@@ -403,5 +410,109 @@ async fn already_stopping_keeps_the_window_and_a_failed_other_stop_is_retried() 
         .await;
     assert_eq!(instance_status(&r).await, "deleted");
     assert!(!delivering(&r).await);
+    r.mock.verify().await;
+}
+
+/// An end on the row older than a publisher this watch saw is stale (its
+/// clear was never due: the event did not deliver at the connect). It is
+/// cleared, never counted: the delivery is not stopped.
+#[tokio::test]
+async fn an_end_older_than_a_seen_publisher_is_cleared_not_counted() {
+    let r = rig(0).await;
+    set_mark(&r, minutes(31)).await;
+    set_obs(&r, None).await;
+    db::set_delivering_activated(&r.watch.pool, r.event_id, false)
+        .await
+        .unwrap();
+    let t0 = Instant::now();
+    let mut tracker = Tracker::default();
+    r.watch.inpoint.set_connected(true);
+    r.watch.tick_at(&mut tracker, t0, Utc::now()).await;
+    assert!(
+        mark(&r).await.is_some(),
+        "precondition: nothing to clear yet"
+    );
+
+    db::set_delivering_activated(&r.watch.pool, r.event_id, true)
+        .await
+        .unwrap();
+    r.watch.inpoint.set_connected(false);
+    r.watch
+        .tick_at(&mut tracker, t0 + past_grace(), Utc::now())
+        .await;
+    assert_eq!(mark(&r).await, None);
+    assert!(delivering(&r).await);
+    assert_ne!(instance_status(&r).await, "deleted");
+    r.mock.verify().await;
+}
+
+/// A `failed` instance the failed reaper handed over: stopped by the watch
+/// after the grace (trigger `failed_reaper`).
+#[tokio::test]
+async fn a_failed_reaper_hand_off_is_stopped_after_the_grace() {
+    let mut r = rig(1).await;
+    db::update_delivery_instance_status(&r.watch.pool, r.instance_id, "failed")
+        .await
+        .unwrap();
+    set_mark(&r, minutes(3 * 60)).await;
+    set_obs(&r, None).await;
+    let mut tracker = Tracker::default();
+    // The watch's own window stop would name the trigger `watch`.
+    let t0 = Instant::now();
+    r.watch.tick_at(&mut tracker, t0, Utc::now()).await;
+    orch_of(&r).hand_off_source_end(
+        r.event_id,
+        r.instance_id,
+        crate::source_end_auto_stop::HandoffKind::FailedReaper,
+    );
+
+    r.watch
+        .tick_at(&mut tracker, Instant::now(), Utc::now())
+        .await;
+    assert_eq!(
+        instance_status(&r).await,
+        "failed",
+        "stopped inside the grace"
+    );
+
+    r.watch
+        .tick_at(&mut tracker, Instant::now() + past_grace(), Utc::now())
+        .await;
+    assert_eq!(instance_status(&r).await, "deleted");
+    let rows = drain(&mut r.audit_rx);
+    let auto = rows
+        .iter()
+        .find(|row| row.action == Action::DeliveryAutoStoppedAfterSourceEnd)
+        .unwrap_or_else(|| panic!("no auto-stop row: {rows:?}"));
+    assert_eq!(auto.detail["trigger"], "failed_reaper");
+    assert!(!orch_of(&r).source_end_handoffs().contains(r.instance_id));
+    r.mock.verify().await;
+}
+
+/// A publisher back inside the grace of a failed-reaper hand-off: the
+/// instance is re-armed (`failed -> delivering`, health monitor) and kept.
+#[tokio::test]
+async fn a_failed_reaper_hand_off_with_a_publisher_back_is_rearmed() {
+    let r = rig(0).await;
+    db::update_delivery_instance_status(&r.watch.pool, r.instance_id, "failed")
+        .await
+        .unwrap();
+    set_mark(&r, minutes(3 * 60)).await;
+    set_obs(&r, None).await;
+    orch_of(&r).hand_off_source_end(
+        r.event_id,
+        r.instance_id,
+        crate::source_end_auto_stop::HandoffKind::FailedReaper,
+    );
+    let mut tracker = Tracker::default();
+    r.watch.inpoint.set_connected(true);
+    r.watch
+        .tick_at(&mut tracker, Instant::now(), Utc::now())
+        .await;
+
+    assert_eq!(instance_status(&r).await, "delivering");
+    assert!(take_rearmed(&r).await, "no health monitor restarted");
+    assert!(!orch_of(&r).source_end_handoffs().contains(r.instance_id));
+    assert_eq!(mark(&r).await, None);
     r.mock.verify().await;
 }
