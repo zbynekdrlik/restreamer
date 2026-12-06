@@ -28,6 +28,10 @@ pub struct RtmpPusher {
     /// #424: the wire span of the last SUCCESSFUL `push_flv_bytes` (cleared
     /// when a push starts), for the VPS per-chunk push log.
     last_wire_span: Option<crate::WireSpan>,
+    /// #449: the wire span the LATEST `push_flv_bytes` put on the wire so
+    /// far, noted per sent tag (cancel-safe) and kept when the push failed
+    /// or was cut off, for the push death row's `first_ts` / `last_ts`.
+    attempt_wire_span: Option<crate::WireSpan>,
 }
 
 /// Catch-up factor expressed as percent of real-time. 120 = at most 1.2×
@@ -175,6 +179,7 @@ impl RtmpPusher {
             av_guard: AvInvariantGuard::default(),
             av_events: Vec::new(),
             last_wire_span: None,
+            attempt_wire_span: None,
         }
     }
 
@@ -183,6 +188,12 @@ impl RtmpPusher {
     /// failed one.
     pub fn last_wire_span(&self) -> Option<crate::WireSpan> {
         self.last_wire_span
+    }
+
+    /// #449: first/last outgoing media ts the LATEST `push_flv_bytes` put on
+    /// the wire, kept when that push failed or was cancelled mid-chunk.
+    pub fn attempt_wire_span(&self) -> Option<crate::WireSpan> {
+        self.attempt_wire_span
     }
 
     pub fn last_output_ts_ms(&self) -> u64 {
@@ -518,6 +529,7 @@ impl RtmpPusher {
     /// stays monotonic and continuous across chunk boundaries (#103).
     pub async fn push_flv_bytes(&mut self, bytes: &[u8]) -> Result<(), PushError> {
         self.last_wire_span = None;
+        self.attempt_wire_span = None;
         // Lazy connect.
         if self.session.is_none() {
             let is_reconnect = self.state.last_output_ts_ms > 0;
@@ -656,6 +668,7 @@ impl RtmpPusher {
                 }
                 self.state.last_output_ts_ms = self.state.last_output_ts_ms.max(output_ts_u64);
                 crate::WireSpan::note(&mut wire_span, output_ts_u64);
+                crate::WireSpan::note(&mut self.attempt_wire_span, output_ts_u64);
             }
         }
 
