@@ -81,19 +81,17 @@ fn a_given_up_reconnect_is_not_a_stopped_output() {
     assert!(!s.stream_output_stopped());
 }
 
-/// A disconnected OBS knows nothing, and losing it forgets the idle status.
+/// A disconnected OBS knows nothing, and losing it forgets the stop.
 #[test]
 fn a_disconnected_obs_is_never_stopped() {
     let mut s = ObsState {
         connected: true,
         output_state: Some(OUTPUT_STOPPED.to_string()),
         stopped_deliberately: true,
-        stream_idle_at_connect: true,
         ..Default::default()
     };
     assert!(s.stream_output_stopped());
     s.mark_disconnected();
-    assert!(!s.stream_idle_at_connect);
     s.connected = true;
     assert!(!s.stream_output_stopped());
     let gone = ObsState {

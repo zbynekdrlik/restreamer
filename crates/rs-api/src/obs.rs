@@ -48,11 +48,6 @@ pub struct ObsState {
     /// about another publisher dropping now (CI's ffmpeg publisher).
     #[serde(skip)]
     pub stopped_at: Option<std::time::Instant>,
-    /// The connect-time `GetStreamStatus` said the stream output is neither
-    /// active nor reconnecting (#446 upgrade adoption). Missing fields count
-    /// as unknown (false).
-    #[serde(skip)]
-    pub stream_idle_at_connect: bool,
 }
 
 impl ObsState {
@@ -66,7 +61,6 @@ impl ObsState {
         self.output_state = None;
         self.stopped_deliberately = false;
         self.stopped_at = None;
-        self.stream_idle_at_connect = false;
     }
 
     /// OBS says for sure that the operator stopped its stream output (#446):
@@ -481,12 +475,8 @@ async fn handle_obs_message(
                     let timecode = response_data["outputTimecode"]
                         .as_str()
                         .map(|s| s.to_string());
-                    let reconnecting = response_data["outputReconnecting"].as_bool();
                     let mut s = state.write().await;
                     s.streaming = active;
-                    s.stream_idle_at_connect = response_data["outputActive"].as_bool()
-                        == Some(false)
-                        && reconnecting == Some(false);
                     s.stream_timecode = if active { timecode } else { None };
                     let _ = ws_tx.send(s.to_ws_event());
                 }

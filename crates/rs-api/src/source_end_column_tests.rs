@@ -361,6 +361,14 @@ async fn a_reconnecting_or_unknown_obs_is_not_adopted_until_it_reports_stopped()
     r.watch.tick_at(&mut tracker, t0 + SETTLE * 3, wall0).await;
     assert_eq!(mark(&r).await, None, "an unknown OBS was adopted");
 
+    // STOPPED straight from RECONNECTING (OBS gave up: an outage) is not the
+    // operator's Stop.
+    let mut outage = obs_output("OBS_WEBSOCKET_OUTPUT_STOPPED");
+    outage.stopped_deliberately = false;
+    set_obs(&r, Some(outage)).await;
+    r.watch.tick_at(&mut tracker, t0 + SETTLE * 3, wall0).await;
+    assert_eq!(mark(&r).await, None, "an outage STOPPED was adopted");
+
     set_obs(&r, Some(obs_output("OBS_WEBSOCKET_OUTPUT_STOPPED"))).await;
     let wall1 = wall0 + minutes(1);
     r.watch.tick_at(&mut tracker, t0 + SETTLE * 4, wall1).await;
