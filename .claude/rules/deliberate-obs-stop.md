@@ -136,17 +136,30 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
   drop, also on an error or a dropped future). A stop that finds its instance
   in flight returns `StopOutcome::AlreadyStopping`; no instance left is
   `NoInstance`; only `Stopped` did the teardown. The row is still marked
-  `stopping` (CAS from the status read inside the in-flight slot), but only
-  as a recovery fact: a stop that dies after it (power-off during the ~25 s
-  capture, a DB error) leaves a `stopping` row with no owner.
+  `stopping`, but only as a recovery fact: a stop that dies after it
+  (power-off during the ~25 s capture, a DB error) leaves a `stopping` row
+  with no owner. The mark overwrites ANY status but `deleted`
+  (`db::mark_delivery_instance_stopping`, after the poll task is aborted):
+  `poll_and_init` and the health monitor write the status unconditionally,
+  and a CAS from the status the stop had read lost to them, so an operator
+  Stop during the spawn deleted nothing and the VPS billed on (fourth
+  review). Only a `deleted` row (the failed reaper's claim, Start's stale
+  cleanup: both delete the VPS themselves) makes the stop back off.
   `resume_orphaned_stops` finishes it (`vps_deleted reason=orphaned_stop`,
   flag cleared when no newer or live instance) at boot (a tracked background
   task) and at the start of every failed-instance sweep; an operator Stop on
   such a row runs the teardown again. Before, every later Stop returned Ok
   and boot, the failed reaper and the #352 reaper all skipped the row.
-- `stop_after_source_end` clears the flag, sends the WS event and writes
-  `delivery_auto_stopped_after_source_end` ONLY on `StopOutcome::Stopped`. An
-  auto-stop that meets a stop in flight, or no instance, claims nothing.
+- `stop_after_source_end` takes the INSTANCE whose window ran out (watch,
+  boot and the failed reaper all name it) and stops only that one, never the
+  event's newest row at stop time: an operator Start after the verdict is
+  never stopped (fourth review). It writes
+  `delivery_auto_stopped_after_source_end` ONLY on `StopOutcome::Stopped`,
+  and clears the flag + sends the WS event through
+  `clear_delivering_if_no_live_instance` on the event re-read AFTER the
+  teardown: a Start during the ~25 s capture made a newer instance, which
+  keeps the flag. An auto-stop that meets a stop in flight, or no
+  instance, claims nothing.
 - Boot reconcile spawns the source-end stop into the same tracked background
   set (`StopTracker::spawn`, result logged): boot never waits for the capture
   and the Hetzner delete before the #352 sweep. Tests wait with
@@ -160,12 +173,15 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
   resume record once per connect, a resumed stop never re-read at a later
   outage), `source_end_boot_tests.rs` (boot: older stop stopped whatever the
   chunks say, younger resumes the window, a resume with pruned chunks keeps
-  it), `delivery_failed_reaper_tests.rs` (answering failed row with an old
+  it, a pre-#446 stop row without `resume_tracked` is ignored),
+  `delivery_failed_reaper_tests.rs` (answering failed row with an old
   deliberate stop is stopped, not re-armed), `delivery_stop_tests.rs` (two
   concurrent stops with the first held in the capture by a delayed
   `/api/logs`: one delete; orphaned `stopping` row finished by an operator
   Stop, boot and the sweep; a stop in flight left alone; the auto-stop
-  claims nothing on `AlreadyStopping` / `NoInstance`).
+  claims nothing on `AlreadyStopping` / `NoInstance`; a Stop while a task
+  flips the status `booting`/`initializing` still deletes the VPS; the
+  auto-stop stops only its own instance and keeps a newer one's flag).
 
 ## Mapping and alerts
 
