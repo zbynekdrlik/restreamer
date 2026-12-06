@@ -24,7 +24,7 @@ use rs_core::audit::{Action, AuditRow};
 use rs_core::config::Config;
 use rs_core::db;
 use tokio::sync::mpsc;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::delivery::DeliveryOrchestrator;
@@ -33,8 +33,10 @@ use crate::delivery_log_capture::LogCaptureEnv;
 const HETZNER_ID: i64 = 4242;
 const BUCKET: &str = "log-bucket";
 
+/// The S3 log object(s) of `instance_name`, matched by shape: the key carries
+/// a per-instance suffix (#449), so the tests do not hard-code it.
 fn log_key_path(instance_name: &str) -> String {
-    format!("/{BUCKET}/delivery-logs/{instance_name}.log")
+    format!(r"^/{BUCKET}/delivery-logs/{instance_name}(-[0-9a-f]+)?\.log$")
 }
 
 /// Hetzner DELETE + VPS log GET (503 = VPS down) + S3 log GET (404 = no S3
@@ -52,12 +54,12 @@ async fn mock_services(instance_name: &str) -> MockServer {
         .mount(&mock)
         .await;
     Mock::given(method("GET"))
-        .and(path(log_key_path(instance_name)))
+        .and(path_regex(log_key_path(instance_name)))
         .respond_with(ResponseTemplate::new(404))
         .mount(&mock)
         .await;
     Mock::given(method("DELETE"))
-        .and(path(log_key_path(instance_name)))
+        .and(path_regex(log_key_path(instance_name)))
         .respond_with(ResponseTemplate::new(204))
         .mount(&mock)
         .await;
@@ -110,13 +112,26 @@ fn orchestrator(
     (orch, rx)
 }
 
-/// Index of the first request matching `verb` + `p`, if any.
-async fn request_index(mock: &MockServer, verb: &str, p: &str) -> Option<usize> {
+/// Index of the first request matching `verb` + the path regex, if any.
+async fn request_index(mock: &MockServer, verb: &str, key_regex: &str) -> Option<usize> {
+    let re = regex::Regex::new(key_regex).unwrap();
     mock.received_requests()
         .await
         .unwrap_or_default()
         .iter()
-        .position(|r| r.method.as_str() == verb && r.url.path() == p)
+        .position(|r| r.method.as_str() == verb && re.is_match(r.url.path()))
+}
+
+/// Every S3 log-object path the mock saw with `verb`.
+async fn log_paths(mock: &MockServer, verb: &str) -> Vec<String> {
+    mock.received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.method.as_str() == verb)
+        .map(|r| r.url.path().to_string())
+        .filter(|p| p.starts_with(&format!("/{BUCKET}/delivery-logs/")))
+        .collect()
 }
 
 /// The capture GET must precede the reap DELETE, and the lost row must exist.
@@ -127,7 +142,7 @@ async fn assert_captured_before_reap(
 ) {
     let key = log_key_path(instance_name);
     assert!(
-        request_index(mock, "GET", "/api/logs").await.is_some(),
+        request_index(mock, "GET", "^/api/logs$").await.is_some(),
         "the HTTP capture never asked the mock VPS for its log"
     );
     let capture = request_index(mock, "GET", &key).await;
@@ -192,4 +207,142 @@ async fn stale_row_cleanup_captures_the_log_before_deleting_the_vps() {
         .expect("stale row");
     assert_eq!(row.status, "deleted");
     assert_captured_before_reap(&mock, &mut rx, name).await;
+}
+
+/// #449 key race: two instances of the SAME event (a stop then a restart, or
+/// the stale-row path) share the Hetzner name `rs-delivery-evt{id}`, so a
+/// hostname-only S3 key let the reap of the old instance delete, or its
+/// capture read, the NEW VPS's log. Each instance must own a distinct key, and
+/// the capture + reap of one must never touch the other's key.
+#[tokio::test]
+async fn two_instances_of_one_event_never_share_or_reap_each_others_log_key() {
+    let name = "rs-delivery-evt9398";
+    let mock = mock_services(name).await;
+    let pool = db::create_memory_pool().await.unwrap();
+    db::run_migrations(&pool).await.unwrap();
+    let event_id = db::create_streaming_event(&pool, "evt").await.unwrap();
+    let mut instances = Vec::new();
+    // A restart gets a new Hetzner server (new id) with the SAME name.
+    for (hetzner_id, token) in [
+        (HETZNER_ID, "old-instance-token"),
+        (HETZNER_ID + 1, "new-instance-token"),
+    ] {
+        let id = db::create_delivery_instance(
+            &pool,
+            hetzner_id,
+            name,
+            "127.0.0.1",
+            "cx23",
+            Some(event_id),
+            token,
+        )
+        .await
+        .unwrap();
+        instances.push(db::get_delivery_instance(&pool, id).await.unwrap().unwrap());
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::for_testing();
+    config.s3.endpoint = mock.uri();
+    config.s3.bucket = BUCKET.to_string();
+    let env = capture_env(&mock, &dir);
+
+    // Stop the OLD instance only: capture, then reap.
+    let token = crate::delivery_log_capture::capture_delivery_log_before_delete(
+        &config,
+        None,
+        &pool,
+        &instances[0],
+        &env,
+    )
+    .await;
+    crate::delivery_log_capture::cleanup_delivery_log_s3(&config, token).await;
+    let old_gets = log_paths(&mock, "GET").await;
+    let old_deletes = log_paths(&mock, "DELETE").await;
+    assert_eq!(old_deletes.len(), 1, "one reap: {old_deletes:?}");
+
+    // Then the NEW instance: its own key.
+    let token = crate::delivery_log_capture::capture_delivery_log_before_delete(
+        &config,
+        None,
+        &pool,
+        &instances[1],
+        &env,
+    )
+    .await;
+    crate::delivery_log_capture::cleanup_delivery_log_s3(&config, token).await;
+    let all_deletes = log_paths(&mock, "DELETE").await;
+    assert_eq!(all_deletes.len(), 2, "two reaps: {all_deletes:?}");
+    let new_deletes = vec![all_deletes[1].clone()];
+
+    assert_ne!(
+        old_deletes[0], new_deletes[0],
+        "two instances of event {event_id} share the S3 log key {}: the old one's reap \
+         deletes the new VPS's log",
+        old_deletes[0]
+    );
+    assert!(
+        !old_gets.contains(&new_deletes[0]) && !old_deletes.contains(&new_deletes[0]),
+        "the old instance's capture/reap touched the new instance's key {}",
+        new_deletes[0]
+    );
+}
+
+/// Host and guest must agree on the key: the cloud-init log-uploader of an
+/// instance writes to exactly the key its host capture + reap use, with the
+/// guest hostname (`$HN`) standing for the Hetzner server name.
+#[tokio::test]
+async fn the_guest_uploader_writes_the_key_the_host_captures_and_reaps() {
+    let name = "rs-delivery-evt9399";
+    let mock = mock_services(name).await;
+    let pool = db::create_memory_pool().await.unwrap();
+    db::run_migrations(&pool).await.unwrap();
+    let (_event_id, instance_id) = seed(&pool, name, "failed").await;
+    let instance = db::get_delivery_instance(&pool, instance_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::for_testing();
+    config.s3.endpoint = mock.uri();
+    config.s3.bucket = BUCKET.to_string();
+    let token = crate::delivery_log_capture::capture_delivery_log_before_delete(
+        &config,
+        None,
+        &pool,
+        &instance,
+        &capture_env(&mock, &dir),
+    )
+    .await;
+    crate::delivery_log_capture::cleanup_delivery_log_s3(&config, token).await;
+    let host_key = log_paths(&mock, "DELETE")
+        .await
+        .pop()
+        .expect("reap DELETE")
+        .trim_start_matches(&format!("/{BUCKET}/"))
+        .to_string();
+    let guest_key = host_key.replace(name, "$HN");
+
+    let creds = || rs_cloud::DeliveryS3Credentials {
+        bucket: BUCKET.to_string(),
+        region: "r".to_string(),
+        endpoint: "https://s3.example.com".to_string(),
+        access_key_id: "k".to_string(),
+        secret_access_key: "s".to_string(),
+    };
+    for (kind, cloud_init) in [
+        (
+            "snapshot",
+            rs_cloud::snapshot_cloud_init("https://b", &creds(), &instance.auth_token),
+        ),
+        (
+            "bootstrap",
+            rs_cloud::bootstrap_cloud_init("https://b", &creds(), &instance.auth_token),
+        ),
+    ] {
+        let want = format!("S3_LOG=\"s3://$DELIVERY_S3_BUCKET/{guest_key}\"");
+        assert!(
+            cloud_init.contains(&want),
+            "{kind} cloud-init uploads to a key the host never reads (want {want}):\n{cloud_init}"
+        );
+    }
 }

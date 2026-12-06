@@ -459,6 +459,35 @@ mod tests {
         assert!(out.contains("      DELIVERY_AUTH_TOKEN=tok-xyz"));
     }
 
+    /// The `S3_LOG=` line of a cloud-init script.
+    fn s3_log_line(cloud_init: &str) -> String {
+        cloud_init
+            .lines()
+            .find(|l| l.trim_start().starts_with("S3_LOG="))
+            .expect("log-uploader S3_LOG line")
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn log_uploader_key_is_unique_per_instance_of_one_event() {
+        // #449: two instances of one event share the hostname
+        // rs-delivery-evt{id}. A hostname-only key let the reap of the old
+        // instance delete the new VPS's log. The key must differ per instance
+        // (per auth token) on both cloud-init paths, and never carry the token.
+        let creds = test_creds();
+        for render in [snapshot_cloud_init, bootstrap_cloud_init] {
+            let a = s3_log_line(&render("https://b", &creds, "token-old-instance"));
+            let b = s3_log_line(&render("https://b", &creds, "token-new-instance"));
+            assert_ne!(a, b, "two instances upload to the same S3 log key");
+            assert!(a.contains("delivery-logs/$HN-"), "{a}");
+            assert!(
+                !a.contains("token-old-instance"),
+                "auth token leaked into the key: {a}"
+            );
+        }
+    }
+
     #[test]
     fn bootstrap_and_snapshot_produce_different_scripts() {
         let creds = test_creds();

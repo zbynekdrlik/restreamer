@@ -16,7 +16,7 @@ use rs_core::config::Config;
 use rs_core::db;
 use rs_core::models::DeliveryInstance;
 use tokio::sync::mpsc;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::delivery_log_capture::{
@@ -26,8 +26,10 @@ use crate::delivery_log_capture::{
 const BUCKET: &str = "log-bucket";
 const NAME: &str = "rs-delivery-evt9400";
 
+/// The S3 log object of instance `NAME`, matched by shape: the key carries a
+/// per-instance suffix (#449), so the tests do not hard-code it.
 fn key_path() -> String {
-    format!("/{BUCKET}/delivery-logs/{NAME}.log")
+    format!(r"^/{BUCKET}/delivery-logs/{NAME}(-[0-9a-f]+)?\.log$")
 }
 
 /// VPS down (503) + S3 log GET answering `get` + S3 log DELETE.
@@ -39,12 +41,12 @@ async fn mock_with_s3_get(get: ResponseTemplate) -> MockServer {
         .mount(&mock)
         .await;
     Mock::given(method("GET"))
-        .and(path(key_path()))
+        .and(path_regex(key_path()))
         .respond_with(get)
         .mount(&mock)
         .await;
     Mock::given(method("DELETE"))
-        .and(path(key_path()))
+        .and(path_regex(key_path()))
         .respond_with(ResponseTemplate::new(204))
         .mount(&mock)
         .await;
@@ -87,12 +89,13 @@ fn env(mock: &MockServer, log_dir: std::path::PathBuf) -> LogCaptureEnv {
     }
 }
 
-async fn count(mock: &MockServer, verb: &str, p: &str) -> usize {
+async fn count(mock: &MockServer, verb: &str, key_regex: &str) -> usize {
+    let re = regex::Regex::new(key_regex).unwrap();
     mock.received_requests()
         .await
         .unwrap_or_default()
         .iter()
-        .filter(|r| r.method.as_str() == verb && r.url.path() == p)
+        .filter(|r| r.method.as_str() == verb && re.is_match(r.url.path()))
         .count()
 }
 
