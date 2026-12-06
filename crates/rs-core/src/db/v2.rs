@@ -686,6 +686,16 @@ pub async fn insert_delivery_log(
     Ok(())
 }
 
+/// True when a captured log row exists for a delivery instance (#449: a
+/// repeat stop must not capture again). Cheap: never loads the log text.
+pub async fn delivery_log_exists(pool: &SqlitePool, instance_id: i64) -> Result<bool> {
+    let row = sqlx::query("SELECT 1 FROM delivery_logs WHERE instance_id = ?1 LIMIT 1")
+        .bind(instance_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.is_some())
+}
+
 /// Get the captured log text for a delivery instance (most recent capture).
 pub async fn get_delivery_log(pool: &SqlitePool, instance_id: i64) -> Result<Option<String>> {
     let row = sqlx::query(

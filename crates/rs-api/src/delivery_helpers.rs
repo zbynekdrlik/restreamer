@@ -108,14 +108,14 @@ pub(crate) fn write_delivery_log_to_dir(
 }
 
 /// Persist VPS log text to disk as a companion to the DB row. Failure is
-/// logged but not propagated — the DB row is the source of truth; this is
-/// a resilience layer.
+/// logged, not propagated; the return value says whether the file was
+/// written (#449: the S3 copy is reaped only when the log landed somewhere).
 pub(crate) fn persist_delivery_log_to_disk(
     dir: &std::path::Path,
     instance_id: i64,
     event_id: Option<i64>,
     log_text: &str,
-) {
+) -> bool {
     let unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -129,6 +129,7 @@ pub(crate) fn persist_delivery_log_to_disk(
                 bytes = log_text.len(),
                 "VPS logs persisted to disk"
             );
+            true
         }
         Err(e) => {
             tracing::warn!(
@@ -136,6 +137,7 @@ pub(crate) fn persist_delivery_log_to_disk(
                 filename,
                 "VPS log disk write failed: {e}"
             );
+            false
         }
     }
 }

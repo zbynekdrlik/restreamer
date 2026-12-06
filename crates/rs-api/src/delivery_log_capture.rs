@@ -186,6 +186,25 @@ async fn fetch_delivery_log_from_s3(
 #[derive(Debug)]
 pub(crate) struct CapturedDeliveryLog {
     s3_key: String,
+    /// `Some(reason)` when the S3 object may still be the only copy of the
+    /// log, so the reap must keep it: the log was persisted nowhere, or the S3
+    /// fetch errored (not a 404) and said nothing about the object.
+    keep_reason: Option<&'static str>,
+}
+
+/// Why the S3 log object must survive the reap, if it must (#449). Pure, so the
+/// keep/reap boundary is unit-testable.
+///
+/// * `persisted` - `Some(ok)` when a log was captured and `ok` says whether it
+///   landed in the DB or on disk; `None` when nothing was captured.
+/// * `s3_errored` - the S3 fetch failed with an error (not a 404).
+pub(crate) fn s3_keep_reason(persisted: Option<bool>, s3_errored: bool) -> Option<&'static str> {
+    match persisted {
+        Some(true) => None,
+        Some(false) => Some("log_persisted_nowhere"),
+        None if s3_errored => Some("s3_fetch_error"),
+        None => None,
+    }
 }
 
 /// Capture the VPS log before the instance is deleted (#307). Tries the live
@@ -196,7 +215,12 @@ pub(crate) struct CapturedDeliveryLog {
 ///
 /// Runs for EVERY instance status (#449): a `failed` / unreachable VPS is the
 /// case where the S3 copy is the only evidence left. Returns the token the
-/// S3 reap needs.
+/// S3 reap needs; it tells the reap to keep the S3 object when the log was
+/// persisted nowhere or the S3 fetch errored.
+///
+/// A `delivery_logs` row that already exists for the instance means an
+/// earlier (repeat or racing) stop captured it: no second capture and no false
+/// `delivery_log_lost` row, and the token lets the reap go ahead.
 pub(crate) async fn capture_delivery_log_before_delete(
     config: &Config,
     audit_tx: Option<&mpsc::Sender<AuditRow>>,
@@ -204,6 +228,25 @@ pub(crate) async fn capture_delivery_log_before_delete(
     instance: &DeliveryInstance,
     env: &LogCaptureEnv,
 ) -> CapturedDeliveryLog {
+    let s3_key = delivery_log_s3_key(&instance.name);
+    match db::delivery_log_exists(pool, instance.id).await {
+        Ok(true) => {
+            info!(
+                instance_id = instance.id,
+                "VPS log already captured by an earlier stop, skipping the capture (#449)"
+            );
+            return CapturedDeliveryLog {
+                s3_key,
+                keep_reason: None,
+            };
+        }
+        Ok(false) => {}
+        Err(e) => warn!(
+            instance_id = instance.id,
+            "could not check for an earlier VPS log capture, capturing: {e}"
+        ),
+    }
+
     let http_log = fetch_vps_log_http(instance, env.vps_http_port).await;
     // Only reach for S3 when HTTP did not already yield a usable log.
     let need_s3 = !matches!(&http_log, Some(t) if !t.is_empty());
@@ -213,9 +256,11 @@ pub(crate) async fn capture_delivery_log_before_delete(
         Ok(None)
     };
 
-    match decide_log_capture(http_log, s3_log) {
+    let s3_errored = s3_log.is_err();
+
+    let persisted = match decide_log_capture(http_log, s3_log) {
         LogCaptureOutcome::FromHttp(log_text) => {
-            persist_captured_log(pool, instance, &log_text, "http", &env.log_dir).await;
+            Some(persist_captured_log(pool, instance, &log_text, "http", &env.log_dir).await)
         }
         LogCaptureOutcome::FromS3(log_text) => {
             info!(
@@ -223,7 +268,7 @@ pub(crate) async fn capture_delivery_log_before_delete(
                 key = %delivery_log_s3_key(&instance.name),
                 "Recovered VPS log from S3 after at-stop HTTP fetch failed (#307)"
             );
-            persist_captured_log(pool, instance, &log_text, "s3", &env.log_dir).await;
+            Some(persist_captured_log(pool, instance, &log_text, "s3", &env.log_dir).await)
         }
         LogCaptureOutcome::Lost { reason } => {
             let key = delivery_log_s3_key(&instance.name);
@@ -252,40 +297,59 @@ pub(crate) async fn capture_delivery_log_before_delete(
                     },
                 );
             }
+            None
         }
-    }
+    };
     CapturedDeliveryLog {
-        s3_key: delivery_log_s3_key(&instance.name),
+        s3_key,
+        keep_reason: s3_keep_reason(persisted, s3_errored),
     }
 }
 
-/// Persist a captured log to the DB row and to disk. Best-effort: a DB failure
-/// is logged, never propagated (the disk copy is the durable artifact).
+/// Persist a captured log to the DB row and to disk. Best-effort: failures are
+/// logged, never propagated. Returns true when at least one copy landed.
 async fn persist_captured_log(
     pool: &SqlitePool,
     instance: &DeliveryInstance,
     log_text: &str,
     source: &str,
     log_dir: &std::path::Path,
-) {
-    match db::insert_delivery_log(pool, instance.id, instance.event_id, log_text).await {
-        Ok(()) => info!(
-            instance_id = instance.id,
-            lines = log_text.lines().count(),
-            source,
-            "Captured VPS logs before deletion"
-        ),
-        Err(e) => warn!(source, "Failed to persist VPS logs: {e}"),
-    }
-    persist_delivery_log_to_disk(log_dir, instance.id, instance.event_id, log_text);
+) -> bool {
+    let in_db = match db::insert_delivery_log(pool, instance.id, instance.event_id, log_text).await
+    {
+        Ok(()) => {
+            info!(
+                instance_id = instance.id,
+                lines = log_text.lines().count(),
+                source,
+                "Captured VPS logs before deletion"
+            );
+            true
+        }
+        Err(e) => {
+            warn!(source, "Failed to persist VPS logs: {e}");
+            false
+        }
+    };
+    let on_disk = persist_delivery_log_to_disk(log_dir, instance.id, instance.event_id, log_text);
+    in_db || on_disk
 }
 
 /// Reap the per-VPS S3 log object when its instance is deleted so the
 /// `delivery-logs/` prefix does not accumulate (#307). Best-effort — a failure
 /// only logs (the object is small and re-used per event_id anyway). Takes the
-/// capture token, so the capture always ran first (#449).
+/// capture token, so the capture always ran first (#449), and keeps the object
+/// when the token says it may be the only copy of the log.
 pub(crate) async fn cleanup_delivery_log_s3(config: &Config, captured: CapturedDeliveryLog) {
     let key = captured.s3_key;
+    if let Some(reason) = captured.keep_reason {
+        warn!(
+            key = %key,
+            reason,
+            "keeping the per-VPS S3 log object: it may be the only copy of the log (#449)"
+        );
+        return;
+    }
     let s3 = match rs_endpoint::s3::S3Client::new(&config.s3) {
         Ok(s3) => s3,
         Err(e) => {
@@ -303,6 +367,18 @@ pub(crate) async fn cleanup_delivery_log_s3(config: &Config, captured: CapturedD
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s3_object_is_kept_only_when_it_may_be_the_only_copy() {
+        assert_eq!(s3_keep_reason(Some(true), false), None);
+        assert_eq!(s3_keep_reason(Some(true), true), None);
+        assert_eq!(
+            s3_keep_reason(Some(false), false),
+            Some("log_persisted_nowhere")
+        );
+        assert_eq!(s3_keep_reason(None, true), Some("s3_fetch_error"));
+        assert_eq!(s3_keep_reason(None, false), None);
+    }
 
     #[test]
     fn s3_key_uses_hostname_stem() {

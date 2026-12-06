@@ -120,6 +120,9 @@ async fn insert_and_query_delivery_logs() {
 
     let empty = get_delivery_log(&pool, 999).await.unwrap();
     assert!(empty.is_none());
+
+    assert!(delivery_log_exists(&pool, 99).await.unwrap());
+    assert!(!delivery_log_exists(&pool, 999).await.unwrap());
 }
 
 #[tokio::test]
