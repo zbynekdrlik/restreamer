@@ -10,6 +10,7 @@
 //! One wiremock server stands in for the Hetzner API, S3 and the VPS HTTP API
 //! (same pattern as `delivery_log_reap_tests.rs`).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
@@ -98,13 +99,33 @@ async fn seed(pool: &sqlx::SqlitePool, status: &str, minutes_since_health: i64) 
     db::update_streaming_event_flags(pool, event_id, true, true)
         .await
         .unwrap();
-    let instance_id = db::create_delivery_instance(
+    let instance_id = seed_instance(
         pool,
         HETZNER_ID,
-        NAME,
+        Some(event_id),
+        status,
+        minutes_since_health,
+    )
+    .await;
+    (event_id, instance_id)
+}
+
+/// One instance row (server `hetzner_id`) in `status` for `event_id`, created
+/// and last healthy `minutes_since_health` minutes ago.
+async fn seed_instance(
+    pool: &sqlx::SqlitePool,
+    hetzner_id: i64,
+    event_id: Option<i64>,
+    status: &str,
+    minutes_since_health: i64,
+) -> i64 {
+    let instance_id = db::create_delivery_instance(
+        pool,
+        hetzner_id,
+        &format!("{NAME}-{hetzner_id}"),
         "127.0.0.1",
         "cpx42",
-        Some(event_id),
+        event_id,
         "tok",
     )
     .await
@@ -122,7 +143,7 @@ async fn seed(pool: &sqlx::SqlitePool, status: &str, minutes_since_health: i64) 
     .execute(pool)
     .await
     .unwrap();
-    (event_id, instance_id)
+    instance_id
 }
 
 async fn pool() -> sqlx::SqlitePool {
@@ -135,7 +156,7 @@ fn orchestrator(
     pool: sqlx::SqlitePool,
     mock: &MockServer,
     dir: &tempfile::TempDir,
-) -> (DeliveryOrchestrator, mpsc::Receiver<AuditRow>) {
+) -> (Arc<DeliveryOrchestrator>, mpsc::Receiver<AuditRow>) {
     let mut config = Config::for_testing();
     config.s3.endpoint = mock.uri();
     config.s3.bucket = BUCKET.to_string();
@@ -146,10 +167,10 @@ fn orchestrator(
             vps_http_port: mock.address().port(),
             log_dir: dir.path().to_path_buf(),
         });
-    (orch, rx)
+    (Arc::new(orch), rx)
 }
 
-async fn sweep(orch: &DeliveryOrchestrator, ws: &broadcast::Sender<WsEvent>) {
+async fn sweep(orch: &Arc<DeliveryOrchestrator>, ws: &broadcast::Sender<WsEvent>) {
     tokio::time::timeout(
         Duration::from_secs(60),
         orch.reap_failed_delivery_instances(Some(ws)),
@@ -240,10 +261,14 @@ async fn failed_instance_without_health_is_torn_down_and_the_dashboard_stops_del
     mock.verify().await;
 }
 
-/// Never on a blip: a `failed` instance whose VPS still answers its health is
-/// kept (it may be pushing the rescue clip), and its health time is refreshed.
+/// The instance went `failed` on a host-side loss of contact (2.12.: the
+/// host lost the VPS, the VPS kept running) and the event still delivers:
+/// a VPS that answers again is RE-ARMED, so normal monitoring resumes. This
+/// replaces `failed_instance_that_still_answers_health_is_kept`, which locked
+/// in the bug: only refreshing the health time left the row `failed` forever
+/// (no monitor, no boot re-arm, never torn down).
 #[tokio::test]
-async fn failed_instance_that_still_answers_health_is_kept() {
+async fn failed_instance_that_answers_health_while_the_event_delivers_is_rearmed() {
     let mock = MockServer::start().await;
     mount_list(&mock, vec![server_json(HETZNER_ID)]).await;
     mount_vps_and_s3(&mock, 200, 0).await;
@@ -255,8 +280,19 @@ async fn failed_instance_that_still_answers_health_is_kept() {
 
     sweep(&orch, &ws).await;
 
-    assert_eq!(status(&pool, instance_id).await, "failed");
+    assert_eq!(
+        status(&pool, instance_id).await,
+        "delivering",
+        "an answering VPS of a still-delivering event must be re-armed, not left failed"
+    );
     assert!(delivering(&pool, event_id).await);
+    let monitor = orch
+        .poll_handles()
+        .lock()
+        .await
+        .remove(&instance_id)
+        .expect("no health monitor was restarted for the re-armed instance");
+    monitor.abort();
     let inst = db::get_delivery_instance(&pool, instance_id)
         .await
         .unwrap()
@@ -268,11 +304,179 @@ async fn failed_instance_that_still_answers_health_is_kept() {
         since < 60,
         "the answering VPS's health time was not refreshed"
     );
+    let rows = drain(&mut rx);
+    let rearmed = rows
+        .iter()
+        .find(|r| r.action == Action::FailedDeliveryRearmed)
+        .expect("no failed_delivery_rearmed audit row");
+    assert_eq!(rearmed.event_id, Some(event_id));
+    assert_eq!(rearmed.instance_id, Some(instance_id));
+    assert_eq!(rearmed.detail["hetzner_id"], HETZNER_ID);
     assert!(
-        !drain(&mut rx)
+        rows.iter()
+            .any(|r| r.action == Action::VpsReachable && r.instance_id == Some(instance_id)),
+        "the VPS-reachability episode must end with its paired recovery: {rows:?}"
+    );
+    assert!(
+        !rows
             .iter()
             .any(|r| r.action == Action::FailedDeliveryTornDown)
     );
+    mock.verify().await;
+}
+
+/// An answering VPS whose event no longer delivers (operator stopped it, or
+/// deactivated the event) serves nobody: it is torn down.
+#[tokio::test]
+async fn failed_instance_that_answers_health_after_the_event_stopped_is_torn_down() {
+    let mock = MockServer::start().await;
+    mount_list(&mock, vec![server_json(HETZNER_ID)]).await;
+    mount_vps_and_s3(&mock, 200, 1).await;
+    let pool = pool().await;
+    let (event_id, instance_id) = seed(&pool, "failed", 3 * 60).await;
+    db::update_streaming_event_flags(&pool, event_id, false, false)
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (orch, mut rx) = orchestrator(pool.clone(), &mock, &dir);
+    let (ws, _) = broadcast::channel(16);
+
+    sweep(&orch, &ws).await;
+
+    assert_eq!(status(&pool, instance_id).await, "deleted");
+    assert!(orch.poll_handles().lock().await.is_empty());
+    let rows = drain(&mut rx);
+    assert!(
+        rows.iter()
+            .any(|r| r.action == Action::FailedDeliveryTornDown),
+        "{rows:?}"
+    );
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.action == Action::FailedDeliveryRearmed)
+    );
+    mock.verify().await;
+}
+
+/// An answering VPS with no event row behind it is torn down as well.
+#[tokio::test]
+async fn failed_instance_that_answers_health_without_an_event_is_torn_down() {
+    let mock = MockServer::start().await;
+    mount_list(&mock, vec![server_json(HETZNER_ID)]).await;
+    mount_vps_and_s3(&mock, 200, 1).await;
+    let pool = pool().await;
+    let instance_id = seed_instance(&pool, HETZNER_ID, None, "failed", 3 * 60).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (orch, _rx) = orchestrator(pool.clone(), &mock, &dir);
+    let (ws, _) = broadcast::channel(16);
+
+    sweep(&orch, &ws).await;
+
+    assert_eq!(status(&pool, instance_id).await, "deleted");
+    assert!(orch.poll_handles().lock().await.is_empty());
+    mock.verify().await;
+}
+
+/// Race with Start / Stop: the row stops being `failed` while the sweep is
+/// probing it (here `stop_delivery` writes `stopping` and owns the delete).
+/// The sweep claims the row atomically and skips it: no second Hetzner
+/// delete, no teardown row, the other path's status stays.
+#[tokio::test]
+async fn a_concurrent_status_change_makes_the_sweep_skip_the_teardown() {
+    let mock = Arc::new(MockServer::start().await);
+    mount_list(&mock, vec![server_json(HETZNER_ID)]).await;
+    // A slow probe: the concurrent change lands while its answer is pending.
+    Mock::given(method("GET"))
+        .and(path("/api/health"))
+        .respond_with(ResponseTemplate::new(503).set_delay(Duration::from_secs(5)))
+        .mount(&mock)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("/servers/{HETZNER_ID}")))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    let pool = pool().await;
+    let (event_id, instance_id) = seed(&pool, "failed", 3 * 60).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (orch, mut rx) = orchestrator(pool.clone(), &mock, &dir);
+    let (ws, _) = broadcast::channel(16);
+
+    let changer = {
+        let (mock, pool) = (Arc::clone(&mock), pool.clone());
+        tokio::spawn(async move {
+            // Liveness bound only: wait for the probe, then change the row
+            // while its delayed answer is still pending.
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let probed = mock
+                        .received_requests()
+                        .await
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|r| r.url.path() == "/api/health");
+                    if probed {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the sweep never probed the VPS health");
+            db::update_delivery_instance_status(&pool, instance_id, "stopping")
+                .await
+                .unwrap();
+        })
+    };
+
+    sweep(&orch, &ws).await;
+    changer.await.unwrap();
+
+    assert_eq!(
+        status(&pool, instance_id).await,
+        "stopping",
+        "the sweep overwrote a row another path had taken over"
+    );
+    assert!(delivering(&pool, event_id).await);
+    let rows = drain(&mut rx);
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.action == Action::FailedDeliveryTornDown || r.action == Action::VpsDeleted),
+        "{rows:?}"
+    );
+    mock.verify().await;
+}
+
+/// A newer instance row of the same event (an operator restart) owns the
+/// event's delivering flag: tearing down the old `failed` row leaves it set.
+#[tokio::test]
+async fn teardown_keeps_the_delivering_flag_when_a_newer_instance_exists() {
+    let mock = MockServer::start().await;
+    mount_list(&mock, vec![server_json(HETZNER_ID)]).await;
+    mount_vps_and_s3(&mock, 503, 1).await;
+    let pool = pool().await;
+    let (event_id, old_id) = seed(&pool, "failed", 3 * 60).await;
+    // The newer row is `failed` too, but inside the grace (not reaped).
+    let _newer = seed_instance(&pool, HETZNER_ID + 1, Some(event_id), "failed", 1).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (orch, mut rx) = orchestrator(pool.clone(), &mock, &dir);
+    let (ws, _) = broadcast::channel(16);
+
+    sweep(&orch, &ws).await;
+
+    assert_eq!(status(&pool, old_id).await, "deleted");
+    assert!(
+        delivering(&pool, event_id).await,
+        "the old row's teardown cleared the flag a newer instance owns"
+    );
+    let told = drain(&mut rx)
+        .into_iter()
+        .find(|r| r.action == Action::FailedDeliveryTornDown)
+        .expect("no teardown row");
+    assert_eq!(told.detail["delivering_cleared"], false);
     mock.verify().await;
 }
 

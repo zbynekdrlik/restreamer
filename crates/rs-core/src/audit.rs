@@ -120,6 +120,12 @@ pub enum Action {
     /// Severity::Warn. Detail: `{hetzner_id, last_health_at, secs_without_health,
     /// delivering_cleared}`. A standalone Discord heads-up, not an outage episode.
     FailedDeliveryTornDown,
+    /// Host-side (#446): the failed-instance reaper found the VPS of a
+    /// `failed` instance answering its health while the event still
+    /// delivers, and re-armed it (status back to `delivering`, health
+    /// monitor restarted), so normal monitoring resumes. Severity::Warn.
+    /// Detail: `{hetzner_id, last_health_at, secs_without_health}`.
+    FailedDeliveryRearmed,
     DeliveryInitSent,
     DeliveryInitResponse,
     EndpointStarted,
