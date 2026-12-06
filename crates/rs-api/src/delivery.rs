@@ -864,16 +864,16 @@ impl DeliveryOrchestrator {
         // the VPS uploads every 15s (which survives an unreachable/dead VPS —
         // the exact 2026-07-22 gap), and emits a loud `delivery_log_lost` audit
         // row only when BOTH sources fail. Best-effort: deletion proceeds either
-        // way.
-        if is_delivery_active(&instance.status) {
-            crate::delivery_log_capture::capture_delivery_log_before_delete(
-                &self.config,
-                self.audit_tx.as_ref(),
-                &self.pool,
-                &instance,
-            )
-            .await;
-        }
+        // way. Runs for EVERY status (#449): a `failed` instance is exactly the
+        // one whose S3 copy is the last evidence, and the reap below needs the
+        // token this returns.
+        let captured = crate::delivery_log_capture::capture_delivery_log_before_delete(
+            &self.config,
+            self.audit_tx.as_ref(),
+            &self.pool,
+            &instance,
+        )
+        .await;
 
         // Delete Hetzner server
         let mut delete_reason = "operator_stop";
@@ -895,7 +895,7 @@ impl DeliveryOrchestrator {
         // the delivery-logs/ prefix (outside the event prefixes the chunk-wipe
         // targets) does not accumulate. Runs after capture above, so the disk
         // post-mortem copy already exists.
-        crate::delivery_log_capture::cleanup_delivery_log_s3(&self.config, &instance.name).await;
+        crate::delivery_log_capture::cleanup_delivery_log_s3(&self.config, captured).await;
 
         // Audit: VPS destroyed.
         if let Some(tx) = &self.audit_tx {

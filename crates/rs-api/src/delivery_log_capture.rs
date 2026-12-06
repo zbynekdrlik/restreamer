@@ -154,17 +154,33 @@ async fn fetch_delivery_log_from_s3(
     }
 }
 
+/// Proof that the #307 capture ran for one instance. The ONLY way to reap the
+/// per-VPS S3 log object is [`cleanup_delivery_log_s3`], and it consumes this
+/// token, which only [`capture_delivery_log_before_delete`] can make. So no
+/// path can delete the S3 fallback copy before it was captured (#449: a stop
+/// of a `failed` instance skipped the capture yet reaped the object, and the
+/// 2.12. VPS log of event 9396 was lost).
+#[must_use = "reap the S3 log object with cleanup_delivery_log_s3 once the VPS is deleted"]
+#[derive(Debug)]
+pub(crate) struct CapturedDeliveryLog {
+    s3_key: String,
+}
+
 /// Capture the VPS log before the instance is deleted (#307). Tries the live
 /// HTTP endpoint first, then the S3 fallback copy; persists whichever it gets
 /// to the DB and to disk (`C:\ProgramData\Restreamer\delivery-logs\`). When
 /// BOTH sources fail, emits a loud `delivery_log_lost` audit row so the
 /// evidence gap is visible instead of silent.
+///
+/// Runs for EVERY instance status (#449): a `failed` / unreachable VPS is the
+/// case where the S3 copy is the only evidence left. Returns the token the
+/// S3 reap needs.
 pub(crate) async fn capture_delivery_log_before_delete(
     config: &Config,
     audit_tx: Option<&mpsc::Sender<AuditRow>>,
     pool: &SqlitePool,
     instance: &DeliveryInstance,
-) {
+) -> CapturedDeliveryLog {
     let http_log = fetch_vps_log_http(instance).await;
     // Only reach for S3 when HTTP did not already yield a usable log.
     let need_s3 = !matches!(&http_log, Some(t) if !t.is_empty());
@@ -215,6 +231,9 @@ pub(crate) async fn capture_delivery_log_before_delete(
             }
         }
     }
+    CapturedDeliveryLog {
+        s3_key: delivery_log_s3_key(&instance.name),
+    }
 }
 
 /// Persist a captured log to the DB row and to disk. Best-effort: a DB failure
@@ -239,9 +258,10 @@ async fn persist_captured_log(
 
 /// Reap the per-VPS S3 log object when its instance is deleted so the
 /// `delivery-logs/` prefix does not accumulate (#307). Best-effort — a failure
-/// only logs (the object is small and re-used per event_id anyway).
-pub(crate) async fn cleanup_delivery_log_s3(config: &Config, instance_name: &str) {
-    let key = delivery_log_s3_key(instance_name);
+/// only logs (the object is small and re-used per event_id anyway). Takes the
+/// capture token, so the capture always ran first (#449).
+pub(crate) async fn cleanup_delivery_log_s3(config: &Config, captured: CapturedDeliveryLog) {
+    let key = captured.s3_key;
     let s3 = match rs_endpoint::s3::S3Client::new(&config.s3) {
         Ok(s3) => s3,
         Err(e) => {

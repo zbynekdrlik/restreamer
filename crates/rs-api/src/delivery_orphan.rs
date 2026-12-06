@@ -47,6 +47,18 @@ impl DeliveryOrchestrator {
             }
         };
 
+        // #449: capture the VPS log (HTTP, else the S3 copy, else a loud
+        // delivery_log_lost row) BEFORE the VPS goes. On the stale-row path the
+        // next VPS of the same event uploads to the SAME S3 key, so an
+        // uncaptured log here is overwritten and lost.
+        let captured = crate::delivery_log_capture::capture_delivery_log_before_delete(
+            self.config(),
+            self.audit_tx(),
+            self.pool(),
+            &instance,
+        )
+        .await;
+
         let reason = match self.hetzner().delete_server(instance.hetzner_id).await {
             Ok(()) => {
                 info!(
@@ -69,6 +81,9 @@ impl DeliveryOrchestrator {
         {
             error!(instance_id, "Failed to mark orphaned instance deleted: {e}");
         }
+
+        // Reap the per-VPS S3 log object (#307) only now, after the capture.
+        crate::delivery_log_capture::cleanup_delivery_log_s3(self.config(), captured).await;
 
         if let Some(tx) = self.audit_tx() {
             rs_core::audit::record(
