@@ -24,6 +24,8 @@ pub(crate) mod delivery_helpers;
 pub mod delivery_live_edge;
 pub(crate) mod delivery_log_capture;
 #[cfg(test)]
+mod delivery_log_capture_tests;
+#[cfg(test)]
 mod delivery_log_reap_tests;
 pub(crate) mod delivery_monitor;
 pub(crate) mod delivery_orphan;
