@@ -55,6 +55,10 @@ Hetzner list first (fail-closed), one `/api/health` probe, then:
   restarted in `poll_handles`, `vps_reachable` + `failed_delivery_rearmed`). Only refreshing the
   health time (the first version) left the row `failed` forever: the monitor had exited and boot
   reconcile skips non-active rows. 2.12.: the HOST lost contact, the VPS kept running.
+  Only when the row is the event's NEWEST instance and its source did not end on purpose longer
+  than the auto-stop window ago (persisted `source_stopped_deliberately`, no chunk since): then
+  `stop_after_source_end` stops it (`vps_deleted reason=source_end_auto_stop`), and an older row is
+  torn down like the next case.
 - **answers but the event stopped / is gone, or does not answer** → claim the row
   (`claim_delivery_instance_status(failed -> deleted)`, skip if another path changed it first),
   `cleanup_orphan_delivery_vps(.., "failed_no_health")`, clear `delivering_activated` (not when a
@@ -62,8 +66,9 @@ Hetzner list first (fail-closed), one `/api/health` probe, then:
   `failed_delivery_torn_down` (standalone Discord).
 
 Never make it delete instantly: at boot the host may be offline while the VPS still pushes the
-rescue clip. A healthy VPS whose source ended (#408) is not the reaper's: the source-end watch stops
-it after `delivery.source_end_auto_stop_secs` (`deliberate-obs-stop.md`).
+rescue clip. A healthy VPS whose source ended (#408) is stopped by the source-end watch after
+`delivery.source_end_auto_stop_secs`; with the host switched off meanwhile, boot reconcile and this
+reaper stop it at the next boot from the persisted stop (`deliberate-obs-stop.md`).
 
 Diagnosis shortcut: `GET /api/v1/delivery/instances` returning **zero rows** while Hetzner shows
 servers with this box's `client_uuid` is the orphan signature.

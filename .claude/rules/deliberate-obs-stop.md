@@ -90,20 +90,45 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
 ## Auto-stop after the end (#446, owner decision 6.12.2026)
 
 - A deliberate stop whose end the VPS accepted starts a window
-  (`Tracker::accepted_at` -> `ended_since`). When no publisher came back within
+  (`Tracker::accepted_at` -> `ended_for`). When no publisher came back within
   `delivery.source_end_auto_stop_secs` (default 1800 s, `0` disables, config
   snapshot: restart to apply), `SourceEndWatch` stops the delivery itself
-  (`source_end_auto_stop.rs`): `stop_delivery` (#449 log capture, VPS delete),
+  (`DeliveryOrchestrator::stop_after_source_end`):
+  `stop_delivery_with_reason(.., "source_end_auto_stop")` (#449 log capture,
+  VPS delete, `vps_deleted reason=source_end_auto_stop`),
   `delivering_activated` cleared, `delivering_deactivated` WS event, and a
-  `delivery_auto_stopped_after_source_end` row (standalone Discord heads-up).
+  `delivery_auto_stopped_after_source_end` row (standalone Discord heads-up,
+  `trigger` watch / boot / failed_reaper).
+- **The window belongs to ONE delivery instance** (`Tracker::ended_instance`).
+  A re-Start is a new instance and never inherits it, so an operator who
+  starts again after the auto-stop or after a manual Stop is not stopped by
+  the old window; only a NEW deliberate stop starts a new one. The auto-stop
+  that fired drops the window (`Tracker::end_window`).
+- **The window survives a host restart.** Its fact is the instance's
+  `source_stopped_deliberately` audit row (`ts`, `ended_at_chunk_id`;
+  `db::audit::last_deliberate_source_end`). A chunk of the event past
+  `ended_at_chunk_id` means OBS published again: the row no longer counts
+  (`persisted_source_end`). The rig is often switched off right after the
+  program (2.12., event 9396: stop 19:37 UTC, rig off 19:51, VPS ran ~3 days):
+  - boot reconcile and the failed-instance reaper (an answering `failed` row
+    of a delivering event) STOP the delivery when that stop is older than the
+    window (`source_end_window_over`), instead of re-arming it;
+  - a younger one is re-armed, and the watch reads the row back once per
+    instance (`Tracker::seed`, `ended_carry`) and keeps counting from the
+    persisted time, not from the boot.
+- `stop_delivery_with_reason` claims the row `-> stopping` with
+  `claim_delivery_instance_status` (CAS from the status it read; a row already
+  `stopping` is another stop in flight): of an operator Stop and the auto-stop
+  at the same moment, only one captures the log and deletes the VPS.
 - A publisher that connects resets the tracker and so cancels it. An outage
   (no deliberate stop) never starts the window.
 - CI: the #408 gate's 210 s of dead air is far below the window; nothing in CI
-  waits for the auto-stop. The 2.12. incident (event 9396, ~3 days of VPS) only
-  needed the host to stay on; with the rig switched off the failed-instance
-  reaper cleans up at the next boot.
-- Tests: `source_end_auto_stop_tests.rs` (window edge, normal stop path,
-  cancel on return).
+  waits for the auto-stop.
+- Tests: `source_end_auto_stop_tests.rs` (window edge, normal stop path and
+  its reason, cancel on return, re-Start after auto-stop / manual Stop, two
+  concurrent stops), `source_end_boot_tests.rs` (boot: older stop stopped,
+  younger resumes the window, newer chunk keeps it), `delivery_failed_reaper_tests.rs`
+  (answering failed row with an old deliberate stop is stopped, not re-armed).
 
 ## Mapping and alerts
 

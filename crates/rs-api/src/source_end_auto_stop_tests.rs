@@ -159,7 +159,7 @@ async fn instance_status(r: &Rig) -> String {
         .status
 }
 
-/// The 2.12. case: OBS stopped on purpose, nothing came back. One second
+/// The host stays on: OBS stopped on purpose, nothing came back. One second
 /// before the window nothing happens; at the window the delivery is stopped
 /// through the normal path (VPS deleted, flag cleared, WS event) and the
 /// operator is told.
