@@ -87,6 +87,24 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
      rebuilds it within the event: the push never runs slower than real time
      (#424). Rescue used to hold it about 120 s first.
 
+## Auto-stop after the end (#446, owner decision 6.12.2026)
+
+- A deliberate stop whose end the VPS accepted starts a window
+  (`Tracker::accepted_at` -> `ended_since`). When no publisher came back within
+  `delivery.source_end_auto_stop_secs` (default 1800 s, `0` disables, config
+  snapshot: restart to apply), `SourceEndWatch` stops the delivery itself
+  (`source_end_auto_stop.rs`): `stop_delivery` (#449 log capture, VPS delete),
+  `delivering_activated` cleared, `delivering_deactivated` WS event, and a
+  `delivery_auto_stopped_after_source_end` row (standalone Discord heads-up).
+- A publisher that connects resets the tracker and so cancels it. An outage
+  (no deliberate stop) never starts the window.
+- CI: the #408 gate's 210 s of dead air is far below the window; nothing in CI
+  waits for the auto-stop. The 2.12. incident (event 9396, ~3 days of VPS) only
+  needed the host to stay on; with the rig switched off the failed-instance
+  reaper cleans up at the next boot.
+- Tests: `source_end_auto_stop_tests.rs` (window edge, normal stop path,
+  cancel on return).
+
 ## Mapping and alerts
 
 - `delivery_mode "ended"` is `EndpointLifecycle::Ended`. It comes before the

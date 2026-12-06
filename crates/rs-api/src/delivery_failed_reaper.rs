@@ -30,8 +30,9 @@
 //!   goes idle, and writes `failed_delivery_torn_down` (a standalone Discord
 //!   heads-up).
 //!
-//! A healthy VPS whose source ended (#408 `ended`) is NOT stopped here: that
-//! auto-stop is a pending owner decision on #446.
+//! A healthy VPS whose source ended (#408 `ended`) is NOT stopped here: the
+//! host's source-end watch stops it after the window
+//! (`source_end_auto_stop.rs`, owner decision on #446).
 
 use std::collections::HashSet;
 use std::sync::Arc;

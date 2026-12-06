@@ -199,6 +199,7 @@ pub async fn serve(
         let cached = Arc::clone(&state.cached_delivery);
         let config = state.config.clone();
         let audit_tx = state.audit_tx.clone();
+        let stop_orch = Arc::clone(&orch);
         tokio::spawn(async move {
             delivery_broadcast_loop(orch, pool, ws_tx, cached, config, audit_tx).await;
         });
@@ -210,7 +211,15 @@ pub async fn serve(
                 obs: Arc::clone(&state.obs_client),
                 audit_tx: state.audit_tx.clone(),
                 vps_port: 8000,
-                auto_stop: None,
+                // #446: a deliberate stop that lasts the window stops the
+                // delivery (config snapshot, restart to apply).
+                auto_stop: Some(source_end_auto_stop::AutoStop {
+                    after: std::time::Duration::from_secs(
+                        state.config.delivery.source_end_auto_stop_secs,
+                    ),
+                    orch: stop_orch,
+                    ws_tx: state.ws_tx.clone(),
+                }),
             }
             .run(),
         );

@@ -58,6 +58,8 @@ pub struct Tracker {
     /// (the websocket is gone at the announcing tick) still stopped on purpose.
     deliberate_seen: bool,
     announced: Option<i64>,
+    /// When the VPS first accepted this stop's end (#446 auto-stop window).
+    ended_at: Option<Instant>,
 }
 
 impl Tracker {
@@ -66,6 +68,7 @@ impl Tracker {
         self.disconnected_since = None;
         self.deliberate_seen = false;
         self.announced = None;
+        self.ended_at = None;
     }
 
     /// The chunk to announce as the end of the source now, if any, while
@@ -104,6 +107,22 @@ impl Tracker {
     /// first announcement of this stop (the one the audit row records).
     pub fn accepted(&mut self, chunk: i64) -> bool {
         self.announced.replace(chunk).is_none()
+    }
+
+    /// [`Tracker::accepted`] at `now`: the first announcement of a stop
+    /// also starts the #446 auto-stop window.
+    pub fn accepted_at(&mut self, chunk: i64, now: Instant) -> bool {
+        let first = self.accepted(chunk);
+        if first {
+            self.ended_at = Some(now);
+        }
+        first
+    }
+
+    /// When this stop's end was first accepted; `None` while no deliberate
+    /// stop is announced (#446).
+    pub fn ended_since(&self) -> Option<Instant> {
+        self.ended_at
     }
 }
 
@@ -177,7 +196,20 @@ impl SourceEndWatch {
                 .ok()
                 .flatten(),
         };
-        let ended_at = tracker.due(now, &inputs)?;
+        let due = tracker.due(now, &inputs);
+        // #446: a deliberate stop that lasted the window stops the delivery.
+        if let Some(auto) = &self.auto_stop {
+            if crate::source_end_auto_stop::auto_stop_due(tracker.ended_since(), now, auto.after) {
+                let ended_for = tracker
+                    .ended_since()
+                    .map(|at| now.saturating_duration_since(at))
+                    .unwrap_or_default();
+                auto.stop(&self.pool, &self.audit_tx, &event, ended_for)
+                    .await;
+                return None;
+            }
+        }
+        let ended_at = due?;
         let instance = db::get_delivery_instance_by_event(&self.pool, event.id)
             .await
             .ok()
@@ -194,7 +226,7 @@ impl SourceEndWatch {
             event = event.id,
             ended_at, "source end: OBS stopped on purpose, endpoints play out to chunk {ended_at}"
         );
-        if tracker.accepted(ended_at) {
+        if tracker.accepted_at(ended_at, now) {
             rs_core::audit::record(
                 &self.audit_tx,
                 AuditRow {

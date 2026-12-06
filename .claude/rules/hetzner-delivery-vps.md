@@ -62,7 +62,8 @@ Hetzner list first (fail-closed), one `/api/health` probe, then:
   `failed_delivery_torn_down` (standalone Discord).
 
 Never make it delete instantly: at boot the host may be offline while the VPS still pushes the
-rescue clip. A healthy VPS whose source ended (#408) is NOT auto-stopped: owner decision on #446.
+rescue clip. A healthy VPS whose source ended (#408) is not the reaper's: the source-end watch stops
+it after `delivery.source_end_auto_stop_secs` (`deliberate-obs-stop.md`).
 
 Diagnosis shortcut: `GET /api/v1/delivery/instances` returning **zero rows** while Hetzner shows
 servers with this box's `client_uuid` is the orphan signature.

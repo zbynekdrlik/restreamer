@@ -150,6 +150,7 @@ fn every_classified_action_has_its_own_text() {
         Action::LongStreamWarning,
         Action::VpsReachable,
         Action::FailedDeliveryTornDown,
+        Action::DeliveryAutoStoppedAfterSourceEnd,
     ];
     let mut seen = std::collections::HashSet::new();
     for action in routed {

@@ -9,8 +9,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use rs_core::models::WsEvent;
-use tokio::sync::broadcast;
+use rs_core::audit::{Action, AuditRow, Severity, Source};
+use rs_core::db;
+use rs_core::models::{StreamingEvent, WsEvent};
+use sqlx::SqlitePool;
+use tokio::sync::{broadcast, mpsc};
+use tracing::{error, warn};
 
 use crate::delivery::DeliveryOrchestrator;
 
@@ -23,8 +27,70 @@ pub struct AutoStop {
 }
 
 /// Whether the deliberate stop announced at `ended_at` has lasted `after`.
-pub fn auto_stop_due(_ended_at: Option<Instant>, _now: Instant, _after: Duration) -> bool {
-    false
+/// Never without an announced stop (an outage keeps the rescue path), never
+/// with `after` zero (disabled).
+pub fn auto_stop_due(ended_at: Option<Instant>, now: Instant, after: Duration) -> bool {
+    !after.is_zero() && ended_at.is_some_and(|at| now.saturating_duration_since(at) >= after)
+}
+
+impl AutoStop {
+    /// Stops the delivery of `event` like the operator's Stop does
+    /// (`stop_delivery`: #449 log capture, VPS delete, row `deleted`, then
+    /// `delivering_activated` cleared and the dashboard told), and writes
+    /// `delivery_auto_stopped_after_source_end`. Returns whether it stopped;
+    /// a failed stop is retried on the next tick.
+    pub async fn stop(
+        &self,
+        pool: &SqlitePool,
+        audit_tx: &mpsc::Sender<AuditRow>,
+        event: &StreamingEvent,
+        ended_for: Duration,
+    ) -> bool {
+        warn!(
+            event = event.id,
+            ended_for_secs = ended_for.as_secs(),
+            after_secs = self.after.as_secs(),
+            "source end: OBS stopped on purpose and nothing came back, stopping the \
+             delivery (#446)"
+        );
+        if let Err(e) = self.orch.stop_delivery(event.id).await {
+            error!(
+                event = event.id,
+                "source end: auto-stop of the delivery failed: {e}"
+            );
+            return false;
+        }
+        if let Err(e) = db::set_delivering_activated(pool, event.id, false).await {
+            error!(
+                event = event.id,
+                "source end: clearing delivering_activated failed: {e}"
+            );
+            return false;
+        }
+        let _ = self.ws_tx.send(WsEvent::StreamingEvent {
+            action: "delivering_deactivated".to_string(),
+            name: None,
+            receiving: event.receiving_activated,
+            delivering: false,
+        });
+        rs_core::audit::record(
+            audit_tx,
+            AuditRow {
+                severity: Severity::Warn,
+                source: Source::Delivery,
+                event_id: Some(event.id),
+                instance_id: None,
+                endpoint: None,
+                action: Action::DeliveryAutoStoppedAfterSourceEnd,
+                detail: serde_json::json!({
+                    "after_secs": self.after.as_secs(),
+                    "ended_for_secs": ended_for.as_secs(),
+                }),
+                ts_override: None,
+            },
+        );
+        true
+    }
 }
 
 #[cfg(test)]
