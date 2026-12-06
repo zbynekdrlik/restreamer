@@ -375,7 +375,9 @@ mod tests {
     #[test]
     fn s3_object_is_kept_only_when_it_may_be_the_only_copy() {
         assert_eq!(s3_keep_reason(Some(true), false), None);
-        assert_eq!(s3_keep_reason(Some(true), true), None);
+        // A log persisted from HTTP (the head + tail ring) while the S3 GET
+        // errored: the S3 object may be the only FULL copy.
+        assert_eq!(s3_keep_reason(Some(true), true), Some("s3_fetch_error"));
         assert_eq!(
             s3_keep_reason(Some(false), false),
             Some("log_persisted_nowhere")

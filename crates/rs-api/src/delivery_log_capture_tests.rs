@@ -337,3 +337,47 @@ async fn a_longer_s3_log_beats_the_http_ring() {
     );
     assert_eq!(count(&mock, "DELETE", &key_path()).await, 1);
 }
+
+/// HTTP returned the ring, but the S3 GET errored: the S3 object may be the
+/// only FULL copy, so the reap keeps it.
+#[tokio::test]
+async fn an_s3_error_after_an_http_log_keeps_the_s3_object() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/logs"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "entries": [{"level": "INFO", "target": "rs_delivery", "message": "ring"}]
+            })),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex(key_path()))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&mock)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path_regex(key_path()))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(&mock)
+        .await;
+    let (pool, instance) = seeded_instance().await;
+    let dir = tempfile::tempdir().unwrap();
+
+    capture_and_reap(&mock, &pool, &instance, &env(&mock, dir.path().into())).await;
+
+    assert_eq!(
+        db::get_delivery_log(&pool, instance.id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("[INFO] rs_delivery ring"),
+        "the HTTP log is still persisted"
+    );
+    assert_eq!(
+        count(&mock, "DELETE", &key_path()).await,
+        0,
+        "the S3 log was reaped although its fetch errored"
+    );
+}
