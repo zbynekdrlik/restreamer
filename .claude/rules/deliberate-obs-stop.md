@@ -117,10 +117,12 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
   older than an hour (`migrations.rs`) and a wipe restarts the sequence at 1,
   so "no chunk after `ended_at_chunk_id`" would stop a delivery whose OBS came
   back (third review). The tracker keeps `seeded_for` across a connect: an
-  instance whose publisher was seen is never re-seeded from its old row. A
-  stop row written by code older than the resume record has no resume after
-  it: an instance that started before the upgrade and resumed before it can
-  be stopped at a later boot. The rig is often switched off right after the
+  instance whose publisher was seen is never re-seeded from its old row.
+  **Upgrade guard:** a stop row written by code older than the resume record
+  has no resume after it even when OBS came back, so only stop rows carrying
+  `"resume_tracked": true` (`db::audit::deliberate_stop_detail`) count; an
+  older row is ignored, and the first boot after an upgrade (the deploy
+  restart) never stops a delivery on it. The rig is often switched off right after the
   program (2.12., event 9396: stop 19:37 UTC, rig off 19:51, VPS ran ~3 days):
   - boot reconcile and the failed-instance reaper (an answering `failed` row
     of a delivering event) STOP the delivery when that stop is older than the

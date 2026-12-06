@@ -235,10 +235,22 @@ pub struct DeliberateSourceEnd {
     pub ended_at_chunk_id: i64,
 }
 
+/// The detail of a `source_stopped_deliberately` row written by a release
+/// that also writes `source_resumed` (#446): only such rows count for the
+/// auto-stop window ([`last_deliberate_source_end`]).
+pub fn deliberate_stop_detail(ended_at_chunk_id: i64) -> serde_json::Value {
+    serde_json::json!({ "ended_at_chunk_id": ended_at_chunk_id, "resume_tracked": true })
+}
+
 /// The newest `source_stopped_deliberately` row of one delivery instance of
 /// `event_id` (#446: the auto-stop window survives a host restart), unless a
 /// `source_resumed` row of the instance is newer (the publisher came back).
 /// A row without a numeric `ended_at_chunk_id` counts as none.
+///
+/// Only stop rows carrying `"resume_tracked": true` count
+/// ([`deliberate_stop_detail`]): a release before #446 never wrote
+/// `source_resumed`, so its stop rows say nothing about whether OBS came
+/// back, and the first boot after the upgrade must not stop on them.
 pub async fn last_deliberate_source_end(
     pool: &SqlitePool,
     event_id: i64,
@@ -247,7 +259,10 @@ pub async fn last_deliberate_source_end(
     let row = sqlx::query(
         "SELECT ts, action, detail FROM audit_log
          WHERE event_id = ?1 AND instance_id = ?2
-           AND action IN ('source_stopped_deliberately', 'source_resumed')
+           AND (action = 'source_resumed'
+                OR (action = 'source_stopped_deliberately'
+                    AND CASE WHEN json_valid(detail)
+                        THEN json_extract(detail, '$.resume_tracked') END = 1))
          ORDER BY id DESC LIMIT 1",
     )
     .bind(event_id)

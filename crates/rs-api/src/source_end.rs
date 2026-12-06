@@ -347,7 +347,7 @@ impl SourceEndWatch {
                     instance_id: Some(instance.id),
                     endpoint: None,
                     action: Action::SourceStoppedDeliberately,
-                    detail: serde_json::json!({ "ended_at_chunk_id": ended_at }),
+                    detail: db::audit::deliberate_stop_detail(ended_at),
                     ts_override: None,
                 },
             );
