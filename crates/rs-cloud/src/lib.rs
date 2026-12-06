@@ -142,6 +142,38 @@ pub fn resolve_server_type(config_override: &str, endpoint_count: usize) -> Stri
     }
 }
 
+/// The Hetzner locations a delivery VPS create tries, in order (#441): the
+/// configured `primary` first, then each fallback once. Blank entries are
+/// dropped; names are trimmed and lowercased (Hetzner location names are).
+pub fn location_order(primary: &str, fallbacks: &[String]) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    for loc in std::iter::once(primary).chain(fallbacks.iter().map(String::as_str)) {
+        let loc = loc.trim().to_ascii_lowercase();
+        if !loc.is_empty() && !order.contains(&loc) {
+            order.push(loc);
+        }
+    }
+    order
+}
+
+/// True when a `create_server` error means "this location has no capacity
+/// for the server type" (#441): Hetzner's `412 - error during placement`,
+/// or a `resource_unavailable` / placement message. Only such an error moves
+/// the create to the next location; anything else (a bad token, a malformed
+/// request) would fail the same way everywhere.
+pub fn is_location_unavailable(err: &CloudError) -> bool {
+    match err {
+        CloudError::Api { status, message } => {
+            let lower = message.to_ascii_lowercase();
+            *status == 412
+                || lower.contains("placement")
+                || lower.contains("resource_unavailable")
+                || lower.contains("resource unavailable")
+        }
+        _ => false,
+    }
+}
+
 /// S3 credentials passed to delivery VPS via cloud-init environment file.
 pub struct DeliveryS3Credentials {
     pub bucket: String,
@@ -339,6 +371,42 @@ runcmd:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn api(status: u16, message: &str) -> CloudError {
+        CloudError::Api {
+            status,
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn location_order_puts_the_configured_location_first_without_duplicates() {
+        let fallbacks: Vec<String> = ["nbg1", "FSN1", " hel1 ", ""]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(location_order("fsn1", &fallbacks), ["fsn1", "nbg1", "hel1"]);
+        assert_eq!(location_order("hel1", &[]), ["hel1"]);
+        assert_eq!(location_order(" ", &fallbacks), ["nbg1", "fsn1", "hel1"]);
+    }
+
+    #[test]
+    fn only_a_capacity_error_is_location_unavailable() {
+        assert!(is_location_unavailable(&api(412, "error during placement")));
+        assert!(is_location_unavailable(&api(412, "precondition failed")));
+        assert!(is_location_unavailable(&api(422, "resource_unavailable")));
+        assert!(is_location_unavailable(&api(409, "Resource Unavailable")));
+        assert!(is_location_unavailable(&api(503, "error during placement")));
+        assert!(!is_location_unavailable(&api(
+            401,
+            "unable to authenticate"
+        )));
+        assert!(!is_location_unavailable(&api(422, "invalid input")));
+        assert!(!is_location_unavailable(&api(413, "too large")));
+        assert!(!is_location_unavailable(&CloudError::Other(
+            "error during placement".to_string()
+        )));
+    }
 
     fn test_creds() -> DeliveryS3Credentials {
         DeliveryS3Credentials {

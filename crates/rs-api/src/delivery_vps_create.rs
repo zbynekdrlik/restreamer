@@ -47,8 +47,17 @@ fn audit(
     }
 }
 
-/// Create the delivery VPS. Returns the server and the location it was
+/// Create the delivery VPS in the first location with capacity
+/// (`rs_cloud::location_order`). Returns the server and the location it was
 /// created in.
+///
+/// Audit rows: `VpsLocationUnavailable` (warn) per location without capacity,
+/// with Hetzner's error text; `VpsCreating` once the server exists, its
+/// `datacenter` being the location actually used; `VpsCreateFailed` (error)
+/// when no VPS was created. Only a capacity error moves on
+/// (`rs_cloud::is_location_unavailable`); any other error stops at once.
+/// Each location keeps `create_server`'s own transient retry and its
+/// adopt-on-409 (one deterministic name, so never two servers).
 pub(crate) async fn create_delivery_server(
     hetzner: &HetznerClient,
     hz: &rs_core::config::HetznerConfig,
@@ -56,30 +65,90 @@ pub(crate) async fn create_delivery_server(
     event_id: i64,
     req: VpsCreateRequest<'_>,
 ) -> anyhow::Result<(Server, String)> {
+    let order = rs_cloud::location_order(&hz.location, &hz.fallback_locations);
+    let mut tried: Vec<String> = Vec::new();
+    let mut last_err: Option<rs_cloud::CloudError> = None;
+    for location in &order {
+        tried.push(location.clone());
+        match hetzner
+            .create_server(
+                req.name,
+                req.server_type,
+                location,
+                req.image,
+                req.ssh_keys,
+                req.user_data,
+                req.labels.clone(),
+            )
+            .await
+        {
+            Ok(server) => {
+                tracing::info!(
+                    event_id,
+                    hetzner_id = server.id,
+                    location = %location,
+                    ?tried,
+                    "delivery VPS created"
+                );
+                audit(
+                    audit_tx,
+                    event_id,
+                    Severity::Info,
+                    Action::VpsCreating,
+                    serde_json::json!({
+                        "server_type": req.server_type,
+                        "server_type_source": req.server_type_source,
+                        "datacenter": location,
+                        "configured_datacenter": hz.location,
+                        "tried": tried,
+                    }),
+                );
+                return Ok((server, location.clone()));
+            }
+            Err(e) if rs_cloud::is_location_unavailable(&e) => {
+                tracing::warn!(
+                    event_id,
+                    location = %location,
+                    server_type = req.server_type,
+                    error = %e,
+                    "Hetzner location has no capacity for the delivery VPS, trying the next (#441)"
+                );
+                audit(
+                    audit_tx,
+                    event_id,
+                    Severity::Warn,
+                    Action::VpsLocationUnavailable,
+                    serde_json::json!({
+                        "location": location,
+                        "error": e.to_string(),
+                        "server_type": req.server_type,
+                    }),
+                );
+                last_err = Some(e);
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let error = match last_err {
+        Some(e) => format!("Hetzner create_server failed: {e}"),
+        None => "Hetzner create_server failed: no location configured".to_string(),
+    };
+    tracing::error!(event_id, ?tried, "{error}");
     audit(
         audit_tx,
         event_id,
-        Severity::Info,
-        Action::VpsCreating,
+        Severity::Error,
+        Action::VpsCreateFailed,
         serde_json::json!({
+            "error": error,
+            "tried": tried,
             "server_type": req.server_type,
-            "server_type_source": req.server_type_source,
-            "datacenter": hz.location,
         }),
     );
-    let server = hetzner
-        .create_server(
-            req.name,
-            req.server_type,
-            &hz.location,
-            req.image,
-            req.ssh_keys,
-            req.user_data,
-            req.labels,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("Hetzner create_server failed: {e}"))?;
-    Ok((server, hz.location.clone()))
+    Err(anyhow::anyhow!(error))
 }
 
 #[cfg(test)]

@@ -380,27 +380,6 @@ impl DeliveryOrchestrator {
             }
         };
 
-        // Audit: VPS creation request sent to Hetzner.
-        if let Some(tx) = &self.audit_tx {
-            rs_core::audit::record(
-                tx,
-                AuditRow {
-                    severity: Severity::Info,
-                    source: Source::Delivery,
-                    event_id: Some(event_id),
-                    instance_id: None,
-                    endpoint: None,
-                    action: Action::VpsCreating,
-                    detail: serde_json::json!({
-                        "server_type": server_type.as_str(),
-                        "server_type_source": server_type_source,
-                        "datacenter": self.config.hetzner.location,
-                    }),
-                    ts_override: None,
-                },
-            );
-        }
-
         // Combine primary SSH key with any extra debug/operator keys so a
         // single VPS can be accessed by CI (primary) AND humans (extras)
         // without key rotation or rebuild. Order matters only for cloud-init
@@ -408,19 +387,24 @@ impl DeliveryOrchestrator {
         let mut ssh_key_names: Vec<String> = vec![self.config.hetzner.ssh_key_name.clone()];
         ssh_key_names.extend(self.config.hetzner.extra_ssh_key_names.iter().cloned());
 
-        let server = self
-            .hetzner
-            .create_server(
-                &name,
-                &server_type,
-                &self.config.hetzner.location,
-                &image,
-                &ssh_key_names,
-                &user_data,
+        // #441: first location with capacity; audits VpsLocationUnavailable /
+        // VpsCreating (location used) / VpsCreateFailed.
+        let (server, _location) = crate::delivery_vps_create::create_delivery_server(
+            &self.hetzner,
+            &self.config.hetzner,
+            self.audit_tx.as_ref(),
+            event_id,
+            crate::delivery_vps_create::VpsCreateRequest {
+                name: &name,
+                server_type: &server_type,
+                server_type_source,
+                image: &image,
+                ssh_keys: &ssh_key_names,
+                user_data: &user_data,
                 labels,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("Hetzner create_server failed: {e}"))?;
+            },
+        )
+        .await?;
 
         let ipv4 = server.public_net.ipv4.ip.clone();
         let instance_id = db::create_delivery_instance(
