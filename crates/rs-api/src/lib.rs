@@ -43,6 +43,7 @@ mod delivery_second_start_tests;
 pub(crate) mod delivery_status;
 #[cfg(test)]
 mod delivery_tests;
+pub(crate) mod delivery_vps_create;
 mod delivery_youtube;
 pub mod delivery_yt_health;
 pub(crate) mod diag;

@@ -240,10 +240,19 @@ pub struct HetznerConfig {
     /// debugging access without rotating the primary CI key.
     #[serde(default)]
     pub extra_ssh_key_names: Vec<String>,
+    /// #441: Hetzner locations tried, in order, after `location` when it has
+    /// no capacity (`412` placement / `resource_unavailable`). Duplicates of
+    /// `location` are skipped. Empty = no fallback. The S3 region is not
+    /// affected (the VPS only reads S3 over the network).
+    #[serde(default = "default_hetzner_fallback_locations")]
+    pub fallback_locations: Vec<String>,
 }
 
 fn default_hetzner_location() -> String {
     "fsn1".to_string()
+}
+fn default_hetzner_fallback_locations() -> Vec<String> {
+    vec!["nbg1".to_string(), "fsn1".to_string(), "hel1".to_string()]
 }
 /// Empty = "auto": size the delivery VPS by endpoint count
 /// (`rs_cloud::select_server_type`). A non-empty value is an explicit operator
@@ -268,6 +277,7 @@ impl Default for HetznerConfig {
             snapshot_label: default_hetzner_snapshot_label(),
             ssh_key_name: default_hetzner_ssh_key_name(),
             extra_ssh_key_names: Vec::new(),
+            fallback_locations: default_hetzner_fallback_locations(),
         }
     }
 }

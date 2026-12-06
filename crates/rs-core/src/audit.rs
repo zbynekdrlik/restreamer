@@ -105,6 +105,15 @@ pub enum Action {
     /// forced kill mid-stop). Severity::Warn. Detail JSON:
     /// `{hetzner_id, name, ipv4, age_secs, auto_deleted}`.
     VpsOrphanDetected,
+    /// Host-side (#441): Hetzner had no capacity for the delivery VPS in one
+    /// location (`412` placement / `resource_unavailable`); the create moves
+    /// on to the next configured location. Severity::Warn. Detail JSON:
+    /// `{location, error, server_type}`.
+    VpsLocationUnavailable,
+    /// Host-side (#441): the delivery VPS create failed for good (every
+    /// location without capacity, or a permanent Hetzner error). The event
+    /// has no VPS. Severity::Error. Detail JSON: `{error, tried, server_type}`.
+    VpsCreateFailed,
     DeliveryInitSent,
     DeliveryInitResponse,
     EndpointStarted,

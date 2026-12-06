@@ -551,6 +551,7 @@ mod tests {
         ("hetzner.api_token", true),
         ("hetzner.server_type_override", false),
         ("hetzner.extra_ssh_key_names", false),
+        ("hetzner.fallback_locations", false),
         ("hetzner.location", false),
         ("hetzner.snapshot_label", false),
         ("hetzner.ssh_key_name", false),
