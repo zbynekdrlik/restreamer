@@ -313,6 +313,7 @@ async fn boot_with_an_old_mark_and_no_publisher_stops_after_the_grace() {
 #[tokio::test]
 async fn a_stopped_obs_output_is_adopted() {
     let r = rig(0).await;
+    set_delivering_status(&r).await;
     set_obs(&r, Some(obs_output("OBS_WEBSOCKET_OUTPUT_STOPPED"))).await;
     let wall0 = Utc::now();
     let t0 = Instant::now();
@@ -335,6 +336,7 @@ async fn a_stopped_obs_output_is_adopted() {
 #[tokio::test]
 async fn a_reconnecting_or_unknown_obs_is_not_adopted_until_it_reports_stopped() {
     let r = rig(0).await;
+    set_delivering_status(&r).await;
     set_obs(&r, Some(obs_output("OBS_WEBSOCKET_OUTPUT_RECONNECTING"))).await;
     let wall0 = Utc::now();
     let t0 = Instant::now();
@@ -361,6 +363,7 @@ async fn a_reconnecting_or_unknown_obs_is_not_adopted_until_it_reports_stopped()
 #[tokio::test]
 async fn no_adoption_after_a_publisher_was_seen() {
     let r = rig(0).await;
+    set_delivering_status(&r).await;
     set_obs(&r, Some(obs_output("OBS_WEBSOCKET_OUTPUT_STOPPED"))).await;
     let t0 = Instant::now();
     let mut tracker = Tracker::default();
