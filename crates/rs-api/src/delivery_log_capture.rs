@@ -15,6 +15,11 @@
 //!      hostname equals the Hetzner server name, which is `instance.name`
 //!      (`rs-delivery-evt{event_id}`); the tag is derived from the instance's
 //!      auth token, so two instances of one event never share a key (#449).
+//!      A VPS started by a pre-#449 host uploads to the untagged legacy key
+//!      `delivery-logs/{hostname}.log`, read once when the tagged one is absent.
+//!
+//! Both are read (#449): the HTTP ring is only the session head + newest tail,
+//! the S3 copy is the whole file, so the longer of the two is persisted.
 //!
 //! Only when BOTH fail do we emit a loud `delivery_log_lost` audit row so the
 //! evidence gap is VISIBLE (the previous behavior failed silently).
@@ -44,6 +49,13 @@ use crate::delivery_helpers::persist_delivery_log_to_disk;
 /// name, and a name-only key let one instance's reap delete the other's log.
 pub(crate) fn delivery_log_s3_key(instance: &DeliveryInstance) -> String {
     rs_cloud::delivery_log_s3_key(&instance.name, &instance.auth_token)
+}
+
+/// The untagged pre-#449 key, `delivery-logs/{name}.log`. A VPS started by an
+/// older host (before the upgrade) still uploads there, so the capture reads
+/// it once when the tagged key is absent, and the reap then deletes it.
+pub(crate) fn legacy_delivery_log_s3_key(instance: &DeliveryInstance) -> String {
+    format!("delivery-logs/{}.log", instance.name)
 }
 
 /// Where the capture reads the live VPS log and writes its disk copy.
@@ -78,9 +90,15 @@ pub(crate) enum LogCaptureOutcome {
     Lost { reason: String },
 }
 
-/// Pure source-selection: prefer the freshest HTTP log; fall back to the S3
-/// copy; otherwise LOST with a machine-readable reason. HTTP-/S3-free so it is
-/// directly unit-testable.
+/// Pure source-selection: prefer the HTTP log unless the S3 copy is longer;
+/// fall back to the S3 copy; otherwise LOST with a machine-readable reason.
+/// HTTP-/S3-free so it is directly unit-testable.
+///
+/// The HTTP ring holds only the session head + the newest tail (rs-delivery
+/// `VPS_LOG_HEAD_ENTRIES`/`_TAIL_ENTRIES`), while the S3 copy is the whole
+/// on-disk file, so an incident in the middle of a long session is only in S3
+/// (#449). S3 trails HTTP by up to one 15 s upload, so S3 wins only when it
+/// is longer.
 ///
 /// * `http_log` — `Some(text)` when the HTTP fetch succeeded (text may be
 ///   empty), `None` when it failed/was unreachable.
@@ -92,7 +110,10 @@ pub(crate) fn decide_log_capture(
 ) -> LogCaptureOutcome {
     if let Some(text) = http_log {
         if !text.is_empty() {
-            return LogCaptureOutcome::FromHttp(text);
+            return match s3_log {
+                Ok(Some(s3)) if s3.len() > text.len() => LogCaptureOutcome::FromS3(s3),
+                _ => LogCaptureOutcome::FromHttp(text),
+            };
         }
     }
     match s3_log {
@@ -165,15 +186,60 @@ async fn fetch_vps_log_http(instance: &DeliveryInstance, port: u16) -> Option<St
     Some(text)
 }
 
-/// Fetch the S3 fallback copy of the VPS log (`delivery-logs/<name>-<tag>.log`).
-/// `Ok(None)` = object absent, `Err` = S3 error.
-async fn fetch_delivery_log_from_s3(
-    config: &Config,
-    instance: &DeliveryInstance,
-) -> Result<Option<String>, String> {
+/// The S3 read of one instance's log: the key it settled on and what it got.
+struct S3LogFetch {
+    /// The key the result belongs to: the tagged key, or the legacy key when
+    /// the tagged one was absent and the legacy read found something or
+    /// errored. The reap deletes (or keeps) this key.
+    key: String,
+    /// `Ok(None)` = object absent, `Err` = S3 error.
+    result: Result<Option<String>, String>,
+}
+
+/// Fetch the S3 copy of the VPS log (`delivery-logs/<name>-<tag>.log`). When
+/// that key is absent, read the legacy `delivery-logs/<name>.log` once: a VPS
+/// started by a pre-#449 host uploads there.
+async fn fetch_delivery_log_from_s3(config: &Config, instance: &DeliveryInstance) -> S3LogFetch {
     let key = delivery_log_s3_key(instance);
-    let s3 = rs_endpoint::s3::S3Client::new(&config.s3).map_err(|e| format!("s3 init: {e}"))?;
-    match tokio::time::timeout(Duration::from_secs(15), s3.get_object_string(&key)).await {
+    let s3 = match rs_endpoint::s3::S3Client::new(&config.s3) {
+        Ok(s3) => s3,
+        Err(e) => {
+            return S3LogFetch {
+                key,
+                result: Err(format!("s3 init: {e}")),
+            };
+        }
+    };
+    let result = get_log_object(&s3, &key).await;
+    if !matches!(result, Ok(None)) {
+        return S3LogFetch { key, result };
+    }
+    let legacy = legacy_delivery_log_s3_key(instance);
+    match get_log_object(&s3, &legacy).await {
+        Ok(None) => S3LogFetch {
+            key,
+            result: Ok(None),
+        },
+        legacy_result => {
+            info!(
+                instance_id = instance.id,
+                key = %legacy,
+                "tagged S3 log key absent, read the legacy key of an older host's VPS (#449)"
+            );
+            S3LogFetch {
+                key: legacy,
+                result: legacy_result,
+            }
+        }
+    }
+}
+
+/// One bounded S3 GET of a log object. `Ok(None)` = absent, `Err` = S3 error.
+async fn get_log_object(
+    s3: &rs_endpoint::s3::S3Client,
+    key: &str,
+) -> Result<Option<String>, String> {
+    match tokio::time::timeout(Duration::from_secs(15), s3.get_object_string(key)).await {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(e.to_string()),
         Err(_) => Err("s3 get timed out after 15s".to_string()),
@@ -201,13 +267,14 @@ pub(crate) struct CapturedDeliveryLog {
 ///
 /// * `persisted` - `Some(ok)` when a log was captured and `ok` says whether it
 ///   landed in the DB or on disk; `None` when nothing was captured.
-/// * `s3_errored` - the S3 fetch failed with an error (not a 404).
+/// * `s3_errored` - the S3 fetch failed with an error (not a 404). It keeps
+///   the object even when the HTTP ring was persisted: the ring is only the
+///   session head + newest tail, the S3 object may be the only FULL copy.
 pub(crate) fn s3_keep_reason(persisted: Option<bool>, s3_errored: bool) -> Option<&'static str> {
     match persisted {
-        Some(true) => None,
         Some(false) => Some("log_persisted_nowhere"),
-        None if s3_errored => Some("s3_fetch_error"),
-        None => None,
+        _ if s3_errored => Some("s3_fetch_error"),
+        _ => None,
     }
 }
 
@@ -232,7 +299,6 @@ pub(crate) async fn capture_delivery_log_before_delete(
     instance: &DeliveryInstance,
     env: &LogCaptureEnv,
 ) -> CapturedDeliveryLog {
-    let s3_key = delivery_log_s3_key(instance);
     match db::delivery_log_exists(pool, instance.id).await {
         Ok(true) => {
             info!(
@@ -240,7 +306,7 @@ pub(crate) async fn capture_delivery_log_before_delete(
                 "VPS log already captured by an earlier stop, skipping the capture (#449)"
             );
             return CapturedDeliveryLog {
-                s3_key,
+                s3_key: delivery_log_s3_key(instance),
                 keep_reason: None,
             };
         }
@@ -252,13 +318,13 @@ pub(crate) async fn capture_delivery_log_before_delete(
     }
 
     let http_log = fetch_vps_log_http(instance, env.vps_http_port).await;
-    // Only reach for S3 when HTTP did not already yield a usable log.
-    let need_s3 = !matches!(&http_log, Some(t) if !t.is_empty());
-    let s3_log = if need_s3 {
-        fetch_delivery_log_from_s3(config, instance).await
-    } else {
-        Ok(None)
-    };
+    // Always read S3 too: the HTTP ring is only the session head + newest
+    // tail, the S3 copy is the whole file, and it is reaped right after (#449).
+    let S3LogFetch {
+        key: s3_key,
+        result: s3_log,
+    } = fetch_delivery_log_from_s3(config, instance).await;
+    let http_ok = matches!(&http_log, Some(t) if !t.is_empty());
 
     let s3_errored = s3_log.is_err();
 
@@ -267,15 +333,23 @@ pub(crate) async fn capture_delivery_log_before_delete(
             Some(persist_captured_log(pool, instance, &log_text, "http", &env.log_dir).await)
         }
         LogCaptureOutcome::FromS3(log_text) => {
-            info!(
-                instance_id = instance.id,
-                key = %delivery_log_s3_key(instance),
-                "Recovered VPS log from S3 after at-stop HTTP fetch failed (#307)"
-            );
+            if http_ok {
+                info!(
+                    instance_id = instance.id,
+                    key = %s3_key,
+                    "S3 VPS log is longer than the HTTP head+tail ring, persisting S3 (#449)"
+                );
+            } else {
+                info!(
+                    instance_id = instance.id,
+                    key = %s3_key,
+                    "Recovered VPS log from S3 after at-stop HTTP fetch failed (#307)"
+                );
+            }
             Some(persist_captured_log(pool, instance, &log_text, "s3", &env.log_dir).await)
         }
         LogCaptureOutcome::Lost { reason } => {
-            let key = delivery_log_s3_key(instance);
+            let key = s3_key.clone();
             warn!(
                 instance_id = instance.id,
                 key = %key,
@@ -413,6 +487,44 @@ mod tests {
     fn http_log_wins_when_present() {
         let out = decide_log_capture(Some("boot ok\npanic".into()), Ok(Some("stale".into())));
         assert_eq!(out, LogCaptureOutcome::FromHttp("boot ok\npanic".into()));
+    }
+
+    #[test]
+    fn a_longer_s3_copy_beats_the_http_ring_only_when_longer() {
+        let ring = "head\ntail".to_string();
+        assert_eq!(
+            decide_log_capture(Some(ring.clone()), Ok(Some("head\nmid\ntail".into()))),
+            LogCaptureOutcome::FromS3("head\nmid\ntail".into())
+        );
+        // Same length: S3 trails HTTP by one upload, keep the fresher HTTP.
+        assert_eq!(
+            decide_log_capture(Some(ring.clone()), Ok(Some("HEAD\nTAIL".into()))),
+            LogCaptureOutcome::FromHttp(ring.clone())
+        );
+        assert_eq!(
+            decide_log_capture(Some(ring.clone()), Err("boom".into())),
+            LogCaptureOutcome::FromHttp(ring)
+        );
+    }
+
+    #[test]
+    fn legacy_key_is_the_untagged_name() {
+        let instance = DeliveryInstance {
+            id: 1,
+            hetzner_id: 1,
+            name: "rs-delivery-evt42".into(),
+            ipv4: String::new(),
+            status: "running".into(),
+            server_type: "cpx22".into(),
+            event_id: Some(42),
+            auth_token: "tok".into(),
+            created_at: String::new(),
+            last_health_at: None,
+        };
+        assert_eq!(
+            legacy_delivery_log_s3_key(&instance),
+            "delivery-logs/rs-delivery-evt42.log"
+        );
     }
 
     #[test]
