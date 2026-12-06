@@ -38,7 +38,7 @@ install's own numbering — event ids are NOT comparable across boxes.
 ## The orphan gap (#352) — a VPS with no DB row is invisible and bills forever
 
 Every teardown path is keyed on a `delivery_instances` row: `stop_delivery`
-(`delivery.rs:791-887`), `cleanup_orphan_delivery_vps` (`delivery_orphan.rs:26-89`, only on
+(`delivery_stop.rs`), `cleanup_orphan_delivery_vps` (`delivery_orphan.rs:26-89`, only on
 `start_failed` / `stale_row`), and `reconcile_delivery_on_boot` (`delivery_recovery.rs:41-160`,
 which re-attaches or no-ops). **Nothing ever asks Hetzner what exists.** No idle timeout, no reaper.
 Lose the row (DB reset, reinstall, crash between server-create and row-write) and the server runs
@@ -56,7 +56,8 @@ Hetzner list first (fail-closed), one `/api/health` probe, then:
   health time (the first version) left the row `failed` forever: the monitor had exited and boot
   reconcile skips non-active rows. 2.12.: the HOST lost contact, the VPS kept running.
   Only when the row is the event's NEWEST instance and its source did not end on purpose longer
-  than the auto-stop window ago (persisted `source_stopped_deliberately`, no chunk since): then
+  than the auto-stop window ago (persisted `source_stopped_deliberately`, no `source_resumed` after
+  it): then
   `stop_after_source_end` stops it (`vps_deleted reason=source_end_auto_stop`), and an older row is
   torn down like the next case.
 - **answers but the event stopped / is gone, or does not answer** → claim the row
@@ -64,6 +65,12 @@ Hetzner list first (fail-closed), one `/api/health` probe, then:
   `cleanup_orphan_delivery_vps(.., "failed_no_health")`, clear `delivering_activated` (not when a
   newer instance row exists or the event flags changed since the sweep read them), write
   `failed_delivery_torn_down` (standalone Discord).
+
+**A `stopping` row with no stop in flight is a dead stop (#446 third review).** Stops dedup in
+memory (`StopTracker`), the `stopping` mark is only a recovery fact. The sweep starts by finishing
+such teardowns (`resume_orphaned_stops`, `vps_deleted reason=orphaned_stop`); boot does the same in
+a tracked background task. Never turn `stopping` back into a persistent claim that other paths
+skip: a stop that died after it leaked the VPS (#352 reaper counts the row as tracked).
 
 Never make it delete instantly: at boot the host may be offline while the VPS still pushes the
 rescue clip. A healthy VPS whose source ended (#408) is stopped by the source-end watch after

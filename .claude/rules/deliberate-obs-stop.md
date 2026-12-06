@@ -46,7 +46,8 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
    no pending upload.
    - The deliberate stop is LATCHED at the first tick of the disconnect: an
      operator who stops the stream and quits OBS within seconds still gets an end.
-   - While a publisher is connected, the tick reads no DB at all; it only calls
+   - While a publisher is connected, the tick reads no DB, except once per
+     connect for the #446 resume record (below); otherwise it only calls
      `Tracker::publisher_connected`.
    - The end is `get_last_sent_sequence_for_event`, the last chunk on S3.
    - A late chunk re-announces it. A reconnecting publisher resets the tracker.
@@ -105,10 +106,21 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
   the old window; only a NEW deliberate stop starts a new one. The auto-stop
   that fired drops the window (`Tracker::end_window`).
 - **The window survives a host restart.** Its fact is the instance's
-  `source_stopped_deliberately` audit row (`ts`, `ended_at_chunk_id`;
-  `db::audit::last_deliberate_source_end`). A chunk of the event past
-  `ended_at_chunk_id` means OBS published again: the row no longer counts
-  (`persisted_source_end`). The rig is often switched off right after the
+  `source_stopped_deliberately` audit row (`ts`;
+  `db::audit::last_deliberate_source_end`). The resume is a fact too: the
+  first tick of a connect (`Tracker::pending_resume`,
+  `SourceEndWatch::note_resumed`) writes a `source_resumed` row for the
+  event's current instance when it has a deliberate stop (its in-memory
+  window, or a persisted stop with no resume after it). The stop counts only
+  while it is the NEWER of the instance's two rows (`persisted_source_end`).
+  **Never use the chunk records as the proof:** the boot prunes sent chunks
+  older than an hour (`migrations.rs`) and a wipe restarts the sequence at 1,
+  so "no chunk after `ended_at_chunk_id`" would stop a delivery whose OBS came
+  back (third review). The tracker keeps `seeded_for` across a connect: an
+  instance whose publisher was seen is never re-seeded from its old row. A
+  stop row written by code older than the resume record has no resume after
+  it: an instance that started before the upgrade and resumed before it can
+  be stopped at a later boot. The rig is often switched off right after the
   program (2.12., event 9396: stop 19:37 UTC, rig off 19:51, VPS ran ~3 days):
   - boot reconcile and the failed-instance reaper (an answering `failed` row
     of a delivering event) STOP the delivery when that stop is older than the
@@ -116,19 +128,42 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
   - a younger one is re-armed, and the watch reads the row back once per
     instance (`Tracker::seed`, `ended_carry`) and keeps counting from the
     persisted time, not from the boot.
-- `stop_delivery_with_reason` claims the row `-> stopping` with
-  `claim_delivery_instance_status` (CAS from the status it read; a row already
-  `stopping` is another stop in flight): of an operator Stop and the auto-stop
-  at the same moment, only one captures the log and deletes the VPS.
+- **Stops are deduplicated in memory, never by a persistent claim**
+  (`delivery_stop.rs`, third review). `StopTracker` holds the instances whose
+  stop is in flight in this process (an `InFlight` guard leaves the set on
+  drop, also on an error or a dropped future). A stop that finds its instance
+  in flight returns `StopOutcome::AlreadyStopping`; no instance left is
+  `NoInstance`; only `Stopped` did the teardown. The row is still marked
+  `stopping` (CAS from the status read inside the in-flight slot), but only
+  as a recovery fact: a stop that dies after it (power-off during the ~25 s
+  capture, a DB error) leaves a `stopping` row with no owner.
+  `resume_orphaned_stops` finishes it (`vps_deleted reason=orphaned_stop`,
+  flag cleared when no newer or live instance) at boot (a tracked background
+  task) and at the start of every failed-instance sweep; an operator Stop on
+  such a row runs the teardown again. Before, every later Stop returned Ok
+  and boot, the failed reaper and the #352 reaper all skipped the row.
+- `stop_after_source_end` clears the flag, sends the WS event and writes
+  `delivery_auto_stopped_after_source_end` ONLY on `StopOutcome::Stopped`. An
+  auto-stop that meets a stop in flight, or no instance, claims nothing.
+- Boot reconcile spawns the source-end stop into the same tracked background
+  set (`StopTracker::spawn`, result logged): boot never waits for the capture
+  and the Hetzner delete before the #352 sweep. Tests wait with
+  `join_background_stops`.
 - A publisher that connects resets the tracker and so cancels it. An outage
   (no deliberate stop) never starts the window.
 - CI: the #408 gate's 210 s of dead air is far below the window; nothing in CI
   waits for the auto-stop.
 - Tests: `source_end_auto_stop_tests.rs` (window edge, normal stop path and
-  its reason, cancel on return, re-Start after auto-stop / manual Stop, two
-  concurrent stops), `source_end_boot_tests.rs` (boot: older stop stopped,
-  younger resumes the window, newer chunk keeps it), `delivery_failed_reaper_tests.rs`
-  (answering failed row with an old deliberate stop is stopped, not re-armed).
+  its reason, cancel on return, re-Start after auto-stop / manual Stop, the
+  resume record once per connect, a resumed stop never re-read at a later
+  outage), `source_end_boot_tests.rs` (boot: older stop stopped whatever the
+  chunks say, younger resumes the window, a resume with pruned chunks keeps
+  it), `delivery_failed_reaper_tests.rs` (answering failed row with an old
+  deliberate stop is stopped, not re-armed), `delivery_stop_tests.rs` (two
+  concurrent stops with the first held in the capture by a delayed
+  `/api/logs`: one delete; orphaned `stopping` row finished by an operator
+  Stop, boot and the sweep; a stop in flight left alone; the auto-stop
+  claims nothing on `AlreadyStopping` / `NoInstance`).
 
 ## Mapping and alerts
 
