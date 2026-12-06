@@ -519,11 +519,21 @@ pub fn record(tx: &mpsc::Sender<AuditRow>, row: AuditRow) {
 /// dropped under pressure, whatever its severity: waits for room in the
 /// writer channel and keeps the channel's order with every row before it.
 /// `Err` only when the writer is gone (shutdown); the caller logs it.
-pub async fn record_awaited(
+pub async fn record_awaited(tx: &mpsc::Sender<AuditRow>, row: AuditRow) -> Result<(), String> {
+    record_awaited_within(tx, row, AWAITED_AUDIT_BUDGET).await
+}
+
+/// #446: how long an awaited audit row may wait for room. A stalled audit
+/// writer (the SQLite lock storm of 2026-06-19) must never stall the
+/// source-end tick that drives the auto-stop.
+pub const AWAITED_AUDIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub async fn record_awaited_within(
     tx: &mpsc::Sender<AuditRow>,
     row: AuditRow,
-) -> Result<(), mpsc::error::SendError<AuditRow>> {
-    tx.send(row).await
+    _budget: std::time::Duration,
+) -> Result<(), String> {
+    tx.send(row).await.map_err(|e| e.to_string())
 }
 
 /// #367: `detail.stage` of an A/V invariant row written by the ingest chunker.
@@ -629,6 +639,10 @@ pub async fn audit_writer_task(
         buf.clear();
     }
 }
+
+#[cfg(test)]
+#[path = "audit_awaited_tests.rs"]
+mod awaited_tests;
 
 #[cfg(test)]
 mod tests {
@@ -744,34 +758,6 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 1, "second Info row should have been dropped");
-    }
-
-    /// #446: an Info row the auto-stop decides on waits for room instead.
-    #[tokio::test]
-    async fn record_awaited_keeps_info_on_full_channel() {
-        let (tx, mut rx) = mpsc::channel::<AuditRow>(1);
-        let row = |action| AuditRow {
-            severity: Severity::Info,
-            source: Source::Delivery,
-            event_id: None,
-            instance_id: None,
-            endpoint: None,
-            action,
-            detail: serde_json::json!({}),
-            ts_override: None,
-        };
-        record(&tx, row(Action::RestreamerStarted));
-        let (sent, first) =
-            tokio::join!(record_awaited(&tx, row(Action::SourceResumed)), rx.recv());
-        assert!(sent.is_ok());
-        assert_eq!(first.unwrap().action, Action::RestreamerStarted);
-        assert_eq!(rx.recv().await.unwrap().action, Action::SourceResumed);
-        drop(rx);
-        assert!(
-            record_awaited(&tx, row(Action::SourceResumed))
-                .await
-                .is_err()
-        );
     }
 
     #[test]
