@@ -885,7 +885,9 @@ impl DeliveryOrchestrator {
         // row only when BOTH sources fail. Best-effort: deletion proceeds either
         // way. Runs for EVERY status (#449): a `failed` instance is exactly the
         // one whose S3 copy is the last evidence, and the reap below needs the
-        // token this returns.
+        // token this returns. Cost: for an unreachable VPS the capture adds up
+        // to ~10 s (HTTP timeout) + 15 s (S3 GET timeout) before the Hetzner
+        // delete below. Accepted: the evidence is worth ~25 s of VPS billing.
         let captured = crate::delivery_log_capture::capture_delivery_log_before_delete(
             &self.config,
             self.audit_tx.as_ref(),
