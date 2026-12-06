@@ -52,6 +52,9 @@ pub struct DeliveryOrchestrator {
     /// always-false flag; the runtime replaces it with the SAME Arc the
     /// monitor writes to via `with_disk_critical`.
     disk_critical: Arc<std::sync::atomic::AtomicBool>,
+    /// #449: where the at-delete log capture reads and writes (tests only
+    /// override it, see `with_log_capture_env`).
+    log_capture_env: crate::delivery_log_capture::LogCaptureEnv,
 }
 
 /// Rate limiter for noisy delivery audit rows (VpsUnreachable). Emits at
@@ -141,6 +144,7 @@ impl DeliveryOrchestrator {
             resume_positions: Arc::new(Mutex::new(HashMap::new())),
             audit_tx: None,
             disk_critical: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            log_capture_env: Default::default(),
         })
     }
 
@@ -155,6 +159,7 @@ impl DeliveryOrchestrator {
             resume_positions: Arc::new(Mutex::new(HashMap::new())),
             audit_tx: None,
             disk_critical: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            log_capture_env: Default::default(),
         }
     }
 
@@ -178,6 +183,20 @@ impl DeliveryOrchestrator {
     #[allow(dead_code)]
     pub(crate) fn audit_tx(&self) -> Option<&mpsc::Sender<AuditRow>> {
         self.audit_tx.as_ref()
+    }
+
+    /// Point the log capture at a mock VPS port and a temp log dir (tests).
+    #[cfg(test)]
+    pub(crate) fn with_log_capture_env(
+        mut self,
+        env: crate::delivery_log_capture::LogCaptureEnv,
+    ) -> Self {
+        self.log_capture_env = env;
+        self
+    }
+
+    pub(crate) fn log_capture_env(&self) -> &crate::delivery_log_capture::LogCaptureEnv {
+        &self.log_capture_env
     }
 
     /// Returns the poll_handles map for tracking background tasks.
@@ -872,6 +891,7 @@ impl DeliveryOrchestrator {
             self.audit_tx.as_ref(),
             &self.pool,
             &instance,
+            &self.log_capture_env,
         )
         .await;
 

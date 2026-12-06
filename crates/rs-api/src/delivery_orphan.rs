@@ -56,6 +56,7 @@ impl DeliveryOrchestrator {
             self.audit_tx(),
             self.pool(),
             &instance,
+            self.log_capture_env(),
         )
         .await;
 

@@ -22,6 +22,7 @@
 //! ([`cleanup_delivery_log_s3`]) so the `delivery-logs/` prefix — which lives
 //! outside the per-event prefixes the chunk-wipe targets — does not accumulate.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use rs_core::audit::{Action, AuditRow, Severity, Source};
@@ -39,6 +40,27 @@ use crate::delivery_helpers::persist_delivery_log_to_disk;
 /// hostname equals the Hetzner server name, which is `instance.name`.
 pub(crate) fn delivery_log_s3_key(instance_name: &str) -> String {
     format!("delivery-logs/{instance_name}.log")
+}
+
+/// Where the capture reads the live VPS log and writes its disk copy.
+/// Production always uses [`LogCaptureEnv::default`] (the VPS API port and
+/// `Config::delivery_log_dir()`); tests point both at a mock server and a
+/// temp dir so nothing depends on what listens on the host's own :8000.
+#[derive(Debug, Clone)]
+pub(crate) struct LogCaptureEnv {
+    /// Port of the VPS `rs-delivery` HTTP API (`GET /api/logs`).
+    pub(crate) vps_http_port: u16,
+    /// Directory the captured log is written to.
+    pub(crate) log_dir: PathBuf,
+}
+
+impl Default for LogCaptureEnv {
+    fn default() -> Self {
+        Self {
+            vps_http_port: crate::delivery_fast_delay::VPS_API_PORT,
+            log_dir: Config::delivery_log_dir(),
+        }
+    }
 }
 
 /// Where the captured post-mortem log came from — the pure decision core.
@@ -88,11 +110,11 @@ pub(crate) fn decide_log_capture(
 /// response is non-success / the body cannot be parsed (all the cases where the
 /// S3 fallback must take over). `Some("")` is possible for a reachable VPS with
 /// an empty log and is treated as "try S3" by the decider.
-async fn fetch_vps_log_http(instance: &DeliveryInstance) -> Option<String> {
+async fn fetch_vps_log_http(instance: &DeliveryInstance, port: u16) -> Option<String> {
     let client = reqwest::Client::new();
     // #424: the whole VPS buffer: its pinned session start, the gap line and
     // the newest tail (rs-delivery `VPS_LOG_HEAD_ENTRIES`/`_TAIL_ENTRIES`).
-    let url = format!("http://{}:8000/api/logs?limit=20000", instance.ipv4);
+    let url = format!("http://{}:{port}/api/logs?limit=20000", instance.ipv4);
     let resp = match client
         .get(&url)
         .bearer_auth(&instance.auth_token)
@@ -180,8 +202,9 @@ pub(crate) async fn capture_delivery_log_before_delete(
     audit_tx: Option<&mpsc::Sender<AuditRow>>,
     pool: &SqlitePool,
     instance: &DeliveryInstance,
+    env: &LogCaptureEnv,
 ) -> CapturedDeliveryLog {
-    let http_log = fetch_vps_log_http(instance).await;
+    let http_log = fetch_vps_log_http(instance, env.vps_http_port).await;
     // Only reach for S3 when HTTP did not already yield a usable log.
     let need_s3 = !matches!(&http_log, Some(t) if !t.is_empty());
     let s3_log = if need_s3 {
@@ -192,7 +215,7 @@ pub(crate) async fn capture_delivery_log_before_delete(
 
     match decide_log_capture(http_log, s3_log) {
         LogCaptureOutcome::FromHttp(log_text) => {
-            persist_captured_log(pool, instance, &log_text, "http").await;
+            persist_captured_log(pool, instance, &log_text, "http", &env.log_dir).await;
         }
         LogCaptureOutcome::FromS3(log_text) => {
             info!(
@@ -200,7 +223,7 @@ pub(crate) async fn capture_delivery_log_before_delete(
                 key = %delivery_log_s3_key(&instance.name),
                 "Recovered VPS log from S3 after at-stop HTTP fetch failed (#307)"
             );
-            persist_captured_log(pool, instance, &log_text, "s3").await;
+            persist_captured_log(pool, instance, &log_text, "s3", &env.log_dir).await;
         }
         LogCaptureOutcome::Lost { reason } => {
             let key = delivery_log_s3_key(&instance.name);
@@ -243,6 +266,7 @@ async fn persist_captured_log(
     instance: &DeliveryInstance,
     log_text: &str,
     source: &str,
+    log_dir: &std::path::Path,
 ) {
     match db::insert_delivery_log(pool, instance.id, instance.event_id, log_text).await {
         Ok(()) => info!(
@@ -253,7 +277,7 @@ async fn persist_captured_log(
         ),
         Err(e) => warn!(source, "Failed to persist VPS logs: {e}"),
     }
-    persist_delivery_log_to_disk(instance.id, instance.event_id, log_text);
+    persist_delivery_log_to_disk(log_dir, instance.id, instance.event_id, log_text);
 }
 
 /// Reap the per-VPS S3 log object when its instance is deleted so the

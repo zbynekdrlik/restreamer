@@ -111,18 +111,18 @@ pub(crate) fn write_delivery_log_to_dir(
 /// logged but not propagated — the DB row is the source of truth; this is
 /// a resilience layer.
 pub(crate) fn persist_delivery_log_to_disk(
+    dir: &std::path::Path,
     instance_id: i64,
     event_id: Option<i64>,
     log_text: &str,
 ) {
-    let dir = rs_core::config::Config::delivery_log_dir();
     let unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let filename = delivery_log_filename(instance_id, event_id, unix_secs);
 
-    match write_delivery_log_to_dir(&dir, &filename, log_text) {
+    match write_delivery_log_to_dir(dir, &filename, log_text) {
         Ok(path) => {
             tracing::info!(
                 path = %path.display(),
