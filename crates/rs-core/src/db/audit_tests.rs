@@ -520,3 +520,69 @@ fn group_audit_rows_25_in_5min_collapses_to_one() {
     assert_eq!(groups.len(), 1, "all 25 must collapse to one");
     assert_eq!(groups[0].count, 25);
 }
+
+/// #446: the newest deliberate end of ONE instance of one event; other
+/// instances, other events, other actions and a detail without the chunk
+/// are not it.
+#[tokio::test]
+async fn last_deliberate_source_end_is_the_newest_of_that_instance() {
+    let pool = create_memory_pool().await.unwrap();
+    run_migrations(&pool).await.unwrap();
+    let (ws_tx, _ws_rx) = broadcast::channel(16);
+    let row = |event_id, instance_id, action, detail, ts: &str| AuditRow {
+        severity: Severity::Info,
+        source: Source::Delivery,
+        event_id: Some(event_id),
+        instance_id: Some(instance_id),
+        endpoint: None,
+        action,
+        detail,
+        ts_override: Some(ts.to_string()),
+    };
+    let end = |chunk: i64| serde_json::json!({ "ended_at_chunk_id": chunk });
+    assert_eq!(
+        audit::last_deliberate_source_end(&pool, 1, 7)
+            .await
+            .unwrap(),
+        None
+    );
+    let stop = Action::SourceStoppedDeliberately;
+    let rows = vec![
+        row(1, 7, stop, end(10), "2026-12-02T19:37:00.000Z"),
+        row(1, 7, stop, end(20), "2026-12-02T20:00:00.000Z"),
+        row(1, 8, stop, end(30), "2026-12-02T21:00:00.000Z"),
+        row(2, 7, stop, end(40), "2026-12-02T21:00:00.000Z"),
+        row(
+            1,
+            7,
+            Action::VpsDeleted,
+            end(50),
+            "2026-12-02T21:00:00.000Z",
+        ),
+    ];
+    audit::insert_batch(&pool, &rows, &ws_tx).await.unwrap();
+    assert_eq!(
+        audit::last_deliberate_source_end(&pool, 1, 7)
+            .await
+            .unwrap(),
+        Some(audit::DeliberateSourceEnd {
+            ts: "2026-12-02T20:00:00.000Z".to_string(),
+            ended_at_chunk_id: 20,
+        })
+    );
+
+    let garbled = vec![row(
+        3,
+        9,
+        stop,
+        serde_json::json!({}),
+        "2026-12-02T20:00:00.000Z",
+    )];
+    audit::insert_batch(&pool, &garbled, &ws_tx).await.unwrap();
+    assert_eq!(
+        audit::last_deliberate_source_end(&pool, 3, 9)
+            .await
+            .unwrap(),
+        None
+    );
+}

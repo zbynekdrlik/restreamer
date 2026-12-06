@@ -5,18 +5,31 @@
 //! event in restreamer; the delivery VPS then billed ~3 days. The #408 watch
 //! already knows the program ended on purpose. When no publisher comes back
 //! within the window, it stops the delivery through the normal stop path.
+//!
+//! The window belongs to ONE delivery instance (a re-Start is a new one) and
+//! survives a host restart: the `source_stopped_deliberately` audit row of
+//! the instance carries its start and its `ended_at_chunk_id`. A chunk past
+//! that end means OBS published again, and the old stop no longer counts.
+//! On 2.12. the rig was switched off 14 min after the stop, so the boot
+//! reconcile and the failed-instance reaper read it back
+//! ([`DeliveryOrchestrator::source_end_window_over`]) and stop the delivery
+//! instead of re-arming it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use rs_core::audit::{Action, AuditRow, Severity, Source};
 use rs_core::db;
 use rs_core::models::{StreamingEvent, WsEvent};
 use sqlx::SqlitePool;
 use tokio::sync::{broadcast, mpsc};
-use tracing::{error, warn};
+use tracing::{error, info, warn};
 
 use crate::delivery::DeliveryOrchestrator;
+
+/// The `vps_deleted` reason of an auto-stop.
+pub const AUTO_STOP_REASON: &str = "source_end_auto_stop";
 
 /// What the watch needs to stop a delivery itself.
 pub struct AutoStop {
@@ -30,66 +43,164 @@ pub struct AutoStop {
 /// Never without an announced stop (an outage keeps the rescue path), never
 /// with `after` zero (disabled).
 pub fn auto_stop_due(ended_at: Option<Instant>, now: Instant, after: Duration) -> bool {
-    !after.is_zero() && ended_at.is_some_and(|at| now.saturating_duration_since(at) >= after)
+    ended_at.is_some_and(|at| ended_for_due(now.saturating_duration_since(at), after))
 }
 
-impl AutoStop {
-    /// Stops the delivery of `event` like the operator's Stop does
-    /// (`stop_delivery`: #449 log capture, VPS delete, row `deleted`, then
-    /// `delivering_activated` cleared and the dashboard told), and writes
-    /// `delivery_auto_stopped_after_source_end`. Returns whether it stopped;
-    /// a failed stop is retried on the next tick.
-    pub async fn stop(
+/// Whether a deliberate stop that has lasted `ended_for` has lasted `after`
+/// (`after` zero: never).
+pub fn ended_for_due(ended_for: Duration, after: Duration) -> bool {
+    !after.is_zero() && ended_for >= after
+}
+
+/// How long ago the persisted deliberate end of `instance_id` was, when no
+/// chunk of the event came after it; `None` without one, after a new chunk,
+/// with an unreadable time, or on a DB error (never stop on a guess).
+pub async fn persisted_source_end(
+    pool: &SqlitePool,
+    event_id: i64,
+    instance_id: i64,
+    now: DateTime<Utc>,
+) -> Option<Duration> {
+    let end = match db::audit::last_deliberate_source_end(pool, event_id, instance_id).await {
+        Ok(end) => end?,
+        Err(e) => {
+            warn!(
+                event_id,
+                instance_id, "source end: reading the persisted deliberate stop failed: {e}"
+            );
+            return None;
+        }
+    };
+    match db::get_latest_sequence_number_for_event(pool, event_id).await {
+        Ok(latest) if latest.unwrap_or(0) > end.ended_at_chunk_id => {
+            info!(
+                event_id,
+                instance_id,
+                ended_at = end.ended_at_chunk_id,
+                ?latest,
+                "source end: chunks after the persisted deliberate stop, the source came back"
+            );
+            return None;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            warn!(event_id, "source end: reading the latest chunk failed: {e}");
+            return None;
+        }
+    }
+    let secs = rs_core::long_stream::elapsed_secs(&end.ts, now)?;
+    Some(Duration::from_secs(secs))
+}
+
+impl DeliveryOrchestrator {
+    /// The configured auto-stop window (`0` disables it).
+    pub fn source_end_window(&self) -> Duration {
+        Duration::from_secs(self.config().delivery.source_end_auto_stop_secs)
+    }
+
+    /// How long the persisted deliberate stop of `instance_id` has lasted,
+    /// when it has lasted the configured window (`None` otherwise, or when
+    /// the auto-stop is disabled). Boot reconcile and the failed-instance
+    /// reaper stop such a delivery instead of re-arming it.
+    pub async fn source_end_window_over(
         &self,
-        pool: &SqlitePool,
-        audit_tx: &mpsc::Sender<AuditRow>,
+        event_id: i64,
+        instance_id: i64,
+    ) -> Option<Duration> {
+        let ended_for =
+            persisted_source_end(self.pool(), event_id, instance_id, Utc::now()).await?;
+        ended_for_due(ended_for, self.source_end_window()).then_some(ended_for)
+    }
+
+    /// Stops the delivery of `event` like the operator's Stop does
+    /// (`stop_delivery_with_reason`: #449 log capture, VPS delete with reason
+    /// [`AUTO_STOP_REASON`], row `deleted`), then clears
+    /// `delivering_activated`, tells the dashboard and writes
+    /// `delivery_auto_stopped_after_source_end` (with the configured window).
+    /// `trigger` names the caller
+    /// (`watch`, `boot`, `failed_reaper`). Returns whether it stopped.
+    pub async fn stop_after_source_end(
+        &self,
+        audit_tx: Option<&mpsc::Sender<AuditRow>>,
+        ws_tx: Option<&broadcast::Sender<WsEvent>>,
         event: &StreamingEvent,
         ended_for: Duration,
+        trigger: &str,
     ) -> bool {
+        let after = self.source_end_window();
         warn!(
             event = event.id,
             ended_for_secs = ended_for.as_secs(),
-            after_secs = self.after.as_secs(),
+            trigger,
             "source end: OBS stopped on purpose and nothing came back, stopping the \
              delivery (#446)"
         );
-        if let Err(e) = self.orch.stop_delivery(event.id).await {
+        if let Err(e) = self
+            .stop_delivery_with_reason(event.id, AUTO_STOP_REASON)
+            .await
+        {
             error!(
                 event = event.id,
-                "source end: auto-stop of the delivery failed: {e}"
+                trigger, "source end: auto-stop of the delivery failed: {e}"
             );
             return false;
         }
-        if let Err(e) = db::set_delivering_activated(pool, event.id, false).await {
+        if let Err(e) = db::set_delivering_activated(self.pool(), event.id, false).await {
             error!(
                 event = event.id,
                 "source end: clearing delivering_activated failed: {e}"
             );
             return false;
         }
-        let _ = self.ws_tx.send(WsEvent::StreamingEvent {
-            action: "delivering_deactivated".to_string(),
-            name: None,
-            receiving: event.receiving_activated,
-            delivering: false,
-        });
-        rs_core::audit::record(
-            audit_tx,
-            AuditRow {
-                severity: Severity::Warn,
-                source: Source::Delivery,
-                event_id: Some(event.id),
-                instance_id: None,
-                endpoint: None,
-                action: Action::DeliveryAutoStoppedAfterSourceEnd,
-                detail: serde_json::json!({
-                    "after_secs": self.after.as_secs(),
-                    "ended_for_secs": ended_for.as_secs(),
-                }),
-                ts_override: None,
-            },
-        );
+        if let Some(ws) = ws_tx {
+            let _ = ws.send(WsEvent::StreamingEvent {
+                action: "delivering_deactivated".to_string(),
+                name: None,
+                receiving: event.receiving_activated,
+                delivering: false,
+            });
+        }
+        if let Some(tx) = audit_tx {
+            rs_core::audit::record(
+                tx,
+                AuditRow {
+                    severity: Severity::Warn,
+                    source: Source::Delivery,
+                    event_id: Some(event.id),
+                    instance_id: None,
+                    endpoint: None,
+                    action: Action::DeliveryAutoStoppedAfterSourceEnd,
+                    detail: serde_json::json!({
+                        "after_secs": after.as_secs(),
+                        "ended_for_secs": ended_for.as_secs(),
+                        "trigger": trigger,
+                    }),
+                    ts_override: None,
+                },
+            );
+        }
         true
+    }
+}
+
+impl AutoStop {
+    /// The watch's auto-stop: [`DeliveryOrchestrator::stop_after_source_end`]
+    /// with the watch's audit channel and window. A failed stop is retried
+    /// on the next tick.
+    pub async fn stop(
+        &self,
+        audit_tx: &mpsc::Sender<AuditRow>,
+        event: &StreamingEvent,
+        ended_for: Duration,
+    ) -> bool {
+        info!(
+            event = event.id,
+            after_secs = self.after.as_secs(),
+            "source end: the auto-stop window ran out"
+        );
+        self.orch
+            .stop_after_source_end(Some(audit_tx), Some(&self.ws_tx), event, ended_for, "watch")
+            .await
     }
 }
 

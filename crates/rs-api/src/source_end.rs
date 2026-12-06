@@ -60,6 +60,14 @@ pub struct Tracker {
     announced: Option<i64>,
     /// When the VPS first accepted this stop's end (#446 auto-stop window).
     ended_at: Option<Instant>,
+    /// The delivery instance the window belongs to: a re-Start (a new
+    /// instance) never inherits it (#446 review).
+    ended_instance: Option<i64>,
+    /// How long the stop had already lasted when `ended_at` was taken: a
+    /// window read back from its persisted row after a host restart.
+    ended_carry: Duration,
+    /// The instance whose persisted stop was already read back.
+    seeded_for: Option<i64>,
 }
 
 impl Tracker {
@@ -68,7 +76,15 @@ impl Tracker {
         self.disconnected_since = None;
         self.deliberate_seen = false;
         self.announced = None;
+        self.end_window();
+        self.seeded_for = None;
+    }
+
+    /// Drop the auto-stop window (a publisher came back, or it fired).
+    pub fn end_window(&mut self) {
         self.ended_at = None;
+        self.ended_instance = None;
+        self.ended_carry = Duration::ZERO;
     }
 
     /// The chunk to announce as the end of the source now, if any, while
@@ -109,20 +125,44 @@ impl Tracker {
         self.announced.replace(chunk).is_none()
     }
 
-    /// [`Tracker::accepted`] at `now`: the first announcement of a stop
-    /// also starts the #446 auto-stop window.
-    pub fn accepted_at(&mut self, chunk: i64, now: Instant) -> bool {
+    /// [`Tracker::accepted`] at `now` by the VPS of `instance_id`: the first
+    /// announcement of a stop also starts the #446 auto-stop window of that
+    /// instance.
+    pub fn accepted_at(&mut self, chunk: i64, now: Instant, instance_id: i64) -> bool {
         let first = self.accepted(chunk);
         if first {
             self.ended_at = Some(now);
+            self.ended_instance = Some(instance_id);
+            self.ended_carry = Duration::ZERO;
         }
         first
     }
 
-    /// When this stop's end was first accepted; `None` while no deliberate
-    /// stop is announced (#446).
-    pub fn ended_since(&self) -> Option<Instant> {
-        self.ended_at
+    /// Whether the persisted stop of `instance_id` is still to be read back
+    /// (once per instance, and only while it has no window of its own).
+    pub fn needs_seed(&self, instance_id: i64) -> bool {
+        self.seeded_for != Some(instance_id) && self.ended_instance != Some(instance_id)
+    }
+
+    /// The persisted stop of `instance_id` was read back: it had lasted
+    /// `ended_for` at `now` (`None`: there is none, or the source came back).
+    pub fn seed(&mut self, instance_id: i64, now: Instant, ended_for: Option<Duration>) {
+        self.seeded_for = Some(instance_id);
+        if let Some(carry) = ended_for {
+            self.ended_at = Some(now);
+            self.ended_instance = Some(instance_id);
+            self.ended_carry = carry;
+        }
+    }
+
+    /// How long the deliberate stop of `instance_id` has lasted at `now`;
+    /// `None` while that instance has no announced stop (#446).
+    pub fn ended_for(&self, instance_id: i64, now: Instant) -> Option<Duration> {
+        if self.ended_instance != Some(instance_id) {
+            return None;
+        }
+        let at = self.ended_at?;
+        Some(now.saturating_duration_since(at) + self.ended_carry)
     }
 }
 
@@ -197,23 +237,42 @@ impl SourceEndWatch {
                 .flatten(),
         };
         let due = tracker.due(now, &inputs);
-        // #446: a deliberate stop that lasted the window stops the delivery.
-        if let Some(auto) = &self.auto_stop {
-            if crate::source_end_auto_stop::auto_stop_due(tracker.ended_since(), now, auto.after) {
-                let ended_for = tracker
-                    .ended_since()
-                    .map(|at| now.saturating_duration_since(at))
-                    .unwrap_or_default();
-                auto.stop(&self.pool, &self.audit_tx, &event, ended_for)
-                    .await;
-                return None;
-            }
-        }
-        let ended_at = due?;
         let instance = db::get_delivery_instance_by_event(&self.pool, event.id)
             .await
             .ok()
             .flatten()?;
+        // #446: a deliberate stop that lasted the window stops the delivery.
+        // The window is the current instance's: its own announcement, or its
+        // persisted one read back after a host restart.
+        if let Some(auto) = &self.auto_stop {
+            if tracker.needs_seed(instance.id) {
+                let persisted = crate::source_end_auto_stop::persisted_source_end(
+                    &self.pool,
+                    event.id,
+                    instance.id,
+                    chrono::Utc::now(),
+                )
+                .await;
+                if let Some(ended_for) = persisted {
+                    info!(
+                        event = event.id,
+                        instance = instance.id,
+                        ended_for_secs = ended_for.as_secs(),
+                        "source end: resuming the auto-stop window of a persisted deliberate stop"
+                    );
+                }
+                tracker.seed(instance.id, now, persisted);
+            }
+            if let Some(ended_for) = tracker.ended_for(instance.id, now) {
+                if crate::source_end_auto_stop::ended_for_due(ended_for, auto.after) {
+                    if auto.stop(&self.audit_tx, &event, ended_for).await {
+                        tracker.end_window();
+                    }
+                    return None;
+                }
+            }
+        }
+        let ended_at = due?;
         let base = format!("http://{}:{}", instance.ipv4, self.vps_port);
         if let Err(e) = announce(&base, &instance.auth_token, ended_at).await {
             warn!(
@@ -226,7 +285,7 @@ impl SourceEndWatch {
             event = event.id,
             ended_at, "source end: OBS stopped on purpose, endpoints play out to chunk {ended_at}"
         );
-        if tracker.accepted_at(ended_at, now) {
+        if tracker.accepted_at(ended_at, now, instance.id) {
             rs_core::audit::record(
                 &self.audit_tx,
                 AuditRow {

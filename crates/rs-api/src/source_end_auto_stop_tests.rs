@@ -328,7 +328,7 @@ fn orch_of(r: &Rig) -> Arc<DeliveryOrchestrator> {
 /// instance: the new one stays up.
 #[tokio::test]
 async fn a_restart_after_the_auto_stop_is_not_stopped_again() {
-    let mut r = rig(1).await;
+    let r = rig(1).await;
     let mut tracker = Tracker::default();
     let t0 = Instant::now();
     r.watch.tick(&mut tracker, t0).await;
@@ -354,7 +354,7 @@ async fn a_restart_after_the_auto_stop_is_not_stopped_again() {
 /// delivery.
 #[tokio::test]
 async fn a_manual_stop_and_restart_drops_the_old_window() {
-    let mut r = rig(1).await;
+    let r = rig(1).await;
     let mut tracker = Tracker::default();
     let t0 = Instant::now();
     r.watch.tick(&mut tracker, t0).await;

@@ -836,11 +836,42 @@ impl DeliveryOrchestrator {
     /// times the row is rewritten. No orphan VPS billing leak. Symmetric
     /// to the comment in `start_delivery`.
     pub async fn stop_delivery(&self, event_id: i64) -> anyhow::Result<()> {
+        self.stop_delivery_with_reason(event_id, "operator_stop")
+            .await
+    }
+
+    /// [`Self::stop_delivery`] whose `vps_deleted` row carries `reason`
+    /// (#446: `source_end_auto_stop`). The row is claimed `-> stopping` first
+    /// (compare-and-set): of two concurrent stops only one captures the log
+    /// and deletes the VPS; the other, or one that finds a stop in flight,
+    /// returns `Ok` without touching it.
+    pub async fn stop_delivery_with_reason(
+        &self,
+        event_id: i64,
+        reason: &str,
+    ) -> anyhow::Result<()> {
         let instance = db::get_delivery_instance_by_event(&self.pool, event_id).await?;
         let instance = match instance {
             Some(i) => i,
             None => return Ok(()),
         };
+        if instance.status == "stopping"
+            || !db::claim_delivery_instance_status(
+                &self.pool,
+                instance.id,
+                &instance.status,
+                "stopping",
+            )
+            .await?
+        {
+            info!(
+                event_id,
+                instance_id = instance.id,
+                reason,
+                "stop_delivery: another stop owns this instance, leaving it alone"
+            );
+            return Ok(());
+        }
 
         // Abort any running poll_and_init background task for this instance
         if let Some(handle) = self.poll_handles.lock().await.remove(&instance.id) {
@@ -853,8 +884,6 @@ impl DeliveryOrchestrator {
 
         // Clear cached endpoint configs for this event
         self.endpoint_fast_cache.lock().await.remove(&event_id);
-
-        db::update_delivery_instance_status(&self.pool, instance.id, "stopping").await?;
 
         // Best-effort: tell rs-delivery to stop endpoints
         if is_delivery_active(&instance.status) {
@@ -888,7 +917,7 @@ impl DeliveryOrchestrator {
         .await;
 
         // Delete Hetzner server
-        let mut delete_reason = "operator_stop";
+        let mut delete_reason = reason;
         if let Err(e) = self.hetzner.delete_server(instance.hetzner_id).await {
             error!(
                 hetzner_id = instance.hetzner_id,

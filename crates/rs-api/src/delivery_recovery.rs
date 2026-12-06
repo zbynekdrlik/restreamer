@@ -106,6 +106,24 @@ impl DeliveryOrchestrator {
         };
         let instance_id = instance.id;
 
+        // #446 (the 2.12. case): the operator ended the program in OBS and the
+        // rig was switched off before the auto-stop window ran out. A
+        // persisted deliberate stop older than the window, with no chunk
+        // since, is stopped now instead of re-armed. A younger one is re-armed
+        // and the source-end watch finishes its window.
+        if let Some(ended_for) = self.source_end_window_over(event_id, instance_id).await {
+            info!(
+                event_id,
+                instance_id,
+                ended_for_secs = ended_for.as_secs(),
+                "Boot delivery reconcile: the source ended on purpose longer than the \
+                 auto-stop window ago, stopping the delivery instead of re-arming it"
+            );
+            self.stop_after_source_end(self.audit_tx(), Some(&ws_tx), &event, ended_for, "boot")
+                .await;
+            return Ok(());
+        }
+
         info!(
             event_id,
             instance_id,

@@ -17,8 +17,12 @@
 //! - probes the VPS health once. A VPS that answers while its event still
 //!   delivers is RE-ARMED (`failed -> delivering`, health monitor restarted,
 //!   `failed_delivery_rearmed`): the 2.12. loss was host-side and the VPS kept
-//!   running, so normal monitoring resumes. An answering VPS whose event no
-//!   longer delivers (or has no event row) is torn down like a silent one;
+//!   running, so normal monitoring resumes. Not re-armed: a row that is not
+//!   the event's newest instance (torn down), and one whose source ended on
+//!   purpose longer than the auto-stop window ago with no chunk since
+//!   (stopped through `stop_after_source_end`, the 2.12. case at the next
+//!   boot). An answering VPS whose event no longer delivers (or has no event
+//!   row) is torn down like a silent one;
 //! - claims the row atomically (`failed -> deleted`) before any teardown, so a
 //!   concurrent Start stale-row cleanup, Stop or re-arm wins and the sweep
 //!   skips it;
@@ -156,8 +160,31 @@ impl DeliveryOrchestrator {
             // Re-read after the probe: the operator may have stopped meanwhile.
             match self.event_of(inst).await {
                 Ok(Some(event)) if event.delivering_activated => {
-                    self.rearm_failed(inst, secs_without_health, ws_tx).await;
-                    return;
+                    match self.answering_failed_verdict(inst).await {
+                        Some(Answering::Rearm) => {
+                            self.rearm_failed(inst, secs_without_health, ws_tx).await;
+                            return;
+                        }
+                        Some(Answering::SourceEnded(ended_for)) => {
+                            self.stop_after_source_end(
+                                self.audit_tx(),
+                                ws_tx,
+                                &event,
+                                ended_for,
+                                "failed_reaper",
+                            )
+                            .await;
+                            return;
+                        }
+                        Some(Answering::NotNewest) => warn!(
+                            event_id,
+                            instance_id = inst.id,
+                            hetzner_id = inst.hetzner_id,
+                            "failed-instance reaper: the VPS of a failed instance answers, but a \
+                             newer instance of its event exists: tearing it down (#446)"
+                        ),
+                        None => return,
+                    }
                 }
                 Ok(_) => warn!(
                     event_id,
@@ -242,6 +269,30 @@ impl DeliveryOrchestrator {
                 },
             );
         }
+    }
+
+    /// What to do with a `failed` instance whose VPS answers while its event
+    /// still delivers (#446 review): re-arm it only when it is the event's
+    /// newest instance and its source did not end on purpose longer than the
+    /// auto-stop window ago. `None`: a DB read failed, skip the row.
+    async fn answering_failed_verdict(&self, inst: &DeliveryInstance) -> Option<Answering> {
+        let event_id = inst.event_id?;
+        match db::get_delivery_instance_by_event(self.pool(), event_id).await {
+            Ok(Some(newest)) if newest.id == inst.id => {}
+            Ok(_) => return Some(Answering::NotNewest),
+            Err(e) => {
+                warn!(
+                    event_id,
+                    instance_id = inst.id,
+                    "failed-instance reaper: newest-instance read failed, skipping this row: {e}"
+                );
+                return None;
+            }
+        }
+        Some(match self.source_end_window_over(event_id, inst.id).await {
+            Some(ended_for) => Answering::SourceEnded(ended_for),
+            None => Answering::Rearm,
+        })
     }
 
     /// The instance's event row (`None` without an event id or row).
@@ -431,6 +482,17 @@ impl DeliveryOrchestrator {
         }
         true
     }
+}
+
+/// The verdict on an answering `failed` instance of a delivering event.
+#[derive(Debug, PartialEq)]
+enum Answering {
+    /// The event's newest instance, source not ended past the window.
+    Rearm,
+    /// Its source ended on purpose this long ago, past the window: stop it.
+    SourceEnded(Duration),
+    /// A newer instance of the event exists: tear this one down.
+    NotNewest,
 }
 
 /// The receiving / delivering flags are unchanged between two reads.
