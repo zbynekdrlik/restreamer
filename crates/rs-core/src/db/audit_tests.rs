@@ -586,3 +586,69 @@ async fn last_deliberate_source_end_is_the_newest_of_that_instance() {
         None
     );
 }
+
+/// #446 third review: a `source_resumed` row of the instance newer than its
+/// deliberate stop closes it (the publisher came back); a stop after the
+/// resume counts again. Another instance's resume changes nothing.
+#[tokio::test]
+async fn a_resume_after_the_deliberate_stop_closes_it() {
+    let pool = create_memory_pool().await.unwrap();
+    run_migrations(&pool).await.unwrap();
+    let (ws_tx, _ws_rx) = broadcast::channel(16);
+    let row = |instance_id, action, ts: &str| AuditRow {
+        severity: Severity::Info,
+        source: Source::Delivery,
+        event_id: Some(1),
+        instance_id: Some(instance_id),
+        endpoint: None,
+        action,
+        detail: serde_json::json!({ "ended_at_chunk_id": 10 }),
+        ts_override: Some(ts.to_string()),
+    };
+    let stop = Action::SourceStoppedDeliberately;
+    let resumed = Action::SourceResumed;
+    audit::insert_batch(
+        &pool,
+        &[
+            row(7, stop, "2026-12-02T19:37:00.000Z"),
+            row(8, resumed, "2026-12-02T19:40:00.000Z"),
+        ],
+        &ws_tx,
+    )
+    .await
+    .unwrap();
+    assert!(
+        audit::last_deliberate_source_end(&pool, 1, 7)
+            .await
+            .unwrap()
+            .is_some(),
+        "another instance's resume closed the stop"
+    );
+
+    audit::insert_batch(
+        &pool,
+        &[row(7, resumed, "2026-12-02T19:45:00.000Z")],
+        &ws_tx,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        audit::last_deliberate_source_end(&pool, 1, 7)
+            .await
+            .unwrap(),
+        None,
+        "a resume after the stop must close it"
+    );
+
+    audit::insert_batch(&pool, &[row(7, stop, "2026-12-02T20:30:00.000Z")], &ws_tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        audit::last_deliberate_source_end(&pool, 1, 7)
+            .await
+            .unwrap()
+            .map(|e| e.ts),
+        Some("2026-12-02T20:30:00.000Z".to_string()),
+        "a new stop after the resume counts again"
+    );
+}

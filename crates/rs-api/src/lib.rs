@@ -43,6 +43,7 @@ pub(crate) mod delivery_s3_wipe;
 #[cfg(test)]
 mod delivery_second_start_tests;
 pub(crate) mod delivery_status;
+pub mod delivery_stop;
 #[cfg(test)]
 mod delivery_tests;
 pub(crate) mod delivery_vps_create;

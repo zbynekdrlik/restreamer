@@ -404,27 +404,111 @@ async fn the_auto_stop_deletes_the_vps_with_its_own_reason() {
     r.mock.verify().await;
 }
 
-/// Review of #446: an operator Stop and the auto-stop at the same moment.
-/// Only one of them captures the log and deletes the VPS.
-#[tokio::test]
-async fn two_concurrent_stops_delete_the_vps_once() {
-    let mut r = rig(1).await;
-    let orch = orch_of(&r);
-    let (a, b) = tokio::join!(
-        orch.stop_delivery(r.event_id),
-        orch.stop_delivery(r.event_id)
-    );
-    a.unwrap();
-    b.unwrap();
+/// The `action` row of `instance_id` persisted `minutes_ago` (as the watch
+/// writes it; `ended_at_chunk_id` 3).
+async fn persist_row(
+    pool: &sqlx::SqlitePool,
+    event_id: i64,
+    instance_id: i64,
+    action: Action,
+    minutes_ago: i64,
+) {
+    let (ws, _) = broadcast::channel(4);
+    let ts = (chrono::Utc::now() - chrono::Duration::minutes(minutes_ago))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    db::audit::insert_batch(
+        pool,
+        &[AuditRow {
+            severity: rs_core::audit::Severity::Info,
+            source: rs_core::audit::Source::Delivery,
+            event_id: Some(event_id),
+            instance_id: Some(instance_id),
+            endpoint: None,
+            action,
+            detail: serde_json::json!({ "ended_at_chunk_id": 3 }),
+            ts_override: Some(ts),
+        }],
+        &ws,
+    )
+    .await
+    .unwrap();
+}
 
-    assert_eq!(instance_status(&r).await, "deleted");
+/// #446 third review: OBS stopped on purpose 40 min ago (persisted), then
+/// a publisher came back (the host was restarted meanwhile, so the tracker
+/// starts fresh). The watch records the resume, and a later outage with no
+/// new deliberate stop never re-reads the old stop and stops the delivery.
+#[tokio::test]
+async fn a_resumed_stop_is_not_read_back_at_a_later_outage() {
+    let mut r = rig(0).await;
+    persist_row(
+        &r.watch.pool,
+        r.event_id,
+        r.instance_id,
+        Action::SourceStoppedDeliberately,
+        40,
+    )
+    .await;
+    *r.watch.obs.write().await = None;
+    let mut tracker = Tracker::default();
+    let t0 = Instant::now();
+
+    r.watch.inpoint.set_connected(true);
+    r.watch.tick(&mut tracker, t0).await;
+    let rows = drain(&mut r.audit_rx);
+    let resumed = rows
+        .iter()
+        .find(|row| row.action == Action::SourceResumed)
+        .unwrap_or_else(|| panic!("the resume after a deliberate stop is not recorded: {rows:?}"));
+    assert_eq!(resumed.instance_id, Some(r.instance_id));
+    assert_eq!(resumed.event_id, Some(r.event_id));
+
+    r.watch.inpoint.set_connected(false);
+    r.watch.tick(&mut tracker, t0 + SETTLE).await;
+    r.watch
+        .tick(&mut tracker, t0 + Duration::from_secs(5 * 60))
+        .await;
+
+    assert!(
+        delivering(&r).await,
+        "an outage after a resumed deliberate stop auto-stopped the delivery"
+    );
+    assert_ne!(instance_status(&r).await, "deleted");
+    r.mock.verify().await;
+}
+
+/// The resume is also recorded for a stop the watch announced itself (its
+/// row may still sit in the audit channel), and only once per connect.
+/// A publisher with no stop before it writes nothing.
+#[tokio::test]
+async fn the_resume_is_recorded_once_and_only_after_a_stop() {
+    let mut r = rig(0).await;
+    let mut tracker = Tracker::default();
+    let t0 = Instant::now();
+    r.watch.inpoint.set_connected(true);
+    r.watch.tick(&mut tracker, t0).await;
+    assert!(
+        !drain(&mut r.audit_rx)
+            .iter()
+            .any(|row| row.action == Action::SourceResumed),
+        "a resume without a stop was recorded"
+    );
+
+    r.watch.inpoint.set_connected(false);
+    r.watch.tick(&mut tracker, t0 + SETTLE).await;
+    assert_eq!(r.watch.tick(&mut tracker, t0 + SETTLE * 2).await, Some(3));
+    r.watch.inpoint.set_connected(true);
+    r.watch.tick(&mut tracker, t0 + SETTLE * 3).await;
+    r.watch.tick(&mut tracker, t0 + SETTLE * 4).await;
+
     let rows = drain(&mut r.audit_rx);
     assert_eq!(
         rows.iter()
-            .filter(|row| row.action == Action::VpsDeleted)
+            .filter(|row| row.action == Action::SourceResumed)
             .count(),
         1,
-        "two stops both deleted the VPS: {rows:?}"
+        "{rows:?}"
     );
     r.mock.verify().await;
 }

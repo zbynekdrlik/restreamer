@@ -324,6 +324,13 @@ pub enum Action {
     /// chunk of the source was announced to the VPS. Detail JSON:
     /// `{ended_at_chunk_id}`. Severity::Info. Not an outage.
     SourceStoppedDeliberately,
+    /// Host-side (#446): a publisher connected again on a delivery instance
+    /// that has a persisted deliberate stop (`source_stopped_deliberately`).
+    /// The newest of the two rows of the instance decides whether the stop
+    /// still counts for the auto-stop window after a host restart. Detail
+    /// JSON: `{stopped_at}` (the `ts` of the stop it closes, when known).
+    /// Severity::Info. Informational, no Discord.
+    SourceResumed,
     /// VPS-side (#408): the endpoint played the source out to the announced
     /// last chunk, closed its publish, and waits for the source. Detail
     /// JSON: `{ended_at_chunk_id}`. Severity::Info.
@@ -904,6 +911,7 @@ mod tests {
                 Action::SourceStoppedDeliberately,
                 "\"source_stopped_deliberately\"",
             ),
+            (Action::SourceResumed, "\"source_resumed\""),
             (Action::EndpointSourceEnded, "\"endpoint_source_ended\""),
             (Action::EndpointSourceResumed, "\"endpoint_source_resumed\""),
         ] {

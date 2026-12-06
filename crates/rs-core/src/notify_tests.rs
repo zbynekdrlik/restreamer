@@ -937,3 +937,15 @@ fn a_backup_ingest_death_never_alerts() {
     assert!(!n.is_outage_relevant(&r));
     assert!(n.observe(&r, None).is_none());
 }
+
+/// #446: `source_resumed` is a host bookkeeping row for the auto-stop
+/// window. It reaches no Discord and ends no episode.
+#[test]
+fn a_source_resumed_row_is_informational() {
+    let mut n = notifier();
+    let r = row(Action::SourceResumed);
+    assert!(classify(Action::SourceResumed).is_none());
+    assert!(ends_scope(Action::SourceResumed).is_none());
+    assert!(!n.is_outage_relevant(&r));
+    assert!(n.observe(&r, None).is_none());
+}

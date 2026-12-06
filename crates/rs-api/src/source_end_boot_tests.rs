@@ -2,10 +2,11 @@
 //! on purpose at 19:37 UTC and switched the rig off at 19:51; the VPS kept
 //! running ~3 days. The host was off, so the in-memory window never ran out.
 //! At the next boot the deliberate stop is read back from its persisted
-//! `source_stopped_deliberately` row: older than the window with no chunk
-//! since, the delivery is stopped instead of re-armed; younger, the window
-//! goes on counting from the persisted time; a newer chunk (OBS published
-//! again) keeps the old behaviour.
+//! `source_stopped_deliberately` row: older than the window with no
+//! `source_resumed` row after it, the delivery is stopped instead of
+//! re-armed; younger, the window goes on counting from the persisted time; a
+//! resume after it (OBS published again) keeps the old behaviour, whatever
+//! the pruned chunk records say.
 
 use chrono::Utc;
 use rs_core::audit::{Severity, Source};
@@ -141,6 +142,9 @@ async fn reconcile(b: &Boot) {
     .await
     .expect("boot reconcile stalled")
     .unwrap();
+    tokio::time::timeout(Duration::from_secs(60), b.orch.join_background_stops())
+        .await
+        .expect("the background stop stalled");
 }
 
 /// The re-armed task, if boot reconcile spawned one (aborted: the test has
@@ -247,20 +251,68 @@ async fn boot_inside_the_window_resumes_it_from_the_persisted_time() {
     b.mock.verify().await;
 }
 
-/// A chunk after the persisted end: OBS published again, so the old stop
-/// says nothing any more. Boot re-arms as before.
-#[tokio::test]
-async fn boot_with_a_chunk_after_the_deliberate_stop_does_not_stop() {
-    let b = boot(3 * 24 * 60, 0).await;
-    let id = db::insert_chunk(&b.pool, b.event_id, "/tmp/3.bin", 10, "m", 2000)
+/// Delete every chunk record of the event (the boot prune of sent chunks
+/// older than an hour, or a wipe).
+async fn prune_chunks(b: &Boot) {
+    sqlx::query("DELETE FROM chunk_records WHERE streaming_event_id = ?1")
+        .bind(b.event_id)
+        .execute(&b.pool)
         .await
         .unwrap();
-    db::set_chunk_sent(&b.pool, id).await.unwrap();
+}
+
+/// #446 third review: OBS stopped on purpose 3 days ago and published again
+/// (`source_resumed`), and the boot prune removed the chunk records. The
+/// resume, not the chunks, says the stop no longer counts: boot re-arms.
+#[tokio::test]
+async fn boot_after_a_resumed_stop_with_pruned_chunks_does_not_stop() {
+    let b = boot(3 * 24 * 60, 0).await;
+    persist_row(
+        &b.pool,
+        b.event_id,
+        b.instance_id,
+        Action::SourceResumed,
+        3 * 24 * 60 - 5,
+    )
+    .await;
+    prune_chunks(&b).await;
 
     reconcile(&b).await;
 
     assert!(take_rearmed(&b).await, "boot did not re-arm the delivery");
-    assert!(flag(&b).await);
+    assert!(
+        flag(&b).await,
+        "boot stopped a delivery whose OBS came back"
+    );
     assert_ne!(row_status(&b).await, "deleted");
+    b.mock.verify().await;
+}
+
+/// #446 third review: a deliberate stop with no resume, older than the
+/// window, is stopped at boot whatever the chunk records say (wiped, and the
+/// sequence restarted past its `ended_at_chunk_id`).
+#[tokio::test]
+async fn boot_after_an_unresumed_stop_stops_whatever_the_chunks_say() {
+    let b = boot(3 * 24 * 60, 1).await;
+    prune_chunks(&b).await;
+    for n in 0..5 {
+        let id = db::insert_chunk(
+            &b.pool,
+            b.event_id,
+            &format!("/tmp/w{n}.bin"),
+            10,
+            "m",
+            2000,
+        )
+        .await
+        .unwrap();
+        db::set_chunk_sent(&b.pool, id).await.unwrap();
+    }
+
+    reconcile(&b).await;
+
+    assert!(!take_rearmed(&b).await, "boot re-armed it");
+    assert_eq!(row_status(&b).await, "deleted");
+    assert!(!flag(&b).await);
     b.mock.verify().await;
 }

@@ -835,7 +835,10 @@ impl DeliveryOrchestrator {
     /// the OLD VPS still gets deleted on Hetzner regardless of how many
     /// times the row is rewritten. No orphan VPS billing leak. Symmetric
     /// to the comment in `start_delivery`.
-    pub async fn stop_delivery(&self, event_id: i64) -> anyhow::Result<()> {
+    pub async fn stop_delivery(
+        &self,
+        event_id: i64,
+    ) -> anyhow::Result<crate::delivery_stop::StopOutcome> {
         self.stop_delivery_with_reason(event_id, "operator_stop")
             .await
     }
@@ -849,11 +852,11 @@ impl DeliveryOrchestrator {
         &self,
         event_id: i64,
         reason: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<crate::delivery_stop::StopOutcome> {
         let instance = db::get_delivery_instance_by_event(&self.pool, event_id).await?;
         let instance = match instance {
             Some(i) => i,
-            None => return Ok(()),
+            None => return Ok(crate::delivery_stop::StopOutcome::Stopped),
         };
         if instance.status == "stopping"
             || !db::claim_delivery_instance_status(
@@ -870,7 +873,7 @@ impl DeliveryOrchestrator {
                 reason,
                 "stop_delivery: another stop owns this instance, leaving it alone"
             );
-            return Ok(());
+            return Ok(crate::delivery_stop::StopOutcome::Stopped);
         }
 
         // Abort any running poll_and_init background task for this instance
@@ -959,7 +962,7 @@ impl DeliveryOrchestrator {
             );
         }
 
-        Ok(())
+        Ok(crate::delivery_stop::StopOutcome::Stopped)
     }
 
     async fn find_delivery_image(&self) -> anyhow::Result<String> {
