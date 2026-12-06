@@ -236,16 +236,18 @@ pub struct DeliberateSourceEnd {
 }
 
 /// The newest `source_stopped_deliberately` row of one delivery instance of
-/// `event_id` (#446: the auto-stop window survives a host restart). A row
-/// without a numeric `ended_at_chunk_id` counts as none.
+/// `event_id` (#446: the auto-stop window survives a host restart), unless a
+/// `source_resumed` row of the instance is newer (the publisher came back).
+/// A row without a numeric `ended_at_chunk_id` counts as none.
 pub async fn last_deliberate_source_end(
     pool: &SqlitePool,
     event_id: i64,
     instance_id: i64,
 ) -> Result<Option<DeliberateSourceEnd>> {
     let row = sqlx::query(
-        "SELECT ts, detail FROM audit_log
-         WHERE event_id = ?1 AND instance_id = ?2 AND action = 'source_stopped_deliberately'
+        "SELECT ts, action, detail FROM audit_log
+         WHERE event_id = ?1 AND instance_id = ?2
+           AND action IN ('source_stopped_deliberately', 'source_resumed')
          ORDER BY id DESC LIMIT 1",
     )
     .bind(event_id)
@@ -253,6 +255,9 @@ pub async fn last_deliberate_source_end(
     .fetch_optional(pool)
     .await?;
     Ok(row.and_then(|r| {
+        if r.get::<String, _>("action") != "source_stopped_deliberately" {
+            return None;
+        }
         let detail: serde_json::Value = serde_json::from_str(&r.get::<String, _>("detail")).ok()?;
         Some(DeliberateSourceEnd {
             ts: r.get("ts"),

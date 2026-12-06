@@ -8,8 +8,9 @@
 //!
 //! The window belongs to ONE delivery instance (a re-Start is a new one) and
 //! survives a host restart: the `source_stopped_deliberately` audit row of
-//! the instance carries its start and its `ended_at_chunk_id`. A chunk past
-//! that end means OBS published again, and the old stop no longer counts.
+//! the instance carries its start. A publisher that connects again writes a
+//! `source_resumed` row for the instance; the stop counts only while it is
+//! the newer of the two.
 //! On 2.12. the rig was switched off 14 min after the stop, so the boot
 //! reconcile and the failed-instance reaper read it back
 //! ([`DeliveryOrchestrator::source_end_window_over`]) and stop the delivery
@@ -27,6 +28,7 @@ use tokio::sync::{broadcast, mpsc};
 use tracing::{error, info, warn};
 
 use crate::delivery::DeliveryOrchestrator;
+use crate::delivery_stop::StopOutcome;
 
 /// The `vps_deleted` reason of an auto-stop.
 pub const AUTO_STOP_REASON: &str = "source_end_auto_stop";
@@ -52,9 +54,12 @@ pub fn ended_for_due(ended_for: Duration, after: Duration) -> bool {
     !after.is_zero() && ended_for >= after
 }
 
-/// How long ago the persisted deliberate end of `instance_id` was, when no
-/// chunk of the event came after it; `None` without one, after a new chunk,
-/// with an unreadable time, or on a DB error (never stop on a guess).
+/// How long ago the persisted deliberate end of `instance_id` was, when it
+/// is the newest of the instance's `source_stopped_deliberately` /
+/// `source_resumed` rows; `None` without one, after a resume, with an
+/// unreadable time, or on a DB error (never stop on a guess). The chunk
+/// records are no proof either way: the boot prunes sent chunks older than
+/// an hour and a wipe restarts the sequence at 1.
 pub async fn persisted_source_end(
     pool: &SqlitePool,
     event_id: i64,
@@ -71,23 +76,6 @@ pub async fn persisted_source_end(
             return None;
         }
     };
-    match db::get_latest_sequence_number_for_event(pool, event_id).await {
-        Ok(latest) if latest.unwrap_or(0) > end.ended_at_chunk_id => {
-            info!(
-                event_id,
-                instance_id,
-                ended_at = end.ended_at_chunk_id,
-                ?latest,
-                "source end: chunks after the persisted deliberate stop, the source came back"
-            );
-            return None;
-        }
-        Ok(_) => {}
-        Err(e) => {
-            warn!(event_id, "source end: reading the latest chunk failed: {e}");
-            return None;
-        }
-    }
     let secs = rs_core::long_stream::elapsed_secs(&end.ts, now)?;
     Some(Duration::from_secs(secs))
 }
@@ -118,7 +106,10 @@ impl DeliveryOrchestrator {
     /// `delivering_activated`, tells the dashboard and writes
     /// `delivery_auto_stopped_after_source_end` (with the configured window).
     /// `trigger` names the caller
-    /// (`watch`, `boot`, `failed_reaper`). Returns whether it stopped.
+    /// (`watch`, `boot`, `failed_reaper`). Returns whether it stopped: only a
+    /// [`StopOutcome::Stopped`] clears the flag, tells the dashboard and
+    /// writes the row. A stop already in flight, or no instance, claims
+    /// nothing.
     pub async fn stop_after_source_end(
         &self,
         audit_tx: Option<&mpsc::Sender<AuditRow>>,
@@ -135,15 +126,27 @@ impl DeliveryOrchestrator {
             "source end: OBS stopped on purpose and nothing came back, stopping the \
              delivery (#446)"
         );
-        if let Err(e) = self
+        match self
             .stop_delivery_with_reason(event.id, AUTO_STOP_REASON)
             .await
         {
-            error!(
-                event = event.id,
-                trigger, "source end: auto-stop of the delivery failed: {e}"
-            );
-            return false;
+            Ok(StopOutcome::Stopped) => {}
+            Ok(outcome) => {
+                info!(
+                    event = event.id,
+                    trigger,
+                    ?outcome,
+                    "source end: the auto-stop stopped nothing, claiming nothing"
+                );
+                return false;
+            }
+            Err(e) => {
+                error!(
+                    event = event.id,
+                    trigger, "source end: auto-stop of the delivery failed: {e}"
+                );
+                return false;
+            }
         }
         if let Err(e) = db::set_delivering_activated(self.pool(), event.id, false).await {
             error!(

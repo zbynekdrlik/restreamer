@@ -5,7 +5,7 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 use tokio::sync::{Mutex, MutexGuard, mpsc};
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use rs_cloud::hetzner::HetznerClient;
 use rs_core::audit::{Action, AuditRow, RateLimiter, Severity, Source};
@@ -55,6 +55,9 @@ pub struct DeliveryOrchestrator {
     /// #449: where the at-delete log capture reads and writes (tests only
     /// override it, see `with_log_capture_env`).
     log_capture_env: crate::delivery_log_capture::LogCaptureEnv,
+    /// #446: the stops in flight in this process and the stops boot spawned
+    /// (`delivery_stop.rs`).
+    stops: Arc<crate::delivery_stop::StopTracker>,
 }
 
 /// Rate limiter for noisy delivery audit rows (VpsUnreachable). Emits at
@@ -145,6 +148,7 @@ impl DeliveryOrchestrator {
             audit_tx: None,
             disk_critical: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_capture_env: Default::default(),
+            stops: Default::default(),
         })
     }
 
@@ -160,6 +164,7 @@ impl DeliveryOrchestrator {
             audit_tx: None,
             disk_critical: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             log_capture_env: Default::default(),
+            stops: Default::default(),
         }
     }
 
@@ -197,6 +202,15 @@ impl DeliveryOrchestrator {
 
     pub(crate) fn log_capture_env(&self) -> &crate::delivery_log_capture::LogCaptureEnv {
         &self.log_capture_env
+    }
+
+    pub(crate) fn stops(&self) -> &crate::delivery_stop::StopTracker {
+        &self.stops
+    }
+
+    /// Forget the cached endpoint configs of `event_id` (its delivery stopped).
+    pub(crate) async fn forget_endpoint_fast_cache(&self, event_id: i64) {
+        self.endpoint_fast_cache.lock().await.remove(&event_id);
     }
 
     /// Returns the poll_handles map for tracking background tasks.
@@ -822,147 +836,6 @@ impl DeliveryOrchestrator {
         info!(event_id, "Clock-skew probe started");
 
         Ok(())
-    }
-
-    /// Stop delivery for an event: POST /api/stop, then delete Hetzner server.
-    ///
-    /// Race note: between the `"stopping"` status write below and the
-    /// final `"deleted"` status write at the end of this function, a
-    /// concurrent `start_delivery` may run. That call sees status =
-    /// `"stopping"` (not in `is_delivery_or_spawning`), classifies the
-    /// row as stale, and rewrites it to `"deleted"`. Harmless: this
-    /// function captures `instance.hetzner_id` BEFORE either write, so
-    /// the OLD VPS still gets deleted on Hetzner regardless of how many
-    /// times the row is rewritten. No orphan VPS billing leak. Symmetric
-    /// to the comment in `start_delivery`.
-    pub async fn stop_delivery(
-        &self,
-        event_id: i64,
-    ) -> anyhow::Result<crate::delivery_stop::StopOutcome> {
-        self.stop_delivery_with_reason(event_id, "operator_stop")
-            .await
-    }
-
-    /// [`Self::stop_delivery`] whose `vps_deleted` row carries `reason`
-    /// (#446: `source_end_auto_stop`). The row is claimed `-> stopping` first
-    /// (compare-and-set): of two concurrent stops only one captures the log
-    /// and deletes the VPS; the other, or one that finds a stop in flight,
-    /// returns `Ok` without touching it.
-    pub async fn stop_delivery_with_reason(
-        &self,
-        event_id: i64,
-        reason: &str,
-    ) -> anyhow::Result<crate::delivery_stop::StopOutcome> {
-        let instance = db::get_delivery_instance_by_event(&self.pool, event_id).await?;
-        let instance = match instance {
-            Some(i) => i,
-            None => return Ok(crate::delivery_stop::StopOutcome::Stopped),
-        };
-        if instance.status == "stopping"
-            || !db::claim_delivery_instance_status(
-                &self.pool,
-                instance.id,
-                &instance.status,
-                "stopping",
-            )
-            .await?
-        {
-            info!(
-                event_id,
-                instance_id = instance.id,
-                reason,
-                "stop_delivery: another stop owns this instance, leaving it alone"
-            );
-            return Ok(crate::delivery_stop::StopOutcome::Stopped);
-        }
-
-        // Abort any running poll_and_init background task for this instance
-        if let Some(handle) = self.poll_handles.lock().await.remove(&instance.id) {
-            handle.abort();
-            info!(
-                instance_id = instance.id,
-                "Aborted poll_and_init background task"
-            );
-        }
-
-        // Clear cached endpoint configs for this event
-        self.endpoint_fast_cache.lock().await.remove(&event_id);
-
-        // Best-effort: tell rs-delivery to stop endpoints
-        if is_delivery_active(&instance.status) {
-            let client = reqwest::Client::new();
-            let delivery_url = format!("http://{}:8000", instance.ipv4);
-            let _ = client
-                .post(format!("{delivery_url}/api/stop"))
-                .json(&serde_json::json!({"alias": null}))
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await;
-        }
-
-        // Capture VPS logs before deletion for post-mortem analysis (#307).
-        // Tries the live VPS HTTP endpoint first, then falls back to the S3 copy
-        // the VPS uploads every 15s (which survives an unreachable/dead VPS —
-        // the exact 2026-07-22 gap), and emits a loud `delivery_log_lost` audit
-        // row only when BOTH sources fail. Best-effort: deletion proceeds either
-        // way. Runs for EVERY status (#449): a `failed` instance is exactly the
-        // one whose S3 copy is the last evidence, and the reap below needs the
-        // token this returns. Cost: for an unreachable VPS the capture adds up
-        // to ~10 s (HTTP timeout) + 15 s (S3 GET timeout) before the Hetzner
-        // delete below. Accepted: the evidence is worth ~25 s of VPS billing.
-        let captured = crate::delivery_log_capture::capture_delivery_log_before_delete(
-            &self.config,
-            self.audit_tx.as_ref(),
-            &self.pool,
-            &instance,
-            &self.log_capture_env,
-        )
-        .await;
-
-        // Delete Hetzner server
-        let mut delete_reason = reason;
-        if let Err(e) = self.hetzner.delete_server(instance.hetzner_id).await {
-            error!(
-                hetzner_id = instance.hetzner_id,
-                "Failed to delete Hetzner server: {e}"
-            );
-            delete_reason = "delete_error";
-        }
-
-        db::update_delivery_instance_status(&self.pool, instance.id, "deleted").await?;
-        info!(
-            hetzner_id = instance.hetzner_id,
-            event_id, "Delivery instance stopped and deleted"
-        );
-
-        // #307: reap the per-VPS S3 log object now that the instance is gone so
-        // the delivery-logs/ prefix (outside the event prefixes the chunk-wipe
-        // targets) does not accumulate. Runs after capture above, so the disk
-        // post-mortem copy already exists.
-        crate::delivery_log_capture::cleanup_delivery_log_s3(&self.config, captured).await;
-
-        // Audit: VPS destroyed.
-        if let Some(tx) = &self.audit_tx {
-            rs_core::audit::record(
-                tx,
-                AuditRow {
-                    severity: Severity::Info,
-                    source: Source::Delivery,
-                    event_id: Some(event_id),
-                    instance_id: Some(instance.id),
-                    endpoint: None,
-                    action: Action::VpsDeleted,
-                    detail: serde_json::json!({
-                        "hetzner_id": instance.hetzner_id,
-                        "ipv4": instance.ipv4,
-                        "reason": delete_reason,
-                    }),
-                    ts_override: None,
-                },
-            );
-        }
-
-        Ok(crate::delivery_stop::StopOutcome::Stopped)
     }
 
     async fn find_delivery_image(&self) -> anyhow::Result<String> {

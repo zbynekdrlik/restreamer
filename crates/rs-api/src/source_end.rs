@@ -66,18 +66,63 @@ pub struct Tracker {
     /// How long the stop had already lasted when `ended_at` was taken: a
     /// window read back from its persisted row after a host restart.
     ended_carry: Duration,
-    /// The instance whose persisted stop was already read back.
+    /// The instance whose persisted stop was already read back, or whose
+    /// publisher was seen (#446: never re-seeded from its old row then).
     seeded_for: Option<i64>,
+    /// A publisher is connected (set on its first tick).
+    connected: bool,
+    /// A connect whose `source_resumed` record is still to be written: the
+    /// instance of the in-memory window it ended, if any (#446).
+    pending_resume: Option<Option<i64>>,
 }
 
 impl Tracker {
     /// A publisher is connected: no end, and the next disconnect settles anew.
+    /// The first tick of a connect queues the #446 resume record
+    /// ([`Tracker::pending_resume`]) with the instance of the window it ends.
+    /// `seeded_for` stays: a persisted stop is never read back again for an
+    /// instance whose publisher was seen after it.
     pub fn publisher_connected(&mut self) {
+        if !self.connected {
+            self.connected = true;
+            self.pending_resume = Some(self.ended_instance);
+        }
         self.disconnected_since = None;
         self.deliberate_seen = false;
         self.announced = None;
         self.end_window();
-        self.seeded_for = None;
+    }
+
+    /// No publisher is connected (the next connect is a new one).
+    pub fn publisher_gone(&mut self) {
+        self.connected = false;
+        self.pending_resume = None;
+    }
+
+    /// The connect whose resume is still to be recorded: `Some(window)`,
+    /// with the instance whose in-memory window it ended, if any.
+    pub fn pending_resume(&self) -> Option<Option<i64>> {
+        self.pending_resume
+    }
+
+    /// The resume of the current connect was handled for `seen` (the
+    /// delivering event and its current instance, if there is one): that
+    /// instance is never seeded from its old persisted stop again. The
+    /// tracker takes the event on here, so the next disconnect of the same
+    /// event keeps `seeded_for` (a fresh tracker after a host restart has
+    /// no event yet).
+    pub fn resume_noted(&mut self, seen: Option<(i64, i64)>) {
+        self.pending_resume = None;
+        if let Some((event_id, instance_id)) = seen {
+            if self.event_id != Some(event_id) {
+                *self = Tracker {
+                    event_id: Some(event_id),
+                    connected: true,
+                    ..Tracker::default()
+                };
+            }
+            self.seeded_for = Some(instance_id);
+        }
     }
 
     /// Drop the auto-stop window (a publisher came back, or it fired).
@@ -209,11 +254,18 @@ impl SourceEndWatch {
     /// One look: announce the end when it is due. Returns the chunk the VPS
     /// accepted, if any.
     pub async fn tick(&self, tracker: &mut Tracker, now: Instant) -> Option<i64> {
-        // The common case, every 2 s of a live event: no DB read at all.
+        // The common case, every 2 s of a live event: no DB read at all, but
+        // once per connect (#446: the resume record).
         if self.inpoint.is_connected() {
             tracker.publisher_connected();
+            if let Some(window) = tracker.pending_resume() {
+                if let Some(seen) = self.note_resumed(window).await {
+                    tracker.resume_noted(seen);
+                }
+            }
             return None;
         }
+        tracker.publisher_gone();
         let event = db::get_streaming_event(&self.pool)
             .await
             .ok()
@@ -301,6 +353,76 @@ impl SourceEndWatch {
             );
         }
         Some(ended_at)
+    }
+
+    /// #446: a publisher connected. When the event's current delivery
+    /// instance has a deliberate stop (the in-memory `window` of that
+    /// instance, or its persisted row with no resume after it), write a
+    /// `source_resumed` row for it: after a host restart, the boot reconcile,
+    /// the failed reaper and the watch then know the stop no longer counts.
+    /// Returns the event and instance handled (`Some(None)`: no delivering
+    /// event or no instance), `None` on a DB error (retried next tick).
+    async fn note_resumed(&self, window: Option<i64>) -> Option<Option<(i64, i64)>> {
+        let event = match db::get_streaming_event(&self.pool).await {
+            Ok(event) => event.filter(|e| e.delivering_activated),
+            Err(e) => {
+                warn!("source end: reading the event for the resume failed: {e}");
+                return None;
+            }
+        };
+        let Some(event) = event else {
+            return Some(None);
+        };
+        let instance = match db::get_delivery_instance_by_event(&self.pool, event.id).await {
+            Ok(Some(instance)) => instance,
+            Ok(None) => return Some(None),
+            Err(e) => {
+                warn!(
+                    event = event.id,
+                    "source end: reading the instance for the resume failed: {e}"
+                );
+                return None;
+            }
+        };
+        let stopped_at = if window == Some(instance.id) {
+            // The watch's own announcement: its row may still sit in the
+            // audit channel, ahead of this one.
+            Some(None)
+        } else {
+            match db::audit::last_deliberate_source_end(&self.pool, event.id, instance.id).await {
+                Ok(end) => end.map(|end| Some(end.ts)),
+                Err(e) => {
+                    warn!(
+                        event = event.id,
+                        instance = instance.id,
+                        "source end: reading the persisted stop for the resume failed: {e}"
+                    );
+                    return None;
+                }
+            }
+        };
+        if let Some(stopped_at) = stopped_at {
+            info!(
+                event = event.id,
+                instance = instance.id,
+                ?stopped_at,
+                "source end: a publisher is back after a deliberate stop, recording the resume"
+            );
+            rs_core::audit::record(
+                &self.audit_tx,
+                AuditRow {
+                    severity: Severity::Info,
+                    source: Source::Delivery,
+                    event_id: Some(event.id),
+                    instance_id: Some(instance.id),
+                    endpoint: None,
+                    action: Action::SourceResumed,
+                    detail: serde_json::json!({ "stopped_at": stopped_at }),
+                    ts_override: None,
+                },
+            );
+        }
+        Some(Some((event.id, instance.id)))
     }
 }
 

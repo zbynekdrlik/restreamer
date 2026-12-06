@@ -9,7 +9,9 @@
 //! ran ~3 days (2.12. -> 5.12.2026) while the dashboard still showed it
 //! delivering.
 //!
-//! Each sweep (on the #352 reaper timer):
+//! Each sweep (on the #352 reaper timer) first finishes the teardowns of
+//! dead stops (`stopping` rows with no stop in flight,
+//! `delivery_stop.rs`), then:
 //! - lists this install's Hetzner servers first; a list error skips the sweep
 //!   (fail-closed: the host may simply be offline);
 //! - picks the `failed` rows with no successful health for the grace period
@@ -19,7 +21,7 @@
 //!   `failed_delivery_rearmed`): the 2.12. loss was host-side and the VPS kept
 //!   running, so normal monitoring resumes. Not re-armed: a row that is not
 //!   the event's newest instance (torn down), and one whose source ended on
-//!   purpose longer than the auto-stop window ago with no chunk since
+//!   purpose longer than the auto-stop window ago with no resume since
 //!   (stopped through `stop_after_source_end`, the 2.12. case at the next
 //!   boot). An answering VPS whose event no longer delivers (or has no event
 //!   row) is torn down like a silent one;
@@ -86,6 +88,9 @@ impl DeliveryOrchestrator {
         self: &Arc<Self>,
         ws_tx: Option<&broadcast::Sender<WsEvent>>,
     ) {
+        // A `stopping` row with no stop in flight is a teardown a dead stop
+        // left behind (#446 third review): finish it first.
+        self.resume_orphaned_stops(ws_tx).await;
         let rows = match db::list_delivery_instances(self.pool()).await {
             Ok(rows) => rows,
             Err(e) => {
@@ -435,7 +440,7 @@ impl DeliveryOrchestrator {
     /// spawning (an operator restart owns the flag), or when the event's flags
     /// changed since the sweep read them (`before`). Returns whether the flag
     /// was cleared.
-    async fn clear_delivering_if_no_live_instance(
+    pub(crate) async fn clear_delivering_if_no_live_instance(
         &self,
         event_id: i64,
         torn_down_id: i64,

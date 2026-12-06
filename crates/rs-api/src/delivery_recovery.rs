@@ -54,6 +54,16 @@ impl DeliveryOrchestrator {
         self: &Arc<Self>,
         ws_tx: broadcast::Sender<WsEvent>,
     ) -> anyhow::Result<()> {
+        // Branch 0 (#446 third review): finish the teardowns of stops that
+        // died after marking their row `stopping` (a crash during the log
+        // capture). In the background, like the auto-stop below.
+        let orch = Arc::clone(self);
+        let ws = ws_tx.clone();
+        self.stops().spawn(async move {
+            orch.resume_orphaned_stops(Some(&ws)).await;
+            info!("Boot delivery reconcile: orphaned-stop sweep finished");
+        });
+
         // Branch 1: was anything delivering at crash time?
         let event = match db::get_streaming_event(self.pool()).await {
             Ok(Some(e)) if e.delivering_activated => e,
@@ -108,9 +118,11 @@ impl DeliveryOrchestrator {
 
         // #446 (the 2.12. case): the operator ended the program in OBS and the
         // rig was switched off before the auto-stop window ran out. A
-        // persisted deliberate stop older than the window, with no chunk
-        // since, is stopped now instead of re-armed. A younger one is re-armed
-        // and the source-end watch finishes its window.
+        // persisted deliberate stop older than the window, with no resume
+        // since, is stopped now instead of re-armed. A younger one is
+        // re-armed and the source-end watch finishes its window. The stop
+        // (up to ~25 s of log capture plus the Hetzner delete) runs in a
+        // tracked background task: boot goes on to the #352 sweep.
         if let Some(ended_for) = self.source_end_window_over(event_id, instance_id).await {
             info!(
                 event_id,
@@ -119,8 +131,17 @@ impl DeliveryOrchestrator {
                 "Boot delivery reconcile: the source ended on purpose longer than the \
                  auto-stop window ago, stopping the delivery instead of re-arming it"
             );
-            self.stop_after_source_end(self.audit_tx(), Some(&ws_tx), &event, ended_for, "boot")
-                .await;
+            let orch = Arc::clone(self);
+            let ws = ws_tx.clone();
+            self.stops().spawn(async move {
+                let stopped = orch
+                    .stop_after_source_end(orch.audit_tx(), Some(&ws), &event, ended_for, "boot")
+                    .await;
+                info!(
+                    event_id,
+                    instance_id, stopped, "Boot delivery reconcile: source-end auto-stop finished"
+                );
+            });
             return Ok(());
         }
 
