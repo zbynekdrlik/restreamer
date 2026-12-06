@@ -137,13 +137,16 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
   when: the event delivers, the newest instance is `delivering` and existed
   when the watch started, no publisher was seen since the watch started, the
   event has a sent chunk, and OBS reports its stream output definitely
-  stopped (`ObsState::stream_output_stopped`: last `outputState` STOPPED, or
-  the connect-time `GetStreamStatus` inactive AND `outputReconnecting:false`).
-  OBS disconnected / unknown / starting / reconnecting (an outage, rescue):
-  not adopted, re-checked next tick. Known limit: an operator who started
-  the delivery before OBS (pre-show), with a restreamer restart in between
-  and chunks already sent for the event, is adopted and auto-stopped after
-  the window unless OBS publishes.
+  stopped by the operator (`ObsState::stream_output_stopped`: last
+  `outputState` STOPPED reached through STOPPING, the #408
+  `stopped_deliberately` verdict). STOPPED straight from RECONNECTING or
+  STARTED is an outage, and the connect-time `GetStreamStatus` cannot tell
+  a given-up reconnect from a stop, so neither adopts.
+  OBS disconnected / unknown / starting / reconnecting / outage-stopped:
+  not adopted, re-checked next tick. Consequence: a restart while OBS was
+  ALREADY stopped by the operator never adopts that instance (only a Stop
+  seen by this process does); check the boxes after a deploy for a
+  delivering event whose OBS is idle.
 - **`AlreadyStopping` keeps the window**: the row's end stays, the next tick
   checks again; it ends only when the instance is `stopping` / deleted or
   the event no longer delivers. Another stop that fails before it marks the

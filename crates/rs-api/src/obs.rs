@@ -69,18 +69,15 @@ impl ObsState {
         self.stream_idle_at_connect = false;
     }
 
-    /// OBS says for sure that its stream output is not running (#446): the
-    /// last `outputState` is STOPPED, or no state event came yet and the
-    /// connect-time status was idle and not reconnecting. Disconnected,
-    /// unknown, starting or reconnecting (an outage, OBS retrying) is `false`.
+    /// OBS says for sure that the operator stopped its stream output (#446):
+    /// the last `outputState` is STOPPED reached through STOPPING (#408
+    /// `stopped_deliberately`). STOPPED straight from RECONNECTING/STARTED is
+    /// an outage, and the connect-time status cannot tell a given-up
+    /// reconnect from a stop, so neither counts.
     pub fn stream_output_stopped(&self) -> bool {
-        if !self.connected {
-            return false;
-        }
-        match self.output_state.as_deref() {
-            Some(state) => state == OUTPUT_STOPPED,
-            None => self.stream_idle_at_connect,
-        }
+        self.connected
+            && self.stopped_deliberately
+            && self.output_state.as_deref() == Some(OUTPUT_STOPPED)
     }
 
     /// Record the verdict for the new stream-output state at `now`: the
