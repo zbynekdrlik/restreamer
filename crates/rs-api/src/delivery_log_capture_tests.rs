@@ -29,7 +29,7 @@ const NAME: &str = "rs-delivery-evt9400";
 /// The S3 log object of instance `NAME`, matched by shape: the key carries a
 /// per-instance suffix (#449), so the tests do not hard-code it.
 fn key_path() -> String {
-    format!(r"^/{BUCKET}/delivery-logs/{NAME}(-[0-9a-f]+)?\.log$")
+    format!(r"^/{BUCKET}/delivery-logs/{NAME}-[0-9a-f]{{16}}\.log$")
 }
 
 /// VPS down (503) + S3 log GET answering `get` + S3 log DELETE.

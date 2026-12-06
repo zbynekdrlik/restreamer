@@ -36,7 +36,7 @@ const BUCKET: &str = "log-bucket";
 /// The S3 log object(s) of `instance_name`, matched by shape: the key carries
 /// a per-instance suffix (#449), so the tests do not hard-code it.
 fn log_key_path(instance_name: &str) -> String {
-    format!(r"^/{BUCKET}/delivery-logs/{instance_name}(-[0-9a-f]+)?\.log$")
+    format!(r"^/{BUCKET}/delivery-logs/{instance_name}-[0-9a-f]{{16}}\.log$")
 }
 
 /// Hetzner DELETE + VPS log GET (503 = VPS down) + S3 log GET (404 = no S3
