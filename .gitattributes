@@ -1,0 +1,3 @@
+# Linux packaging files ship into the .deb as-is: keep them LF on every
+# checkout (a Windows CRLF checkout broke the postrm shape test, #448).
+src-tauri/linux/** text eol=lf
