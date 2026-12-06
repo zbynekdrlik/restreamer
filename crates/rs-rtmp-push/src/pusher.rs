@@ -564,7 +564,7 @@ impl RtmpPusher {
             let s = connect_result?;
             self.session = Some(s);
             self.connected_peer = self.peer_addr;
-            tracing::info!(
+            tracing::debug!(
                 peer_addr = ?self.peer_addr,
                 is_reconnect,
                 "rtmp_push: session connected (#449)"
