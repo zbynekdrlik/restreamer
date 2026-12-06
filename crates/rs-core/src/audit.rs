@@ -114,6 +114,12 @@ pub enum Action {
     /// location without capacity, or a permanent Hetzner error). The event
     /// has no VPS. Severity::Error. Detail JSON: `{error, tried, server_type}`.
     VpsCreateFailed,
+    /// Host-side (#446): the failed-instance reaper tore down a delivery VPS
+    /// whose instance was `failed` with no successful health for the grace
+    /// period (the 2.12.2026 event 9396 VPS billed ~3 days this way).
+    /// Severity::Warn. Detail: `{hetzner_id, last_health_at, secs_without_health,
+    /// delivering_cleared}`. A standalone Discord heads-up, not an outage episode.
+    FailedDeliveryTornDown,
     DeliveryInitSent,
     DeliveryInitResponse,
     EndpointStarted,
