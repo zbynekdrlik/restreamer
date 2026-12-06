@@ -388,8 +388,10 @@ impl DeliveryOrchestrator {
         ssh_key_names.extend(self.config.hetzner.extra_ssh_key_names.iter().cloned());
 
         // #441: first location with capacity; audits VpsLocationUnavailable /
-        // VpsCreating (location used) / VpsCreateFailed.
-        let (server, _location) = crate::delivery_vps_create::create_delivery_server(
+        // VpsCreating (location used) / VpsCreateFailed. The instance row has
+        // no location column; the location lives in the log line below and
+        // in the vps_creating audit row (`datacenter`).
+        let (server, location) = crate::delivery_vps_create::create_delivery_server(
             &self.hetzner,
             &self.config.hetzner,
             self.audit_tx.as_ref(),
@@ -422,6 +424,7 @@ impl DeliveryOrchestrator {
             hetzner_id = server.id,
             instance_id,
             ipv4 = %ipv4,
+            location = %location,
             "Created delivery instance"
         );
 

@@ -216,10 +216,20 @@ struct ErrorResponse {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
 struct ApiError {
     code: String,
     message: String,
+}
+
+/// Hetzner's error text with its code kept as a `[code]` suffix (#441: the
+/// location fallback keys on codes such as
+/// `unsupported_location_for_server_type`).
+fn api_error_message(err: &ApiError) -> String {
+    if err.code.is_empty() {
+        err.message.clone()
+    } else {
+        format!("{} [{}]", err.message, err.code)
+    }
 }
 
 // --- Request types ---
@@ -315,7 +325,7 @@ impl HetznerClient {
         if let Ok(err) = serde_json::from_str::<ErrorResponse>(&body) {
             Err(CloudError::Api {
                 status,
-                message: err.error.message,
+                message: api_error_message(&err.error),
             })
         } else {
             Err(CloudError::Api {

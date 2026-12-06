@@ -88,6 +88,15 @@ fn error_response_deserialize() {
     let json = r#"{"error": {"code": "not_found", "message": "Server not found"}}"#;
     let resp: ErrorResponse = serde_json::from_str(json).unwrap();
     assert_eq!(resp.error.code, "not_found");
+    assert_eq!(
+        api_error_message(&resp.error),
+        "Server not found [not_found]"
+    );
+    let no_code = ApiError {
+        code: String::new(),
+        message: "plain".to_string(),
+    };
+    assert_eq!(api_error_message(&no_code), "plain");
 }
 
 // ----- create_server transient-error retry (#223) -----

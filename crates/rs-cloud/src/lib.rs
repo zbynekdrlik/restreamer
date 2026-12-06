@@ -158,9 +158,12 @@ pub fn location_order(primary: &str, fallbacks: &[String]) -> Vec<String> {
 
 /// True when a `create_server` error means "this location has no capacity
 /// for the server type" (#441): Hetzner's `412 - error during placement`,
-/// or a `resource_unavailable` / placement message. Only such an error moves
-/// the create to the next location; anything else (a bad token, a malformed
-/// request) would fail the same way everywhere.
+/// or a `resource_unavailable` / placement message, or the server type not
+/// offered there (`422`, code `unsupported_location_for_server_type`, message
+/// "unsupported location for server type"). The message carries Hetzner's
+/// error code as a `[code]` suffix (`HetznerClient::check_error`). Only such
+/// an error moves the create to the next location; anything else (a bad
+/// token, a malformed request) would fail the same way everywhere.
 pub fn is_location_unavailable(err: &CloudError) -> bool {
     match err {
         CloudError::Api { status, message } => {
@@ -169,9 +172,22 @@ pub fn is_location_unavailable(err: &CloudError) -> bool {
                 || lower.contains("placement")
                 || lower.contains("resource_unavailable")
                 || lower.contains("resource unavailable")
+                || names_an_unsupported_location(&lower)
         }
         _ => false,
     }
+}
+
+/// A lower-case error text that says the location does not offer the server
+/// type ("unsupported location", "not supported in location fsn1", "not
+/// available in location hel1"). A location named in any other error (e.g.
+/// "invalid location 'xyz1'") does not count.
+fn names_an_unsupported_location(lower: &str) -> bool {
+    lower.contains("unsupported_location")
+        || (lower.contains("location")
+            && (lower.contains("unsupported")
+                || lower.contains("not supported")
+                || lower.contains("not available")))
 }
 
 /// S3 credentials passed to delivery VPS via cloud-init environment file.
