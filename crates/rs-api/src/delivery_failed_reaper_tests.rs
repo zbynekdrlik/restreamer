@@ -746,3 +746,100 @@ async fn failed_instance_that_answers_but_is_not_the_newest_is_torn_down() {
     );
     mock.verify().await;
 }
+
+/// The event row as the sweep read it.
+async fn event_row(pool: &sqlx::SqlitePool, event_id: i64) -> StreamingEvent {
+    db::get_streaming_event_by_id(pool, event_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// [`DeliveryOrchestrator::clear_delivering_if_no_live_instance`] called
+/// directly: whether it cleared, the flag after, and the WS events it sent.
+async fn clear_after_teardown(
+    pool: &sqlx::SqlitePool,
+    event_id: i64,
+    torn_down_id: i64,
+    before: &StreamingEvent,
+) -> (bool, bool, usize) {
+    let mock = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (orch, _rx) = orchestrator(pool.clone(), &mock, &dir);
+    let (ws, mut ws_rx) = broadcast::channel(16);
+    let cleared = orch
+        .clear_delivering_if_no_live_instance(event_id, torn_down_id, before, Some(&ws))
+        .await;
+    let mut sent = 0;
+    while ws_rx.try_recv().is_ok() {
+        sent += 1;
+    }
+    (cleared, delivering(pool, event_id).await, sent)
+}
+
+/// The torn-down row itself is still the event's newest non-deleted row (a
+/// `stopping` mark): it is not "a newer instance", so the flag is cleared.
+/// An older non-live row of the event clears it the same way.
+#[tokio::test]
+async fn the_torn_down_row_itself_or_an_older_dead_row_does_not_keep_the_flag() {
+    for status in ["stopping", "failed"] {
+        let pool = self::pool().await;
+        let (event_id, instance_id) = seed(&pool, status, 3 * 60).await;
+        let before = event_row(&pool, event_id).await;
+        assert_eq!(
+            clear_after_teardown(&pool, event_id, instance_id, &before).await,
+            (true, false, 1),
+            "the torn-down `{status}` row kept the flag"
+        );
+    }
+    let pool = self::pool().await;
+    let (event_id, older) = seed(&pool, "failed", 3 * 60).await;
+    let torn_down = seed_instance(&pool, HETZNER_ID + 1, Some(event_id), "deleted", 1).await;
+    assert!(older < torn_down);
+    let before = event_row(&pool, event_id).await;
+    assert_eq!(
+        clear_after_teardown(&pool, event_id, torn_down, &before).await,
+        (true, false, 1)
+    );
+}
+
+/// A live (or spawning) row of the event owns the flag, even when older.
+#[tokio::test]
+async fn a_live_row_of_the_event_keeps_the_flag() {
+    let pool = self::pool().await;
+    let (event_id, live) = seed(&pool, "creating", 1).await;
+    let torn_down = seed_instance(&pool, HETZNER_ID + 1, Some(event_id), "deleted", 1).await;
+    assert!(live < torn_down);
+    let before = event_row(&pool, event_id).await;
+    assert_eq!(
+        clear_after_teardown(&pool, event_id, torn_down, &before).await,
+        (false, true, 0)
+    );
+}
+
+/// An event that no longer delivers is left alone and nobody is told; so is
+/// one whose flags changed since the sweep read them (an operator acted).
+#[tokio::test]
+async fn an_event_not_delivering_or_changed_since_the_read_is_left_alone() {
+    let pool = self::pool().await;
+    let (event_id, instance_id) = seed(&pool, "deleted", 3 * 60).await;
+    db::update_streaming_event_flags(&pool, event_id, true, false)
+        .await
+        .unwrap();
+    let before = event_row(&pool, event_id).await;
+    assert_eq!(
+        clear_after_teardown(&pool, event_id, instance_id, &before).await,
+        (false, false, 0),
+        "an event that does not deliver was cleared again"
+    );
+
+    let pool = self::pool().await;
+    let (event_id, instance_id) = seed(&pool, "deleted", 3 * 60).await;
+    let mut before = event_row(&pool, event_id).await;
+    before.receiving_activated = false;
+    assert_eq!(
+        clear_after_teardown(&pool, event_id, instance_id, &before).await,
+        (false, true, 0),
+        "the flag was cleared although the event changed since the read"
+    );
+}

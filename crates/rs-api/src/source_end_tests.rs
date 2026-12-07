@@ -376,3 +376,21 @@ async fn a_live_publisher_is_never_an_end() {
     assert_eq!(r.watch.tick(&mut tracker, t1).await, None, "settling");
     assert_eq!(r.watch.tick(&mut tracker, t1 + SETTLE).await, Some(3));
 }
+
+/// One resume per connect: nothing is owed before a publisher connects, the
+/// first tick of a connect owes one, taking it clears it, and a failed read
+/// re-queues it.
+#[test]
+fn a_resume_is_owed_once_per_connect_and_requeued_on_a_failed_read() {
+    let mut tracker = Tracker::default();
+    assert!(!tracker.take_resume(), "a resume owed with no connect");
+
+    tracker.publisher_connected();
+    tracker.publisher_connected();
+    assert!(tracker.take_resume());
+    assert!(!tracker.take_resume(), "taken twice for one connect");
+
+    tracker.requeue_resume();
+    assert!(tracker.take_resume(), "a re-queued resume was lost");
+    assert!(!tracker.take_resume());
+}

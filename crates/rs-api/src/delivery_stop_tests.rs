@@ -214,6 +214,53 @@ async fn an_operator_stop_on_an_orphaned_stopping_row_deletes_the_vps() {
     r.mock.verify().await;
 }
 
+/// A stop of a row that another path already deleted finds no instance:
+/// nothing is torn down again and nobody is told.
+#[tokio::test]
+async fn a_stop_of_an_already_deleted_row_finds_no_instance() {
+    let mut r = rig("deleted", Duration::ZERO, 0).await;
+
+    let outcome = r
+        .orch
+        .stop_instance(r.event_id, r.instance_id, "operator_stop")
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, StopOutcome::NoInstance);
+    assert_eq!(status(&r).await, "deleted");
+    assert!(drain(&mut r.audit_rx).is_empty());
+    r.mock.verify().await;
+}
+
+/// `join` waits for every background stop still running, also one spawned
+/// before a later one (spawning prunes only the FINISHED handles).
+#[tokio::test]
+async fn join_waits_for_an_earlier_background_stop_still_running() {
+    let tracker = StopTracker::default();
+    let (release, held) = tokio::sync::oneshot::channel::<()>();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&done);
+    tracker.spawn(async move {
+        let _ = held.await;
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    tracker.spawn(async {});
+    // The first stop ends only after a while: a join that lost its handle
+    // returns before it.
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = release.send(());
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), tracker.join())
+        .await
+        .expect("join never returned");
+    assert!(
+        done.load(std::sync::atomic::Ordering::SeqCst),
+        "join returned while the first background stop still ran"
+    );
+}
+
 /// The crash case: the row is `stopping`, the VPS alive, the host boots.
 /// Boot reconcile finishes the teardown and the dashboard goes idle.
 #[tokio::test]
