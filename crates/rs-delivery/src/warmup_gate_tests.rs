@@ -226,3 +226,29 @@ async fn an_event_start_keeps_the_warmup_clip() {
     assert!(!out.stopped);
     assert!(out.log.contains(&"finish"), "{:?}", out.log);
 }
+
+/// The buffer check reports how many chunks from the start chunk it took to
+/// cover the delay (the `chunks` of the prefill-ready row).
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn the_buffer_check_counts_the_chunks_that_cover_the_delay() {
+    let _wd = watchdog();
+    let fetcher = Fetcher::new(100, 200_000);
+    let (_stop_tx, stop_rx) = watch::channel(false);
+    let found = probe_prebuffer(&fetcher, "a", 100, 6_000, &stop_rx).await;
+    assert_eq!(
+        found,
+        Prebuffer::Ready {
+            buffered_ms: 6_000,
+            chunks: 3
+        }
+    );
+    assert_eq!(fetcher.probes.load(Ordering::SeqCst), 3);
+    let one = probe_prebuffer(&fetcher, "a", 100, 2_000, &stop_rx).await;
+    assert_eq!(
+        one,
+        Prebuffer::Ready {
+            buffered_ms: 2_000,
+            chunks: 1
+        }
+    );
+}
