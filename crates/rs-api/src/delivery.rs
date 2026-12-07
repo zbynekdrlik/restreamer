@@ -5,7 +5,7 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 use tokio::sync::{Mutex, MutexGuard, mpsc};
 use tokio::task::JoinHandle;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use rs_cloud::hetzner::HetznerClient;
 use rs_core::audit::{Action, AuditRow, RateLimiter, Severity, Source};
@@ -52,6 +52,19 @@ pub struct DeliveryOrchestrator {
     /// always-false flag; the runtime replaces it with the SAME Arc the
     /// monitor writes to via `with_disk_critical`.
     disk_critical: Arc<std::sync::atomic::AtomicBool>,
+    /// #449: where the at-delete log capture reads and writes (tests only
+    /// override it, see `with_log_capture_env`).
+    log_capture_env: crate::delivery_log_capture::LogCaptureEnv,
+    /// #446: the stops in flight in this process and the stops boot spawned
+    /// (`delivery_stop.rs`).
+    stops: Arc<crate::delivery_stop::StopTracker>,
+    /// #446: instances boot reconcile / the failed reaper handed to the
+    /// source-end watch (`source_end_handoff.rs`).
+    source_end_handoffs: crate::source_end_auto_stop::Handoffs,
+    /// #446 review: the ingest state, so boot reconcile and the failed
+    /// reaper never auto-stop a delivery whose publisher is connected.
+    /// `None` until wired (`set_inpoint`; tests without an ingest).
+    inpoint: std::sync::RwLock<Option<rs_core::models::InpointState>>,
 }
 
 /// Rate limiter for noisy delivery audit rows (VpsUnreachable). Emits at
@@ -141,6 +154,10 @@ impl DeliveryOrchestrator {
             resume_positions: Arc::new(Mutex::new(HashMap::new())),
             audit_tx: None,
             disk_critical: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            log_capture_env: Default::default(),
+            stops: Default::default(),
+            source_end_handoffs: Default::default(),
+            inpoint: Default::default(),
         })
     }
 
@@ -155,6 +172,10 @@ impl DeliveryOrchestrator {
             resume_positions: Arc::new(Mutex::new(HashMap::new())),
             audit_tx: None,
             disk_critical: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            log_capture_env: Default::default(),
+            stops: Default::default(),
+            source_end_handoffs: Default::default(),
+            inpoint: Default::default(),
         }
     }
 
@@ -178,6 +199,49 @@ impl DeliveryOrchestrator {
     #[allow(dead_code)]
     pub(crate) fn audit_tx(&self) -> Option<&mpsc::Sender<AuditRow>> {
         self.audit_tx.as_ref()
+    }
+
+    /// Point the log capture at a mock VPS port and a temp log dir (tests).
+    #[cfg(test)]
+    pub(crate) fn with_log_capture_env(
+        mut self,
+        env: crate::delivery_log_capture::LogCaptureEnv,
+    ) -> Self {
+        self.log_capture_env = env;
+        self
+    }
+
+    pub(crate) fn log_capture_env(&self) -> &crate::delivery_log_capture::LogCaptureEnv {
+        &self.log_capture_env
+    }
+
+    pub(crate) fn stops(&self) -> &crate::delivery_stop::StopTracker {
+        &self.stops
+    }
+
+    pub(crate) fn source_end_handoffs(&self) -> &crate::source_end_auto_stop::Handoffs {
+        &self.source_end_handoffs
+    }
+
+    /// Wire the ingest state (#446 review). `AppState` calls it again
+    /// whenever its `inpoint_state` is replaced.
+    pub fn set_inpoint(&self, inpoint: rs_core::models::InpointState) {
+        *self.inpoint.write().unwrap_or_else(|e| e.into_inner()) = Some(inpoint);
+    }
+
+    /// Whether a publisher is connected to the ingest now (`false` when no
+    /// ingest state is wired).
+    pub(crate) fn publisher_connected(&self) -> bool {
+        self.inpoint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|i| i.is_connected())
+    }
+
+    /// Forget the cached endpoint configs of `event_id` (its delivery stopped).
+    pub(crate) async fn forget_endpoint_fast_cache(&self, event_id: i64) {
+        self.endpoint_fast_cache.lock().await.remove(&event_id);
     }
 
     /// Returns the poll_handles map for tracking background tasks.
@@ -254,6 +318,9 @@ impl DeliveryOrchestrator {
             // calling delete_server, so the orphaned VPS vanished from the
             // dashboard (deleted rows are filtered) while still billing. Delete
             // the VPS, mark the row deleted, and audit before spawning fresh.
+            // The cleanup captures the old VPS log first (#449), so this start
+            // can wait up to ~10 s on the HTTP fetch of an unreachable failed
+            // instance plus up to 15 s per S3 GET; S3 is the real source here.
             tracing::warn!(
                 event_id,
                 instance_id = existing.id,
@@ -358,27 +425,6 @@ impl DeliveryOrchestrator {
             }
         };
 
-        // Audit: VPS creation request sent to Hetzner.
-        if let Some(tx) = &self.audit_tx {
-            rs_core::audit::record(
-                tx,
-                AuditRow {
-                    severity: Severity::Info,
-                    source: Source::Delivery,
-                    event_id: Some(event_id),
-                    instance_id: None,
-                    endpoint: None,
-                    action: Action::VpsCreating,
-                    detail: serde_json::json!({
-                        "server_type": server_type.as_str(),
-                        "server_type_source": server_type_source,
-                        "datacenter": self.config.hetzner.location,
-                    }),
-                    ts_override: None,
-                },
-            );
-        }
-
         // Combine primary SSH key with any extra debug/operator keys so a
         // single VPS can be accessed by CI (primary) AND humans (extras)
         // without key rotation or rebuild. Order matters only for cloud-init
@@ -386,19 +432,26 @@ impl DeliveryOrchestrator {
         let mut ssh_key_names: Vec<String> = vec![self.config.hetzner.ssh_key_name.clone()];
         ssh_key_names.extend(self.config.hetzner.extra_ssh_key_names.iter().cloned());
 
-        let server = self
-            .hetzner
-            .create_server(
-                &name,
-                &server_type,
-                &self.config.hetzner.location,
-                &image,
-                &ssh_key_names,
-                &user_data,
+        // #441: first location with capacity; audits VpsLocationUnavailable /
+        // VpsCreating (location used) / VpsCreateFailed. The instance row has
+        // no location column; the location lives in the log line below and
+        // in the vps_creating audit row (`datacenter`).
+        let (server, location) = crate::delivery_vps_create::create_delivery_server(
+            &self.hetzner,
+            &self.config.hetzner,
+            self.audit_tx.as_ref(),
+            event_id,
+            crate::delivery_vps_create::VpsCreateRequest {
+                name: &name,
+                server_type: &server_type,
+                server_type_source,
+                image: &image,
+                ssh_keys: &ssh_key_names,
+                user_data: &user_data,
                 labels,
-            )
-            .await
-            .map_err(|e| anyhow::anyhow!("Hetzner create_server failed: {e}"))?;
+            },
+        )
+        .await?;
 
         let ipv4 = server.public_net.ipv4.ip.clone();
         let instance_id = db::create_delivery_instance(
@@ -416,6 +469,7 @@ impl DeliveryOrchestrator {
             hetzner_id = server.id,
             instance_id,
             ipv4 = %ipv4,
+            location = %location,
             "Created delivery instance"
         );
 
@@ -811,112 +865,6 @@ impl DeliveryOrchestrator {
         let vps_base_url = format!("http://{}:8000", instance.ipv4);
         crate::clock_skew_probe::spawn_skew_probe(self.pool.clone(), event_id, vps_base_url);
         info!(event_id, "Clock-skew probe started");
-
-        Ok(())
-    }
-
-    /// Stop delivery for an event: POST /api/stop, then delete Hetzner server.
-    ///
-    /// Race note: between the `"stopping"` status write below and the
-    /// final `"deleted"` status write at the end of this function, a
-    /// concurrent `start_delivery` may run. That call sees status =
-    /// `"stopping"` (not in `is_delivery_or_spawning`), classifies the
-    /// row as stale, and rewrites it to `"deleted"`. Harmless: this
-    /// function captures `instance.hetzner_id` BEFORE either write, so
-    /// the OLD VPS still gets deleted on Hetzner regardless of how many
-    /// times the row is rewritten. No orphan VPS billing leak. Symmetric
-    /// to the comment in `start_delivery`.
-    pub async fn stop_delivery(&self, event_id: i64) -> anyhow::Result<()> {
-        let instance = db::get_delivery_instance_by_event(&self.pool, event_id).await?;
-        let instance = match instance {
-            Some(i) => i,
-            None => return Ok(()),
-        };
-
-        // Abort any running poll_and_init background task for this instance
-        if let Some(handle) = self.poll_handles.lock().await.remove(&instance.id) {
-            handle.abort();
-            info!(
-                instance_id = instance.id,
-                "Aborted poll_and_init background task"
-            );
-        }
-
-        // Clear cached endpoint configs for this event
-        self.endpoint_fast_cache.lock().await.remove(&event_id);
-
-        db::update_delivery_instance_status(&self.pool, instance.id, "stopping").await?;
-
-        // Best-effort: tell rs-delivery to stop endpoints
-        if is_delivery_active(&instance.status) {
-            let client = reqwest::Client::new();
-            let delivery_url = format!("http://{}:8000", instance.ipv4);
-            let _ = client
-                .post(format!("{delivery_url}/api/stop"))
-                .json(&serde_json::json!({"alias": null}))
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await;
-        }
-
-        // Capture VPS logs before deletion for post-mortem analysis (#307).
-        // Tries the live VPS HTTP endpoint first, then falls back to the S3 copy
-        // the VPS uploads every 15s (which survives an unreachable/dead VPS —
-        // the exact 2026-07-22 gap), and emits a loud `delivery_log_lost` audit
-        // row only when BOTH sources fail. Best-effort: deletion proceeds either
-        // way.
-        if is_delivery_active(&instance.status) {
-            crate::delivery_log_capture::capture_delivery_log_before_delete(
-                &self.config,
-                self.audit_tx.as_ref(),
-                &self.pool,
-                &instance,
-            )
-            .await;
-        }
-
-        // Delete Hetzner server
-        let mut delete_reason = "operator_stop";
-        if let Err(e) = self.hetzner.delete_server(instance.hetzner_id).await {
-            error!(
-                hetzner_id = instance.hetzner_id,
-                "Failed to delete Hetzner server: {e}"
-            );
-            delete_reason = "delete_error";
-        }
-
-        db::update_delivery_instance_status(&self.pool, instance.id, "deleted").await?;
-        info!(
-            hetzner_id = instance.hetzner_id,
-            event_id, "Delivery instance stopped and deleted"
-        );
-
-        // #307: reap the per-VPS S3 log object now that the instance is gone so
-        // the delivery-logs/ prefix (outside the event prefixes the chunk-wipe
-        // targets) does not accumulate. Runs after capture above, so the disk
-        // post-mortem copy already exists.
-        crate::delivery_log_capture::cleanup_delivery_log_s3(&self.config, &instance.name).await;
-
-        // Audit: VPS destroyed.
-        if let Some(tx) = &self.audit_tx {
-            rs_core::audit::record(
-                tx,
-                AuditRow {
-                    severity: Severity::Info,
-                    source: Source::Delivery,
-                    event_id: Some(event_id),
-                    instance_id: Some(instance.id),
-                    endpoint: None,
-                    action: Action::VpsDeleted,
-                    detail: serde_json::json!({
-                        "hetzner_id": instance.hetzner_id,
-                        "ipv4": instance.ipv4,
-                        "reason": delete_reason,
-                    }),
-                    ts_override: None,
-                },
-            );
-        }
 
         Ok(())
     }

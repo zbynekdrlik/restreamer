@@ -243,6 +243,7 @@ async fn rig(obs: Option<ObsState>) -> Rig {
         obs: Arc::new(RwLock::new(obs.map(|s| Arc::new(ObsClient::with_state(s))))),
         audit_tx,
         vps_port: vps.address().port(),
+        auto_stop: None,
     };
     Rig {
         watch,
@@ -282,6 +283,7 @@ async fn a_deliberate_stop_is_announced_once_and_recorded_once() {
     let row = r.audit_rx.try_recv().expect("one audit row");
     assert_eq!(row.action, Action::SourceStoppedDeliberately);
     assert_eq!(row.event_id, Some(r.event_id));
+    // #446 rework: a trail row only (the window lives on the instance row).
     assert_eq!(row.detail, serde_json::json!({ "ended_at_chunk_id": 3 }));
     assert!(r.audit_rx.try_recv().is_err(), "recorded once");
 }
@@ -373,4 +375,22 @@ async fn a_live_publisher_is_never_an_end() {
     let t1 = Instant::now();
     assert_eq!(r.watch.tick(&mut tracker, t1).await, None, "settling");
     assert_eq!(r.watch.tick(&mut tracker, t1 + SETTLE).await, Some(3));
+}
+
+/// One resume per connect: nothing is owed before a publisher connects, the
+/// first tick of a connect owes one, taking it clears it, and a failed read
+/// re-queues it.
+#[test]
+fn a_resume_is_owed_once_per_connect_and_requeued_on_a_failed_read() {
+    let mut tracker = Tracker::default();
+    assert!(!tracker.take_resume(), "a resume owed with no connect");
+
+    tracker.publisher_connected();
+    tracker.publisher_connected();
+    assert!(tracker.take_resume());
+    assert!(!tracker.take_resume(), "taken twice for one connect");
+
+    tracker.requeue_resume();
+    assert!(tracker.take_resume(), "a re-queued resume was lost");
+    assert!(!tracker.take_resume());
 }

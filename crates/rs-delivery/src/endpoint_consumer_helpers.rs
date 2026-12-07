@@ -166,6 +166,21 @@ pub(super) async fn handle_rust_push(
     if let Some(at) = pusher.last_upstream_ack_at() {
         telemetry.note_upstream_ack_at(at);
     }
+    // #449: the chunk a death row names, with the wire span the push put
+    // out, read BEFORE an error arm's close().
+    let death_chunk = endpoint_audit::DeathChunk {
+        chunk_id: Some(chunk_id),
+        wire_span: pusher.attempt_wire_span(),
+        peer_addr: pusher.peer_addr(),
+    };
+    // #449: one line per new session, with the ingest address it dialled.
+    if let Some(line) = crate::chunk_push_log::session_connected_line(
+        alias,
+        crate::chunk_push_log::Ingest::Primary,
+        pusher.take_connected_peer(),
+    ) {
+        tracing::info!(target: "chunk_push", "{line}");
+    }
 
     match push_result {
         Ok(Ok(())) => {
@@ -289,6 +304,7 @@ pub(super) async fn handle_rust_push(
                 telemetry,
                 &[],
                 0,
+                death_chunk,
             );
             // A handshake failure is a distinct, often-transient connect-time
             // fault (TCP/RTMP handshake) vs the generic "push died" row. Emit
@@ -400,6 +416,7 @@ pub(super) async fn handle_rust_push(
                 telemetry,
                 &[],
                 0,
+                death_chunk,
             );
             // A hung write may have lost the chunk too: re-send it (#368).
             *telemetry = crate::rtmp_push_telemetry::RtmpPushTelemetry::after_failure(true, false);

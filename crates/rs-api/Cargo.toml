@@ -36,6 +36,12 @@ dashmap.workspace = true
 regex = "1"
 tempfile = "3"
 jsonwebtoken.workspace = true
+# #448: the dashboard's own HTTPS on :443 with a Let's Encrypt certificate by
+# DNS-01 (Cloudflare), ported from fohmixer#17. ring only, no aws-lc-rs.
+instant-acme = { version = "0.8", default-features = false, features = ["hyper-rustls", "ring", "rcgen"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+bytes.workspace = true
+x509-parser = "0.18"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
@@ -46,3 +52,9 @@ wiremock = "0.6"
 # material is committed — a private key in the repo would be a leak even as a
 # fixture (#274).
 rsa = "0.9"
+# #448 test doubles: a test CA signs the ACME double's CSRs, ring checks its
+# JWS signatures, tokio-rustls is the HTTPS listener tests' client.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring", "x509-parser"] }
+ring = "0.17"
+time = "0.3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }

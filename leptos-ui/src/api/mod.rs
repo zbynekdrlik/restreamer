@@ -66,6 +66,8 @@ pub use fast_delay::*;
 pub use control_rooms::*;
 mod oauth;
 pub use oauth::{link_endpoint_oauth, list_oauth_grants, oauth_suggest};
+mod endpoints;
+pub use endpoints::*;
 
 /// Log entry from the backend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -253,6 +255,9 @@ pub struct EndpointConfig {
     /// the field. `None` => not linked.
     #[serde(default)]
     pub youtube_oauth_id: Option<i64>,
+    /// #444: server URL of a `CUSTOM_RTMP` endpoint (empty otherwise).
+    #[serde(default)]
+    pub rtmp_url: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -634,56 +639,6 @@ pub async fn create_event_from_template(template_id: i64) -> Result<serde_json::
         template_id: i64,
     }
     http_post_json("/events", &Body { template_id }).await
-}
-
-// Endpoints API
-pub async fn list_endpoints() -> Result<Vec<EndpointConfig>, String> {
-    http_get("/endpoints").await
-}
-
-pub async fn create_endpoint(
-    alias: &str,
-    service_type: &str,
-    stream_key: &str,
-) -> Result<serde_json::Value, String> {
-    #[derive(Serialize)]
-    struct Body {
-        alias: String,
-        service_type: String,
-        stream_key: String,
-    }
-    http_post_json(
-        "/endpoints",
-        &Body {
-            alias: alias.to_string(),
-            service_type: service_type.to_string(),
-            stream_key: stream_key.to_string(),
-        },
-    )
-    .await
-}
-
-pub async fn delete_endpoint(id: i64) -> Result<(), String> {
-    http_delete(&format!("/endpoints/{id}")).await
-}
-
-/// Request body for updating an endpoint (all fields optional).
-#[derive(Debug, Clone, Serialize, Default)]
-pub struct UpdateEndpointRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub alias: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub service_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_fast: Option<bool>,
-}
-
-pub async fn update_endpoint(id: i64, req: &UpdateEndpointRequest) -> Result<(), String> {
-    http_put_json(&format!("/endpoints/{id}"), req).await
 }
 
 // Event-Endpoint Assignment API

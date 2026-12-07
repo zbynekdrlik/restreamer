@@ -240,10 +240,19 @@ pub struct HetznerConfig {
     /// debugging access without rotating the primary CI key.
     #[serde(default)]
     pub extra_ssh_key_names: Vec<String>,
+    /// #441: Hetzner locations tried, in order, after `location` when it has
+    /// no capacity (`412` placement / `resource_unavailable`). Duplicates of
+    /// `location` are skipped. Empty = no fallback. The S3 region is not
+    /// affected (the VPS only reads S3 over the network).
+    #[serde(default = "default_hetzner_fallback_locations")]
+    pub fallback_locations: Vec<String>,
 }
 
 fn default_hetzner_location() -> String {
     "fsn1".to_string()
+}
+fn default_hetzner_fallback_locations() -> Vec<String> {
+    vec!["nbg1".to_string(), "fsn1".to_string(), "hel1".to_string()]
 }
 /// Empty = "auto": size the delivery VPS by endpoint count
 /// (`rs_cloud::select_server_type`). A non-empty value is an explicit operator
@@ -268,6 +277,7 @@ impl Default for HetznerConfig {
             snapshot_label: default_hetzner_snapshot_label(),
             ssh_key_name: default_hetzner_ssh_key_name(),
             extra_ssh_key_names: Vec::new(),
+            fallback_locations: default_hetzner_fallback_locations(),
         }
     }
 }
@@ -422,6 +432,75 @@ pub struct ApiConfig {
     /// Origin-aware access control (#70 / #273 / #337 / #339).
     #[serde(default)]
     pub access: AccessConfig,
+    /// The dashboard's own HTTPS on `https_port` with a Let's Encrypt
+    /// certificate by DNS-01 (#448). Off by default.
+    #[serde(default)]
+    pub acme: AcmeConfig,
+}
+
+/// The ACME (Let's Encrypt, DNS-01 via Cloudflare) certificate of the
+/// dashboard's public name (#448, ported from fohmixer#17).
+///
+/// The Cloudflare API token is NEVER in the config: `token_file` is the PATH of
+/// the file holding it (mode 600). Relative paths resolve against the config
+/// directory (`~/.config/restreamer` on Linux).
+///
+/// Linux-only for now: `key.pem` and `acme_account.json` are written
+/// owner-only (0600) only on Unix, so on Windows `enabled` is refused with a
+/// `tls.problem` in `/api/v1/status` and nothing is bound.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AcmeConfig {
+    /// Serve HTTPS on `api.https_port` with an ACME certificate. When the
+    /// token file is missing the feature stays off (one warning).
+    #[serde(default)]
+    pub enabled: bool,
+    /// The name the certificate is for (e.g. `streamsnv.newlevel.media`).
+    #[serde(default)]
+    pub hostname: Option<String>,
+    /// Where `cert.pem`, `key.pem` and the ACME account are stored.
+    #[serde(default = "default_acme_cert_dir")]
+    pub cert_dir: String,
+    /// The file holding the Cloudflare API token (Zone > DNS > Edit).
+    #[serde(default = "default_acme_token_file")]
+    pub token_file: String,
+    /// The ACME directory URL (Let's Encrypt production by default).
+    #[serde(default = "default_acme_directory")]
+    pub directory: String,
+    /// The ACME account's contact e-mail (optional).
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Seconds between writing the TXT record and answering the challenge.
+    #[serde(default = "default_acme_propagation_s")]
+    pub propagation_s: u64,
+}
+
+fn default_acme_cert_dir() -> String {
+    "acme".to_string()
+}
+fn default_acme_token_file() -> String {
+    "acme-cloudflare-token".to_string()
+}
+/// Let's Encrypt production.
+pub const LETS_ENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
+fn default_acme_directory() -> String {
+    LETS_ENCRYPT_DIRECTORY.to_string()
+}
+fn default_acme_propagation_s() -> u64 {
+    20
+}
+
+impl Default for AcmeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hostname: None,
+            cert_dir: default_acme_cert_dir(),
+            token_file: default_acme_token_file(),
+            directory: default_acme_directory(),
+            email: None,
+            propagation_s: default_acme_propagation_s(),
+        }
+    }
 }
 
 /// Cloudflare Access (Zero Trust) verification settings.
@@ -540,6 +619,7 @@ impl Default for ApiConfig {
             tls_key: default_tls_key(),
             https_domain: None,
             access: AccessConfig::default(),
+            acme: AcmeConfig::default(),
         }
     }
 }
@@ -579,6 +659,14 @@ pub struct DeliveryConfig {
     /// CONFIG_INVENTORY.
     #[serde(default = "default_youtube_backup_ingest")]
     pub youtube_backup_ingest: bool,
+    /// #446 (owner decision 6.12.2026): after a deliberate OBS stop (#408,
+    /// `source_stopped_deliberately`), when no publisher comes back within
+    /// this many seconds, restreamer stops the delivery itself (normal stop
+    /// path: log capture, VPS delete, `delivering_activated` cleared). Default
+    /// 1800 s (30 min). `0` disables it. Not a credential (a duration):
+    /// `readable` in CONFIG_INVENTORY.
+    #[serde(default = "default_source_end_auto_stop_secs")]
+    pub source_end_auto_stop_secs: u64,
 }
 
 fn default_delivery_delay_secs() -> u64 {
@@ -605,6 +693,10 @@ fn default_youtube_backup_ingest() -> bool {
     true
 }
 
+fn default_source_end_auto_stop_secs() -> u64 {
+    1800
+}
+
 impl Default for DeliveryConfig {
     fn default() -> Self {
         Self {
@@ -614,6 +706,7 @@ impl Default for DeliveryConfig {
             orphan_delete_grace_secs: default_orphan_delete_grace_secs(),
             long_stream_warn_secs: default_long_stream_warn_secs(),
             youtube_backup_ingest: default_youtube_backup_ingest(),
+            source_end_auto_stop_secs: default_source_end_auto_stop_secs(),
         }
     }
 }

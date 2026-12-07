@@ -105,6 +105,33 @@ pub enum Action {
     /// forced kill mid-stop). Severity::Warn. Detail JSON:
     /// `{hetzner_id, name, ipv4, age_secs, auto_deleted}`.
     VpsOrphanDetected,
+    /// Host-side (#441): Hetzner had no capacity for the delivery VPS in one
+    /// location (`412` placement / `resource_unavailable`); the create moves
+    /// on to the next configured location. Severity::Warn. Detail JSON:
+    /// `{location, error, server_type}`.
+    VpsLocationUnavailable,
+    /// Host-side (#441): the delivery VPS create failed for good (every
+    /// location without capacity, or a permanent Hetzner error). The event
+    /// has no VPS. Severity::Error. Detail JSON: `{error, tried, server_type}`.
+    VpsCreateFailed,
+    /// Host-side (#446): the failed-instance reaper tore down a delivery VPS
+    /// whose instance was `failed` with no successful health for the grace
+    /// period (the 2.12.2026 event 9396 VPS billed ~3 days this way).
+    /// Severity::Warn. Detail: `{hetzner_id, last_health_at, secs_without_health,
+    /// delivering_cleared}`. A standalone Discord heads-up, not an outage episode.
+    FailedDeliveryTornDown,
+    /// Host-side (#446): the failed-instance reaper found the VPS of a
+    /// `failed` instance answering its health while the event still
+    /// delivers, and re-armed it (status back to `delivering`, health
+    /// monitor restarted), so normal monitoring resumes. Severity::Warn.
+    /// Detail: `{hetzner_id, last_health_at, secs_without_health}`.
+    FailedDeliveryRearmed,
+    /// Host-side (#446, owner decision 6.12.2026): the operator stopped the
+    /// program in OBS (#408 deliberate stop) and no publisher came back within
+    /// `delivery.source_end_auto_stop_secs` (default 30 min), so restreamer
+    /// stopped the delivery itself (normal stop path). Severity::Warn.
+    /// Detail: `{after_secs, ended_for_secs}`. A standalone Discord heads-up.
+    DeliveryAutoStoppedAfterSourceEnd,
     DeliveryInitSent,
     DeliveryInitResponse,
     EndpointStarted,
@@ -297,6 +324,11 @@ pub enum Action {
     /// chunk of the source was announced to the VPS. Detail JSON:
     /// `{ended_at_chunk_id}`. Severity::Info. Not an outage.
     SourceStoppedDeliberately,
+    /// Host-side (#446): a publisher connected again and the instance row's
+    /// deliberate source end (`delivery_instances.source_ended_at`) was
+    /// cleared. A trail row only: nothing decides from it. Detail JSON:
+    /// `{stopped_at}` (the end it cleared). Severity::Info. No Discord.
+    SourceResumed,
     /// VPS-side (#408): the endpoint played the source out to the announced
     /// last chunk, closed its publish, and waits for the source. Detail
     /// JSON: `{ended_at_chunk_id}`. Severity::Info.
@@ -331,7 +363,7 @@ pub enum Action {
     DeliveryBinaryVersionMismatch,
     /// Host-side ERROR (#307): at delivery stop, NEITHER the live VPS HTTP log
     /// fetch NOR the S3 fallback copy (cloud-init uploads rs-delivery.log to
-    /// `delivery-logs/<hostname>.log` every 15s) yielded a post-mortem log, so
+    /// `delivery-logs/<hostname>-<tag>.log` every 15s) yielded a post-mortem log, so
     /// there is no evidence to root-cause why the VPS died. Loud on purpose —
     /// the previous behavior failed silently. Detail JSON:
     /// {instance_name, s3_key, reason}.
@@ -877,6 +909,7 @@ mod tests {
                 Action::SourceStoppedDeliberately,
                 "\"source_stopped_deliberately\"",
             ),
+            (Action::SourceResumed, "\"source_resumed\""),
             (Action::EndpointSourceEnded, "\"endpoint_source_ended\""),
             (Action::EndpointSourceResumed, "\"endpoint_source_resumed\""),
         ] {

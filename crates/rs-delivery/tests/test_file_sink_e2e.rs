@@ -241,3 +241,39 @@ async fn rescue_clip_push_to_a_test_file_endpoint_succeeds() {
     .await;
     slot.reconcile(async { false }).await;
 }
+
+/// (v) #444: a CUSTOM_RTMP endpoint really pushes. The operator's server URL
+/// (`rtmp://<host>:<port>/static`, Castr's shape) plus the stream key, built
+/// exactly as the VPS builds it (`custom_rtmp::push_url` of the validated URL,
+/// then `build_rtmp_url(CustomRtmp, ..)`), is accepted by a real RTMP server.
+/// An ephemeral loopback sink stands in for Castr (no production port).
+#[tokio::test]
+async fn a_custom_rtmp_url_plus_key_is_accepted_by_an_rtmp_server() {
+    let slot = TestFileSinkSlot::new("127.0.0.1:0");
+    slot.reconcile(async { true }).await;
+    let addr = slot
+        .status()
+        .await
+        .expect("ephemeral sink running")
+        .local_addr;
+
+    let server = rs_core::custom_rtmp::validate_server_url(&format!("rtmp://{addr}/static/"))
+        .expect("a loopback rtmp URL with an app is valid");
+    let push_key = rs_core::custom_rtmp::push_url(&server, "castr-key");
+    let url = build_rtmp_url(ServiceType::CustomRtmp, &push_key);
+    assert_eq!(url, format!("rtmp://{addr}/static/castr-key"));
+
+    let chunk = flv_prefix(DEFAULT_RESCUE_FLV, 1_000);
+    let want = media_body_bytes(&chunk);
+    let mut pusher = RtmpPusher::new(url.clone(), PusherConfig::default());
+    push_ok(&mut pusher, &url, &chunk).await;
+    let c = wait_counters(
+        &slot,
+        "the custom endpoint's media to reach the server",
+        |c| c.bytes_received >= want,
+    )
+    .await;
+    assert_eq!(c.publishes, 1, "{c:?}");
+    pusher.close().await;
+    slot.reconcile(async { false }).await;
+}

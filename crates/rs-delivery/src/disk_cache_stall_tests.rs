@@ -286,6 +286,7 @@ fn ep_cfg(alias: &str) -> EndpointConfig {
         start_chunk_id: None,
         pusher: PusherKind::Ffmpeg,
         youtube_backup_ingest: false,
+        rtmp_url: String::new(),
     }
 }
 

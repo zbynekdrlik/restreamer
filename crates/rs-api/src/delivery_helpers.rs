@@ -26,6 +26,9 @@ pub(crate) fn build_endpoint_init_entry(
         "chunk_format": chunk_format,
         "start_chunk_id": start_chunk_id,
         "pusher": ep.pusher,
+        // #444: the server URL of a CUSTOM_RTMP endpoint (empty otherwise);
+        // the VPS pushes to `<rtmp_url>/<stream_key>`.
+        "rtmp_url": ep.rtmp_url,
     })
 }
 
@@ -105,27 +108,28 @@ pub(crate) fn write_delivery_log_to_dir(
 }
 
 /// Persist VPS log text to disk as a companion to the DB row. Failure is
-/// logged but not propagated — the DB row is the source of truth; this is
-/// a resilience layer.
+/// logged, not propagated; the return value says whether the file was
+/// written (#449: the S3 copy is reaped only when the log landed somewhere).
 pub(crate) fn persist_delivery_log_to_disk(
+    dir: &std::path::Path,
     instance_id: i64,
     event_id: Option<i64>,
     log_text: &str,
-) {
-    let dir = rs_core::config::Config::delivery_log_dir();
+) -> bool {
     let unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let filename = delivery_log_filename(instance_id, event_id, unix_secs);
 
-    match write_delivery_log_to_dir(&dir, &filename, log_text) {
+    match write_delivery_log_to_dir(dir, &filename, log_text) {
         Ok(path) => {
             tracing::info!(
                 path = %path.display(),
                 bytes = log_text.len(),
                 "VPS logs persisted to disk"
             );
+            true
         }
         Err(e) => {
             tracing::warn!(
@@ -133,6 +137,7 @@ pub(crate) fn persist_delivery_log_to_disk(
                 filename,
                 "VPS log disk write failed: {e}"
             );
+            false
         }
     }
 }
@@ -300,6 +305,7 @@ mod tests {
             pusher,
             prefetch_chunks: None,
             youtube_oauth_id: None,
+            rtmp_url: String::new(),
             created_at: "2026-04-27T00:00:00Z".to_string(),
             updated_at: "2026-04-27T00:00:00Z".to_string(),
         }
@@ -360,6 +366,24 @@ mod tests {
             assert_eq!(v["start_chunk_id"], 42);
             assert_eq!(v["alias"], "e2e rtmp");
         }
+    }
+
+    /// #444: the custom server URL travels to the VPS on init AND add, and
+    /// the VPS-side config parses it.
+    #[test]
+    fn vps_endpoint_entry_carries_the_custom_rtmp_url() {
+        let mut ep = make_endpoint("castr", PusherKind::Rust);
+        ep.service_type = "CUSTOM_RTMP".to_string();
+        ep.rtmp_url = "rtmp://fr.castr.io/static".to_string();
+        let v = build_vps_endpoint_entry(&ep, "flv", 42, true);
+        assert_eq!(v["rtmp_url"], "rtmp://fr.castr.io/static");
+        assert_eq!(v["service_type"], "CUSTOM_RTMP");
+        assert_eq!(
+            build_endpoint_init_entry(&ep, "flv", 1)["rtmp_url"],
+            v["rtmp_url"]
+        );
+        let plain = build_endpoint_init_entry(&make_endpoint("yt", PusherKind::Rust), "flv", 1);
+        assert_eq!(plain["rtmp_url"], "");
     }
 
     #[test]

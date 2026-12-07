@@ -116,7 +116,7 @@ pub async fn get_template_endpoints(
 ) -> Result<Vec<EndpointConfig>> {
     let rows = sqlx::query(
         "SELECT e.id, e.alias, e.service_type, e.stream_key, e.enabled, e.position_last,
-         e.delivered_bytes, e.is_fast, e.pusher, e.youtube_oauth_id, e.created_at, e.updated_at
+         e.delivered_bytes, e.is_fast, e.pusher, e.youtube_oauth_id, e.rtmp_url, e.created_at, e.updated_at
          FROM endpoint_configs e
          INNER JOIN template_endpoints te ON te.endpoint_id = e.id
          WHERE te.template_id = ?1 AND e.enabled = 1
@@ -147,6 +147,7 @@ pub async fn get_template_endpoints(
             pusher: super::v2::parse_pusher_kind(r.get("pusher")),
             prefetch_chunks: None,
             youtube_oauth_id: r.get("youtube_oauth_id"),
+            rtmp_url: r.get("rtmp_url"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
         })

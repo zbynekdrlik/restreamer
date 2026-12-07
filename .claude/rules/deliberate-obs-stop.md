@@ -46,8 +46,9 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
    no pending upload.
    - The deliberate stop is LATCHED at the first tick of the disconnect: an
      operator who stops the stream and quits OBS within seconds still gets an end.
-   - While a publisher is connected, the tick reads no DB at all; it only calls
-     `Tracker::publisher_connected`.
+   - While a publisher is connected, the tick reads no DB, except once per
+     connect (the #446 clear of the instance row's end, below) and while a write of
+     it is still owed; otherwise it only calls `Tracker::publisher_connected`.
    - The end is `get_last_sent_sequence_for_event`, the last chunk on S3.
    - A late chunk re-announces it. A reconnecting publisher resets the tracker.
    - A refused POST is retried next tick and writes no audit row.
@@ -86,6 +87,113 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
    - A buffered endpoint resumes at the live edge with no cushion. Nothing
      rebuilds it within the event: the push never runs slower than real time
      (#424). Rescue used to hold it about 120 s first.
+
+## Auto-stop after the end (#446, owner decision 6.12.2026)
+
+- A deliberate stop whose end the VPS accepted starts a window. When no
+  publisher came back within `delivery.source_end_auto_stop_secs` (default
+  1800 s, `0` disables, config snapshot: restart to apply), `SourceEndWatch`
+  stops the delivery itself (`DeliveryOrchestrator::stop_after_source_end`):
+  `stop_instance(.., "source_end_auto_stop")` (#449 log capture, VPS delete,
+  `vps_deleted reason=source_end_auto_stop`), `delivering_activated` cleared,
+  `delivering_deactivated` WS event, and a
+  `delivery_auto_stopped_after_source_end` row (standalone Discord heads-up,
+  `trigger` watch / boot / failed_reaper).
+- **The state lives on the instance row, never in the audit log**
+  (architecture rework, ROZHODNUTÉ 6.12.; five review rounds kept finding
+  lost audit rows: a full channel, a batch dropped on SQLITE_BUSY).
+  `delivery_instances.source_ended_at` (RFC 3339 UTC) +
+  `source_ended_chunk_id` (migration V32, `rs_core::db::source_end`). The
+  window is `now - source_ended_at` of the event's NEWEST instance, so it
+  belongs to one instance (a re-Start is a new row with no end) and survives
+  a host restart. `source_stopped_deliberately` / `source_resumed` audit rows
+  stay as a plain trail (Info, `record`); nothing reads them to decide.
+- **One writer, reconciled every tick** (`source_end_mark.rs`). The watch keeps
+  a desired value (`Tracker::desired`): the end at the VPS's first acceptance
+  (an end already on the row wins, the earlier one), `None` on the first tick
+  of a connect. Every tick reads the row and rewrites it while the two differ
+  (plain awaited UPDATE). A failed write heals on the next tick and keeps the
+  acceptance time. An end older than a publisher this watch saw
+  (`Tracker::last_publisher`) is stale and cleared, never counted.
+- **Boot reconcile and the failed reaper never stop inline.** When the row's
+  end is over the window and no publisher is connected
+  (`source_end_window_over`), they HAND the instance to the watch
+  (`Handoffs` on the orchestrator, `source_end_handoff.rs`) and do not
+  re-arm it (boot's `poll_and_init` re-init would push rescue). The watch,
+  per hand-off and tick:
+  - a publisher connected: re-arm what was skipped (boot: `rearm_on_boot`;
+    failed reaper: `rearm_failed`), drop the hand-off; the resume clears the
+    row's end;
+  - inside `HANDOFF_GRACE` (60 s after the hand-off): nothing (a deploy
+    restart drops the publisher for seconds);
+  - the instance gone / `stopping`, or its event no longer delivers: drop;
+  - otherwise stop it (trigger `boot` / `failed_reaper`); `AlreadyStopping`
+    or a failed stop keeps the hand-off for the next tick.
+  The failed sweep skips a handed-off row. The watch's own window stop skips
+  handed-off instances and also waits `HANDOFF_GRACE` after the watch
+  started, so a restart never stops before a publisher could reconnect.
+- **Upgrade adoption.** The release before the rework kept the end only in
+  the audit log. An instance is adopted (end = NOW, never an older time)
+  when: the event delivers, the newest instance is `delivering` and existed
+  when the watch started, no publisher was seen since the watch started, the
+  event has a sent chunk, and OBS reports its stream output definitely
+  stopped by the operator (`ObsState::stream_output_stopped`: last
+  `outputState` STOPPED reached through STOPPING, the #408
+  `stopped_deliberately` verdict). STOPPED straight from RECONNECTING or
+  STARTED is an outage, and the connect-time `GetStreamStatus` cannot tell
+  a given-up reconnect from a stop, so neither adopts.
+  OBS disconnected / unknown / starting / reconnecting / outage-stopped:
+  not adopted, re-checked next tick. Consequence: a restart while OBS was
+  ALREADY stopped by the operator never adopts that instance (only a Stop
+  seen by this process does); check the boxes after a deploy for a
+  delivering event whose OBS is idle.
+- **`AlreadyStopping` keeps the window**: the row's end stays, the next tick
+  checks again; it ends only when the instance is `stopping` / deleted or
+  the event no longer delivers. Another stop that fails before it marks the
+  row (`StopTracker` claim dropped) is therefore followed by the watch's stop.
+- **Never use the chunk records as the proof** that the source came back: the
+  boot prunes sent chunks older than an hour (`migrations.rs`) and a wipe
+  restarts the sequence at 1.
+- **Stops are deduplicated in memory, never by a persistent claim**
+  (`delivery_stop.rs`, third review). `StopTracker` holds the instances whose
+  stop is in flight in this process (an `InFlight` guard leaves the set on
+  drop, also on an error or a dropped future). A stop that finds its instance
+  in flight returns `StopOutcome::AlreadyStopping`; no instance left is
+  `NoInstance`; only `Stopped` did the teardown. The row is still marked
+  `stopping`, but only as a recovery fact: a stop that dies after it
+  (power-off during the ~25 s capture, a DB error) leaves a `stopping` row
+  with no owner. The mark overwrites ANY status but `deleted`
+  (`db::mark_delivery_instance_stopping`, after the poll task is aborted):
+  `poll_and_init` and the health monitor write the status unconditionally,
+  and a CAS from the status the stop had read lost to them (fourth review).
+  `resume_orphaned_stops` finishes it (`vps_deleted reason=orphaned_stop`,
+  flag cleared when no newer or live instance) at boot (a tracked background
+  task) and at the start of every failed-instance sweep; an operator Stop on
+  such a row runs the teardown again.
+- `stop_after_source_end` takes the INSTANCE whose window ran out and stops
+  only that one, never the event's newest row at stop time (fourth review).
+  It writes `delivery_auto_stopped_after_source_end` ONLY on
+  `StopOutcome::Stopped`, and clears the flag + sends the WS event through
+  `clear_delivering_if_no_live_instance` on the event re-read AFTER the
+  teardown: a Start during the ~25 s capture made a newer instance, which
+  keeps the flag.
+- An outage (no deliberate stop, OBS not reporting STOPPED) never starts the
+  window. Rescue and the outgoing stream speed are untouched.
+- CI: the #408 gate's 210 s of dead air is far below the window; nothing in CI
+  waits for the auto-stop.
+- Tests: `source_end_column_tests.rs` (row survives a restart and the window
+  resumes from it; failed write / clear heal next tick; boot with an old end:
+  publisher inside the grace keeps it, none stops after the grace; failed
+  reaper hand-off stopped / re-armed; adoption with OBS stopped, not with
+  OBS reconnecting / unknown or after a publisher; `AlreadyStopping` keeps
+  the window; a stale end older than a seen publisher is cleared),
+  `source_end_auto_stop_tests.rs` (window edge, normal stop path and its
+  reason, cancel on return, re-Start after auto-stop / manual Stop),
+  `source_end_boot_tests.rs` (younger end re-armed and counted from the row,
+  audit rows never decide, a connected publisher re-arms),
+  `delivery_failed_reaper_tests.rs` (an answering failed row with an old end
+  is handed over, not stopped inline), `delivery_stop_tests.rs`,
+  `obs_output_stopped_tests.rs`, rs-core `db/source_end_tests.rs`.
 
 ## Mapping and alerts
 

@@ -447,3 +447,49 @@ fn youtube_backup_ingest_is_on_by_default_and_can_be_switched_off() {
     let off: DeliveryConfig = serde_json::from_str(r#"{"youtube_backup_ingest": false}"#).unwrap();
     assert!(!off.youtube_backup_ingest);
 }
+
+/// #441: the Hetzner capacity fallback order is nbg1, fsn1, hel1, both for a
+/// config.json written before the field existed and for `Default`.
+#[test]
+fn hetzner_fallback_locations_default_to_nbg1_fsn1_hel1() {
+    let expected = vec!["nbg1".to_string(), "fsn1".to_string(), "hel1".to_string()];
+    let old: HetznerConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(
+        old.fallback_locations, expected,
+        "a config without the field"
+    );
+    assert_eq!(HetznerConfig::default().fallback_locations, expected);
+}
+
+/// #448: the ACME defaults, both from serde (an `acme` block with no fields)
+/// and from `Default`.
+#[test]
+fn acme_config_defaults_are_the_designed_values() {
+    let from_json: AcmeConfig = serde_json::from_str("{}").unwrap();
+    for (label, acme) in [("serde", from_json), ("Default", AcmeConfig::default())] {
+        assert!(!acme.enabled, "{label}");
+        assert_eq!(acme.hostname, None, "{label}");
+        assert_eq!(acme.cert_dir, "acme", "{label}");
+        assert_eq!(acme.token_file, "acme-cloudflare-token", "{label}");
+        assert_eq!(
+            acme.directory, "https://acme-v02.api.letsencrypt.org/directory",
+            "{label}"
+        );
+        assert_eq!(acme.email, None, "{label}");
+        assert_eq!(acme.propagation_s, 20, "{label}");
+    }
+}
+
+/// #446: the source-end auto-stop waits 30 min by default (serde and
+/// `Default`), and an explicit value is kept.
+#[test]
+fn source_end_auto_stop_defaults_to_1800_secs() {
+    let old: DeliveryConfig = serde_json::from_str("{}").unwrap();
+    assert_eq!(
+        old.source_end_auto_stop_secs, 1800,
+        "a config without the field"
+    );
+    assert_eq!(DeliveryConfig::default().source_end_auto_stop_secs, 1800);
+    let off: DeliveryConfig = serde_json::from_str(r#"{"source_end_auto_stop_secs": 0}"#).unwrap();
+    assert_eq!(off.source_end_auto_stop_secs, 0);
+}

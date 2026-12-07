@@ -44,6 +44,7 @@ impl EndpointHandle {
         rescue_video_url: Option<String>,
         audit_ring: Option<Arc<AuditRing>>,
         disk_cache: Arc<crate::disk_cache::DiskCache>,
+        start_kind: crate::warmup_gate::StartKind,
     ) -> Self {
         let (stop_tx, stop_rx) = watch::channel(false);
         let initial_mode = initial_delivery_mode(
@@ -55,7 +56,10 @@ impl EndpointHandle {
             start_chunk_id,
             initial_mode,
         )));
-        let buffer_state = Arc::new(BufferState::with_source_end(disk_cache.source_end.clone()));
+        let buffer_state = Arc::new(BufferState {
+            start_kind,
+            ..BufferState::with_source_end(disk_cache.source_end.clone())
+        });
         // Fast endpoints skip the delay entirely.
         let effective_delay = if ep_cfg.is_fast { 0 } else { delivery_delay_ms };
         let window = disk_cache.window_chunks;
@@ -190,6 +194,7 @@ impl EndpointHandle {
             start_chunk_id: None,
             pusher: Default::default(),
             youtube_backup_ingest: false,
+            rtmp_url: String::new(),
         };
         Self::stub_with_config_for_test(cfg, start_chunk_id)
     }
@@ -235,6 +240,46 @@ mod tests {
             !h.producer_active(),
             "accessor must reflect the shared rescue-gate flag (#284)"
         );
+    }
+
+    struct NoS3;
+
+    #[async_trait::async_trait]
+    impl crate::disk_cache::S3Backend for NoS3 {
+        async fn fetch(
+            &self,
+            _chunk_id: i64,
+        ) -> Result<Option<crate::disk_cache::download_service::FetchedChunk>, String> {
+            Ok(None)
+        }
+    }
+
+    /// #445: `spawn` hands its start kind to the endpoint's buffer state,
+    /// which the warmup reads (`/api/endpoints/add` spawns a `MidRunAdd`).
+    #[tokio::test]
+    async fn spawn_records_the_start_kind_in_the_buffer_state() {
+        use crate::warmup_gate::StartKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            crate::disk_cache::DiskCache::new(
+                crate::disk_cache::DiskCacheConfig {
+                    cache_dir: tmp.path().to_path_buf(),
+                    eviction_interval_secs: 3600,
+                    ..Default::default()
+                },
+                Arc::new(NoS3),
+                "evt".to_string(),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        for kind in [StartKind::MidRunAdd, StartKind::EventStart] {
+            let cfg = EndpointHandle::stub_for_test(1).cfg;
+            let h = EndpointHandle::spawn(cfg, 1, 120_000, None, None, Arc::clone(&cache), kind);
+            assert_eq!(h.buffer_state.start_kind, kind);
+            h.stop().await;
+        }
     }
 
     fn fast_stub() -> EndpointHandle {

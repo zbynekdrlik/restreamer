@@ -9,18 +9,25 @@
 //! its buffer out to that chunk, then stops sending instead of entering
 //! rescue. When OBS publishes again, the next chunk resumes them on the VPS
 //! side.
+//!
+//! #446: the watch also owns the instance's persisted source end
+//! (`delivery_instances.source_ended_at`, `source_end_mark.rs`) and stops a
+//! delivery whose end lasted the auto-stop window
+//! (`source_end_auto_stop.rs`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use rs_core::audit::{Action, AuditRow, Severity, Source};
-use rs_core::db;
+use rs_core::db::{self, SourceEndMark};
 use rs_core::models::InpointState;
 use sqlx::SqlitePool;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use crate::obs::ObsClient;
+use crate::source_end_auto_stop::{HANDOFF_GRACE, ended_for, ended_for_due};
 
 /// How long the ingest must be gone before the end is announced: the
 /// chunker's final chunk is flushed, recorded and queued for upload by then.
@@ -48,9 +55,9 @@ pub struct Inputs {
     pub last_sent_chunk: Option<i64>,
 }
 
-/// The announcement state of one stop.
+/// The announcement state of one stop of one event.
 #[derive(Debug, Default)]
-pub struct Tracker {
+struct Announce {
     event_id: Option<i64>,
     disconnected_since: Option<Instant>,
     /// OBS was seen connected and stopped on purpose at this disconnect.
@@ -60,12 +67,92 @@ pub struct Tracker {
     announced: Option<i64>,
 }
 
+/// The source end an instance's row is to hold (#446).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Desired {
+    pub event_id: i64,
+    pub instance_id: i64,
+    pub mark: Option<SourceEndMark>,
+}
+
+/// The watch's memory between ticks.
+#[derive(Debug, Default)]
+pub struct Tracker {
+    stop: Announce,
+    /// The first tick (#446: the start grace, the adoption cut-off).
+    started: Option<(Instant, DateTime<Utc>)>,
+    /// A publisher was connected at some tick since the watch started:
+    /// an upgrade adoption never applies then (#446).
+    publisher_seen: bool,
+    /// The wall time of the last tick that saw a publisher: an end older
+    /// than it is stale (a clear that failed or was never due) and is
+    /// cleared instead of counted.
+    last_publisher: Option<DateTime<Utc>>,
+    /// A publisher is connected (set on its first tick).
+    connected: bool,
+    /// A connect whose clear of the instance's source end is still to be
+    /// queued (one DB read per connect).
+    resume_pending: bool,
+    /// The desired source end of an instance that the row does not hold
+    /// yet: rewritten every tick until it does (#446).
+    pub(crate) desired: Option<Desired>,
+}
+
 impl Tracker {
     /// A publisher is connected: no end, and the next disconnect settles anew.
+    /// The first tick of a connect queues the clear of the source end.
     pub fn publisher_connected(&mut self) {
-        self.disconnected_since = None;
-        self.deliberate_seen = false;
-        self.announced = None;
+        if !self.connected {
+            self.connected = true;
+            self.resume_pending = true;
+        }
+        self.publisher_seen = true;
+        self.stop.disconnected_since = None;
+        self.stop.deliberate_seen = false;
+        self.stop.announced = None;
+    }
+
+    /// No publisher is connected (the next connect is a new one).
+    pub fn publisher_gone(&mut self) {
+        self.connected = false;
+    }
+
+    /// Record the first tick.
+    pub(crate) fn started_at(&mut self, now: Instant, wall: DateTime<Utc>) {
+        self.started.get_or_insert((now, wall));
+    }
+
+    /// The watch has run for [`HANDOFF_GRACE`]: a publisher that a restart
+    /// dropped had its time to come back.
+    pub(crate) fn past_start_grace(&self, now: Instant) -> bool {
+        self.started
+            .is_some_and(|(at, _)| now.saturating_duration_since(at) >= HANDOFF_GRACE)
+    }
+
+    /// Whether an instance created at `created_at` may be adopted: it
+    /// existed when the watch started and no publisher was seen since.
+    pub(crate) fn may_adopt(&self, created_at: &str) -> bool {
+        !self.publisher_seen
+            && self.started.is_some_and(|(_, wall)| {
+                rs_core::long_stream::elapsed_secs(created_at, wall).is_some()
+            })
+    }
+
+    pub(crate) fn take_resume(&mut self) -> bool {
+        std::mem::take(&mut self.resume_pending)
+    }
+
+    pub(crate) fn requeue_resume(&mut self) {
+        self.resume_pending = true;
+    }
+
+    /// The source end of `instance_id` (of `event_id`) should be `mark`.
+    pub(crate) fn want(&mut self, event_id: i64, instance_id: i64, mark: Option<SourceEndMark>) {
+        self.desired = Some(Desired {
+            event_id,
+            instance_id,
+            mark,
+        });
     }
 
     /// The chunk to announce as the end of the source now, if any, while
@@ -77,33 +164,34 @@ impl Tracker {
     /// the last uploaded chunk; it is announced again when a late chunk
     /// raised it.
     pub fn due(&mut self, now: Instant, i: &Inputs) -> Option<i64> {
-        if self.event_id != Some(i.event_id) {
-            *self = Tracker {
+        let s = &mut self.stop;
+        if s.event_id != Some(i.event_id) {
+            *s = Announce {
                 event_id: Some(i.event_id),
-                ..Tracker::default()
+                ..Announce::default()
             };
         }
-        let since = *self.disconnected_since.get_or_insert(now);
+        let since = *s.disconnected_since.get_or_insert(now);
         let obs_stop_caused_it = i.obs_stopped_at.is_some_and(|at| {
             at.saturating_duration_since(since)
                 .max(since.saturating_duration_since(at))
                 <= MATCH_WINDOW
         });
-        self.deliberate_seen |= i.obs_connected && obs_stop_caused_it;
+        s.deliberate_seen |= i.obs_connected && obs_stop_caused_it;
         if now.saturating_duration_since(since) < SETTLE
-            || !self.deliberate_seen
+            || !s.deliberate_seen
             || i.pending_uploads > 0
         {
             return None;
         }
         let last = i.last_sent_chunk?;
-        (self.announced != Some(last)).then_some(last)
+        (s.announced != Some(last)).then_some(last)
     }
 
     /// The VPS accepted `chunk` as the end. Returns whether this is the
-    /// first announcement of this stop (the one the audit row records).
+    /// first announcement of this stop (the one that is recorded).
     pub fn accepted(&mut self, chunk: i64) -> bool {
-        self.announced.replace(chunk).is_none()
+        self.stop.announced.replace(chunk).is_none()
     }
 }
 
@@ -133,6 +221,9 @@ pub struct SourceEndWatch {
     pub audit_tx: tokio::sync::mpsc::Sender<AuditRow>,
     /// rs-delivery's port (8000); tests point it at a mock VPS.
     pub vps_port: u16,
+    /// #446: stop the delivery after a deliberate stop that lasted
+    /// `AutoStop::after`; `None` never does.
+    pub auto_stop: Option<crate::source_end_auto_stop::AutoStop>,
 }
 
 impl SourceEndWatch {
@@ -144,14 +235,37 @@ impl SourceEndWatch {
         }
     }
 
-    /// One look: announce the end when it is due. Returns the chunk the VPS
-    /// accepted, if any.
+    /// [`SourceEndWatch::tick_at`] now.
     pub async fn tick(&self, tracker: &mut Tracker, now: Instant) -> Option<i64> {
-        // The common case, every 2 s of a live event: no DB read at all.
-        if self.inpoint.is_connected() {
+        self.tick_at(tracker, now, Utc::now()).await
+    }
+
+    /// One look at `now` (wall clock `wall`): settle the boot / failed-reaper
+    /// hand-offs, keep the instance's source end in the row, stop a delivery
+    /// whose end lasted the window, and announce the end when it is due.
+    /// Returns the chunk the VPS accepted, if any.
+    pub async fn tick_at(
+        &self,
+        tracker: &mut Tracker,
+        now: Instant,
+        wall: DateTime<Utc>,
+    ) -> Option<i64> {
+        tracker.started_at(now, wall);
+        let publisher = self.inpoint.is_connected();
+        if let Some(auto) = &self.auto_stop {
+            auto.settle_handoffs(&self.audit_tx, now, wall, publisher)
+                .await;
+        }
+        // The common case, every 2 s of a live event: no DB read, but once
+        // per connect (the clear of the source end) and while a write of it
+        // is still owed.
+        if publisher {
             tracker.publisher_connected();
+            tracker.last_publisher = Some(wall);
+            self.resume(tracker).await;
             return None;
         }
+        tracker.publisher_gone();
         let event = db::get_streaming_event(&self.pool)
             .await
             .ok()
@@ -174,11 +288,54 @@ impl SourceEndWatch {
                 .ok()
                 .flatten(),
         };
-        let ended_at = tracker.due(now, &inputs)?;
+        let due = tracker.due(now, &inputs);
         let instance = db::get_delivery_instance_by_event(&self.pool, event.id)
             .await
             .ok()
             .flatten()?;
+        // #446: the row's source end, healed toward the desired state. A
+        // read error skips the tick (never stop on a guess).
+        let mut mark = self.reconcile_mark(tracker, instance.id).await.ok()?;
+        if let (Some(m), Some(seen)) = (mark, tracker.last_publisher) {
+            if m.at <= seen {
+                warn!(
+                    event = event.id,
+                    instance = instance.id,
+                    ended_at = %m.at,
+                    publisher_seen = %seen,
+                    "source end: the row's end is older than a publisher this watch saw, \
+                     clearing it"
+                );
+                tracker.want(event.id, instance.id, None);
+                mark = self.reconcile_mark(tracker, instance.id).await.ok()?;
+            }
+        }
+        if mark.is_none()
+            && self.auto_stop.is_some()
+            && instance.status == "delivering"
+            && tracker.may_adopt(&instance.created_at)
+            && obs.stream_output_stopped()
+        {
+            mark = self
+                .adopt(tracker, &event, &instance, inputs.last_sent_chunk, wall)
+                .await;
+        }
+        if let (Some(auto), Some(m)) = (&self.auto_stop, mark) {
+            let ended_for = ended_for(&m, wall);
+            if ended_for_due(ended_for, auto.after)
+                && instance.status != "stopping"
+                && !auto.orch.source_end_handoffs().contains(instance.id)
+                && tracker.past_start_grace(now)
+            {
+                // Any outcome keeps the row's end: a stop in flight that
+                // fails before it marks the row, or a failed stop, is
+                // retried next tick; a `stopping` / deleted row ends it.
+                auto.stop(&self.audit_tx, &event, instance.id, ended_for)
+                    .await;
+                return None;
+            }
+        }
+        let ended_at = due?;
         let base = format!("http://{}:{}", instance.ipv4, self.vps_port);
         if let Err(e) = announce(&base, &instance.auth_token, ended_at).await {
             warn!(
@@ -192,6 +349,20 @@ impl SourceEndWatch {
             ended_at, "source end: OBS stopped on purpose, endpoints play out to chunk {ended_at}"
         );
         if tracker.accepted(ended_at) {
+            // #446: the first acceptance starts the window, unless the row
+            // already holds an end of this instance (the earlier one wins).
+            if mark.is_none() {
+                tracker.want(
+                    event.id,
+                    instance.id,
+                    Some(SourceEndMark {
+                        at: wall,
+                        chunk_id: ended_at,
+                    }),
+                );
+                // A failed write is retried by the next tick's reconcile.
+                let _ = self.reconcile_mark(tracker, instance.id).await;
+            }
             rs_core::audit::record(
                 &self.audit_tx,
                 AuditRow {

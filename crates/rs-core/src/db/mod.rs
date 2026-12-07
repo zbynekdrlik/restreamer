@@ -12,6 +12,11 @@ pub use templates::*;
 pub mod v2;
 pub use v2::*;
 
+pub mod source_end;
+pub use source_end::{
+    SourceEndMark, get_delivery_instance_source_end, set_delivery_instance_source_end,
+};
+
 pub mod av_gate;
 pub mod oauth_device_grants;
 pub mod youtube_oauth;
@@ -73,6 +78,9 @@ mod streaming_event_flag_tests;
 
 #[cfg(test)]
 mod v2_tests;
+
+#[cfg(test)]
+mod migration_v31_tests;
 
 #[cfg(test)]
 mod chunk_stats_tests;

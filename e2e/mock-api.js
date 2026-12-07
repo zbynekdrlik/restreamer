@@ -259,6 +259,7 @@ let endpoints = [
     delivered_bytes: 1048576,
     is_fast: false,
     youtube_oauth_id: null,
+    rtmp_url: "",
     created_at: "2026-03-01T00:00:00Z",
     updated_at: "2026-03-09T10:00:00Z",
   },
@@ -272,6 +273,7 @@ let endpoints = [
     delivered_bytes: 0,
     is_fast: true,
     youtube_oauth_id: null,
+    rtmp_url: "",
     created_at: "2026-03-05T00:00:00Z",
     updated_at: "2026-03-09T10:00:00Z",
   },
@@ -600,17 +602,46 @@ app.get("/api/v1/endpoints", (_req, res) => {
   res.json(maskedEndpoints(endpoints));
 });
 
+// #444: mirrors rs_core::custom_rtmp::validate_server_url (the real API's
+// 400 contract): rtmp:// or rtmps://, a host, an optional port, an app path,
+// no credentials or whitespace. Returns the normalized URL or null.
+function validCustomRtmpUrl(raw) {
+  const url = String(raw || "").trim().replace(/\/+$/, "");
+  const m = /^rtmps?:\/\/([^/@\s]+)\/([^/\s][^\s]*)$/.exec(url);
+  if (!m) return null;
+  const hostPort = /^([^:]+)(?::(\d{1,5}))?$/.exec(m[1]);
+  if (!hostPort) return null;
+  if (hostPort[2] !== undefined) {
+    const port = Number(hostPort[2]);
+    if (port < 1 || port > 65535) return null;
+  }
+  return url;
+}
+
+// #444: the store's rtmp_url for a service type, or undefined = 400.
+function rtmpUrlFor(serviceType, rawUrl) {
+  if (serviceType !== "CUSTOM_RTMP") return "";
+  const url = validCustomRtmpUrl(rawUrl);
+  return url === null ? undefined : url;
+}
+
 app.post("/api/v1/endpoints", (req, res) => {
+  const serviceType = req.body.service_type || "YT_RTMP";
+  const rtmpUrl = rtmpUrlFor(serviceType, req.body.rtmp_url);
+  if (rtmpUrl === undefined) {
+    return res.status(400).json({ error: "invalid custom RTMP server URL" });
+  }
   const newEp = {
     id: endpoints.length + 1,
     alias: req.body.alias || "New Endpoint",
-    service_type: req.body.service_type || "YT_RTMP",
+    service_type: serviceType,
     stream_key: req.body.stream_key || "",
     enabled: true,
     position_last: 0,
     delivered_bytes: 0,
     is_fast: false,
     youtube_oauth_id: null,
+    rtmp_url: rtmpUrl,
     created_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
   };
@@ -623,6 +654,16 @@ app.put("/api/v1/endpoints/:id", (req, res) => {
   if (!ep) {
     return res.status(404).json({ error: "not found" });
   }
+  const nextType =
+    req.body.service_type !== undefined ? req.body.service_type : ep.service_type;
+  const nextUrl = rtmpUrlFor(
+    nextType,
+    req.body.rtmp_url !== undefined ? req.body.rtmp_url : ep.rtmp_url,
+  );
+  if (nextUrl === undefined) {
+    return res.status(400).json({ error: "invalid custom RTMP server URL" });
+  }
+  ep.rtmp_url = nextUrl;
   if (req.body.alias !== undefined) ep.alias = req.body.alias;
   if (req.body.service_type !== undefined)
     ep.service_type = req.body.service_type;

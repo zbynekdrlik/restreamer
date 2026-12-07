@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use rs_core::db;
-use rs_core::models::WsEvent;
+use rs_core::models::{DeliveryInstance, StreamingEvent, WsEvent};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
@@ -54,6 +54,16 @@ impl DeliveryOrchestrator {
         self: &Arc<Self>,
         ws_tx: broadcast::Sender<WsEvent>,
     ) -> anyhow::Result<()> {
+        // Branch 0 (#446 third review): finish the teardowns of stops that
+        // died after marking their row `stopping` (a crash during the log
+        // capture). In the background, like the auto-stop below.
+        let orch = Arc::clone(self);
+        let ws = ws_tx.clone();
+        self.stops().spawn(async move {
+            orch.resume_orphaned_stops(Some(&ws)).await;
+            info!("Boot delivery reconcile: orphaned-stop sweep finished");
+        });
+
         // Branch 1: was anything delivering at crash time?
         let event = match db::get_streaming_event(self.pool()).await {
             Ok(Some(e)) if e.delivering_activated => e,
@@ -106,6 +116,41 @@ impl DeliveryOrchestrator {
         };
         let instance_id = instance.id;
 
+        // #446 (the 2.12. case): the operator ended the program in OBS and the
+        // rig was switched off before the auto-stop window ran out. The
+        // instance's row end is older than the window and no publisher is
+        // connected: boot never stops inline (a publisher may be reconnecting
+        // after a deploy restart) and does not re-arm (the re-init would push
+        // rescue to every destination). It hands the instance to the
+        // source-end watch: stopped after the grace, re-armed when a publisher
+        // comes back. A younger end is re-armed; the watch counts its window
+        // from the row.
+        if self
+            .source_end_window_over(event_id, instance_id)
+            .await
+            .is_some()
+        {
+            self.hand_off_source_end(
+                event_id,
+                instance_id,
+                crate::source_end_auto_stop::HandoffKind::Boot,
+            );
+            return Ok(());
+        }
+
+        self.rearm_on_boot(&event, &instance, ws_tx).await
+    }
+
+    /// Boot's re-arm of a live instance (branches 3a-3c below); also the
+    /// source-end watch's when a publisher came back for a boot hand-off.
+    pub(crate) async fn rearm_on_boot(
+        self: &Arc<Self>,
+        event: &StreamingEvent,
+        instance: &DeliveryInstance,
+        ws_tx: broadcast::Sender<WsEvent>,
+    ) -> anyhow::Result<()> {
+        let event_id = event.id;
+        let instance_id = instance.id;
         info!(
             event_id,
             instance_id,

@@ -36,6 +36,13 @@ struct Mock {
     /// #437: each push first takes one permit (none = no gate), so a test
     /// can hold the backup on a push and release it later.
     gate: Option<Arc<tokio::sync::Semaphore>>,
+    /// #449: the wire span the mock's latest push "put on the wire".
+    attempt_span: Option<rs_rtmp_push::WireSpan>,
+    /// #449: the ingest address the mock "dialled".
+    peer: Option<std::net::SocketAddr>,
+    /// #449: the ingest address of a session that "connected" since the
+    /// last `take_connected_peer`.
+    connected: Option<std::net::SocketAddr>,
 }
 
 /// Set when the mock (and so its "session") is dropped.
@@ -90,6 +97,18 @@ impl Pushable for Mock {
 
     fn begin_new_mapping(&mut self) {
         self.log.lock().unwrap().push(Event::NewMapping);
+    }
+
+    fn attempt_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
+        self.attempt_span
+    }
+
+    fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.peer
+    }
+
+    fn take_connected_peer(&mut self) -> Option<std::net::SocketAddr> {
+        self.connected.take()
     }
 }
 
@@ -372,6 +391,11 @@ async fn finish_finishes_the_primary_and_stops_the_backup() {
 async fn the_tee_reports_the_primary_s_telemetry() {
     use rs_rtmp_push::{AvInvariantEvent, AvInvariantViolation};
     let ack = std::time::Instant::now();
+    let span = rs_rtmp_push::WireSpan {
+        first_ts_ms: 40,
+        last_ts_ms: 2030,
+    };
+    let peer: std::net::SocketAddr = "198.51.100.7:1935".parse().unwrap();
     let violation = AvInvariantEvent::Violated(AvInvariantViolation {
         a_rel_ms: 1,
         v_rel_ms: 2,
@@ -382,14 +406,28 @@ async fn the_tee_reports_the_primary_s_telemetry() {
         skew: -42,
         events: vec![violation],
         ack: Some(ack),
+        attempt_span: Some(span),
+        peer: Some(peer),
+        connected: Some(peer),
         ..Mock::default()
     };
+    let other: std::net::SocketAddr = "192.0.2.9:1935".parse().unwrap();
     let backup = Mock {
         reconnects: 99,
         skew: 99,
+        attempt_span: Some(rs_rtmp_push::WireSpan {
+            first_ts_ms: 99,
+            last_ts_ms: 99,
+        }),
+        peer: Some(other),
+        connected: Some(other),
         ..Mock::default()
     };
     let mut tee = tee_with(primary, backup, None);
+    assert_eq!(Pushable::attempt_wire_span(&tee), Some(span));
+    assert_eq!(Pushable::peer_addr(&tee), Some(peer));
+    assert_eq!(Pushable::take_connected_peer(&mut tee), Some(peer));
+    assert_eq!(Pushable::take_connected_peer(&mut tee), None, "taken once");
     assert_eq!(tee.reconnect_count(), 7);
     assert_eq!(tee.av_skew_ms(), -42);
     assert_eq!(tee.last_upstream_ack_at(), Some(ack));
@@ -447,6 +485,77 @@ fn a_successful_backup_push_resets_the_error_streak() {
     );
 }
 
+/// #449: a backup death row names the chunk the backup was pushing (null
+/// for a clip segment) and the wire span it already sent, like the primary's
+/// `endpoint_rtmp_push_died`, so primary and backup deaths line up by chunk.
+#[tokio::test(start_paused = true)]
+async fn a_backup_death_row_names_the_chunk_and_its_wire_span() {
+    let ring = AuditRing::new(32);
+    let backup = Mock {
+        fail_rest: true,
+        attempt_span: Some(rs_rtmp_push::WireSpan {
+            first_ts_ms: 3_610_000,
+            last_ts_ms: 3_611_240,
+        }),
+        ..Mock::default()
+    };
+    let mut mirror = tee_with(Mock::default(), backup, Some(Arc::clone(&ring)));
+    mirror.label_chunk(1805);
+    mirror
+        .push_flv_bytes(&chunk(1))
+        .await
+        .expect("primary push");
+    // An unlabelled payload is a rescue / warmup clip segment.
+    mirror
+        .push_flv_bytes(&chunk(2))
+        .await
+        .expect("primary push");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let (rows, _) = ring.since(0);
+    let died: Vec<_> = rows
+        .iter()
+        .filter(|r| r.action == Action::EndpointBackupPushDied)
+        .collect();
+    assert_eq!(died.len(), 2, "one row per backup death: {rows:?}");
+    assert_eq!(died[0].detail["chunk_id"], 1805);
+    assert_eq!(died[0].detail["first_ts"], 3_610_000);
+    assert_eq!(died[0].detail["last_ts"], 3_611_240);
+    assert!(
+        died[1].detail.get("chunk_id").is_some_and(|v| v.is_null()),
+        "a clip segment records chunk_id as null: {:?}",
+        died[1].detail
+    );
+}
+
+/// #449: a backup death row names the ingest address the backup session
+/// dialled, so a death on the backup ingest (b.rtmp.youtube.com) lines up
+/// with the primary's by YouTube ingest IP.
+#[tokio::test(start_paused = true)]
+async fn a_backup_death_row_names_the_ingest_peer_address() {
+    let ring = AuditRing::new(32);
+    let peer: std::net::SocketAddr = "142.250.180.204:1935".parse().unwrap();
+    let backup = Mock {
+        fail_rest: true,
+        peer: Some(peer),
+        ..Mock::default()
+    };
+    let mut mirror = tee_with(Mock::default(), backup, Some(Arc::clone(&ring)));
+    mirror.label_chunk(1805);
+    mirror
+        .push_flv_bytes(&chunk(1))
+        .await
+        .expect("primary push");
+    tokio::time::sleep(Duration::from_secs(10)).await;
+
+    let (rows, _) = ring.since(0);
+    let died = rows
+        .iter()
+        .find(|r| r.action == Action::EndpointBackupPushDied)
+        .expect("a backup death row");
+    assert_eq!(died.detail["peer_addr"], "142.250.180.204:1935");
+}
+
 #[test]
 fn the_backup_death_row_is_its_own_action() {
     let row = backup_died_row(
@@ -454,6 +563,7 @@ fn the_backup_death_row_is_its_own_action() {
         "upstream closed connection mid-stream: x",
         3_000,
         2,
+        crate::endpoint_audit::DeathChunk::default(),
     );
     assert_eq!(row.action, Action::EndpointBackupPushDied);
     assert_eq!(row.severity, rs_core::audit::Severity::Warn);

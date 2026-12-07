@@ -2,7 +2,7 @@
 
 use leptos::prelude::*;
 
-use crate::api::{self, UpdateEndpointRequest};
+use crate::api::{self, CUSTOM_RTMP, CreateEndpointBody, UpdateEndpointRequest};
 use crate::store::DashboardStore;
 
 /// Endpoints view: list, create, edit endpoint configurations.
@@ -13,12 +13,15 @@ pub fn EndpointsView() -> impl IntoView {
     let (new_alias, set_new_alias) = signal(String::new());
     let (new_type, set_new_type) = signal("YT_RTMP".to_string());
     let (new_key, set_new_key) = signal(String::new());
+    // #444: server URL of a custom RTMP endpoint (field shown only for it).
+    let (new_url, set_new_url) = signal(String::new());
 
     // Edit mode state
     let (editing_id, set_editing_id) = signal::<Option<i64>>(None);
     let (edit_alias, set_edit_alias) = signal(String::new());
     let (edit_type, set_edit_type) = signal(String::new());
     let (edit_key, set_edit_key) = signal(String::new());
+    let (edit_url, set_edit_url) = signal(String::new());
     // #391: the API serves the key masked (`***` + last 4). The edit field
     // starts EMPTY (= keep the stored key) and shows the mask as a hint.
     let (edit_key_mask, set_edit_key_mask) = signal(String::new());
@@ -54,14 +57,22 @@ pub fn EndpointsView() -> impl IntoView {
         let alias = new_alias.get();
         let stype = new_type.get();
         let key = new_key.get();
+        let url = new_url.get();
         if alias.is_empty() || key.is_empty() {
             return;
         }
+        if stype == CUSTOM_RTMP && url.trim().is_empty() {
+            set_error.set(Some("Zadaj RTMP adresu servera".to_string()));
+            return;
+        }
+        let body = CreateEndpointBody::new(&alias, &stype, &key, &url);
         leptos::task::spawn_local(async move {
-            match api::create_endpoint(&alias, &stype, &key).await {
+            match api::create_endpoint(&body).await {
                 Ok(_) => {
+                    set_error.set(None);
                     set_new_alias.set(String::new());
                     set_new_key.set(String::new());
+                    set_new_url.set(String::new());
                     if let Ok(eps) = api::list_endpoints().await {
                         store.endpoints_list.set(eps);
                     }
@@ -76,6 +87,7 @@ pub fn EndpointsView() -> impl IntoView {
         set_edit_type.set(ep.service_type.clone());
         set_edit_key.set(String::new());
         set_edit_key_mask.set(ep.stream_key.clone());
+        set_edit_url.set(ep.rtmp_url.clone());
         set_edit_enabled.set(ep.enabled);
         set_edit_fast.set(ep.is_fast);
         set_edit_orig_oauth_id.set(ep.youtube_oauth_id);
@@ -130,6 +142,8 @@ pub fn EndpointsView() -> impl IntoView {
         let key = edit_key.get();
         let enabled = edit_enabled.get();
         let is_fast = edit_fast.get();
+        // #444: only a custom RTMP endpoint carries a server URL.
+        let rtmp_url = (stype == CUSTOM_RTMP).then(|| edit_url.get().trim().to_string());
         // Only a YT_RTMP endpoint carries an OAuth grant. If the operator
         // retyped a YT endpoint to another service, this also unlinks it
         // (None), never leaving a stray FK on a non-YT row.
@@ -144,6 +158,10 @@ pub fn EndpointsView() -> impl IntoView {
             set_error.set(Some("Alias cannot be empty".to_string()));
             return;
         }
+        if rtmp_url.as_deref() == Some("") {
+            set_error.set(Some("Zadaj RTMP adresu servera".to_string()));
+            return;
+        }
 
         set_saving.set(true);
         leptos::task::spawn_local(async move {
@@ -154,6 +172,7 @@ pub fn EndpointsView() -> impl IntoView {
                 stream_key: (!key.trim().is_empty()).then_some(key),
                 enabled: Some(enabled),
                 is_fast: Some(is_fast),
+                rtmp_url,
             };
             match api::update_endpoint(id, &req).await {
                 Ok(_) => {
@@ -209,7 +228,17 @@ pub fn EndpointsView() -> impl IntoView {
                     <option value="VIMEO" selected=move || new_type.get() == "VIMEO">"Vimeo"</option>
                     <option value="INSTAGRAM" selected=move || new_type.get() == "INSTAGRAM">"Instagram"</option>
                     <option value="TEST_FILE" selected=move || new_type.get() == "TEST_FILE">"Test File"</option>
+                    <option value="CUSTOM_RTMP" selected=move || new_type.get() == CUSTOM_RTMP>"Vlastná RTMP adresa"</option>
                 </select>
+                {move || (new_type.get() == CUSTOM_RTMP).then(|| view! {
+                    <input
+                        type="text"
+                        data-testid="new-rtmp-url-input"
+                        placeholder="RTMP adresa servera (rtmp://... alebo rtmps://...)"
+                        prop:value=move || new_url.get()
+                        on:input=move |ev| set_new_url.set(event_target_value(&ev))
+                    />
+                })}
                 <input
                     type="text"
                     placeholder="Stream key..."
@@ -254,8 +283,21 @@ pub fn EndpointsView() -> impl IntoView {
                                                     <option value="VIMEO" selected=move || edit_type.get() == "VIMEO">"Vimeo"</option>
                                                     <option value="INSTAGRAM" selected=move || edit_type.get() == "INSTAGRAM">"Instagram"</option>
                                                     <option value="TEST_FILE" selected=move || edit_type.get() == "TEST_FILE">"Test File"</option>
+                                                    <option value="CUSTOM_RTMP" selected=move || edit_type.get() == CUSTOM_RTMP>"Vlastná RTMP adresa"</option>
                                                 </select>
                                             </div>
+                                            {move || (edit_type.get() == CUSTOM_RTMP).then(|| view! {
+                                                <div class="edit-row">
+                                                    <label>"RTMP adresa"</label>
+                                                    <input
+                                                        type="text"
+                                                        data-testid="edit-rtmp-url-input"
+                                                        placeholder="rtmp://... alebo rtmps://..."
+                                                        prop:value=move || edit_url.get()
+                                                        on:input=move |ev| set_edit_url.set(event_target_value(&ev))
+                                                    />
+                                                </div>
+                                            })}
                                             <div class="edit-row">
                                                 <label>"Stream Key"</label>
                                                 <div class="key-input-wrapper">

@@ -98,6 +98,7 @@ fn ep_cfg(alias: &str, is_fast: bool, pusher: PusherKind) -> EndpointConfig {
         start_chunk_id: None,
         pusher,
         youtube_backup_ingest: false,
+        rtmp_url: String::new(),
     }
 }
 

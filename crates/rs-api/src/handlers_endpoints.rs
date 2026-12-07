@@ -4,13 +4,36 @@ use axum::http::StatusCode;
 use serde::Deserialize;
 
 use rs_core::config_redact::REDACTED;
+use rs_core::custom_rtmp::{CUSTOM_RTMP_SERVICE_TYPE, validate_server_url};
 use rs_core::db;
 use rs_core::models::EndpointConfig;
 use tracing::{error, info};
 
 use crate::state::AppState;
 
-const VALID_SERVICE_TYPES: &[&str] = &["FB", "YT_RTMP", "VIMEO", "INSTAGRAM", "TEST_FILE"];
+const VALID_SERVICE_TYPES: &[&str] = &[
+    "FB",
+    "YT_RTMP",
+    "VIMEO",
+    "INSTAGRAM",
+    "TEST_FILE",
+    CUSTOM_RTMP_SERVICE_TYPE,
+];
+
+/// #444: the `rtmp_url` an endpoint of `service_type` stores. A CUSTOM_RTMP
+/// endpoint needs a valid server URL (`rtmp://` / `rtmps://`, host, app
+/// path), returned normalized; every other type stores `""`, so a retyped
+/// endpoint never keeps a stale URL. `Err` = 400, with the failed rule
+/// logged (never the URL: it may sit next to the key).
+fn rtmp_url_for(service_type: &str, rtmp_url: Option<&str>) -> Result<String, StatusCode> {
+    if service_type != CUSTOM_RTMP_SERVICE_TYPE {
+        return Ok(String::new());
+    }
+    validate_server_url(rtmp_url.unwrap_or_default()).map_err(|reason| {
+        tracing::warn!("Invalid custom RTMP server URL: {reason}");
+        StatusCode::BAD_REQUEST
+    })
+}
 
 /// The stream key an endpoint read route serves instead of the stored one
 /// (#391). Those routes are internet-reachable behind Access and their bodies
@@ -62,6 +85,10 @@ pub struct CreateEndpointRequest {
     pub stream_key: String,
     #[serde(default)]
     pub is_fast: Option<bool>,
+    /// #444: the server URL of a CUSTOM_RTMP endpoint (required for that
+    /// type, ignored for the others).
+    #[serde(default)]
+    pub rtmp_url: Option<String>,
 }
 
 pub async fn create_endpoint(
@@ -78,18 +105,28 @@ pub async fn create_endpoint(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let id = db::create_endpoint_config(
+    let rtmp_url = rtmp_url_for(&req.service_type, req.rtmp_url.as_deref())?;
+
+    let id = db::create_endpoint_config_with_url(
         &state.pool,
         &req.alias,
         &req.service_type,
         &req.stream_key,
         req.is_fast.unwrap_or(false),
+        &rtmp_url,
     )
     .await
     .map_err(|e| {
         error!("Failed to create endpoint: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    info!(
+        "Endpoint {id} created: alias={:?} service_type={} key_len={} custom_url={}",
+        req.alias,
+        req.service_type,
+        req.stream_key.len(),
+        !rtmp_url.is_empty()
+    );
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": id }))))
 }
 
@@ -114,6 +151,9 @@ pub struct UpdateEndpointRequest {
     pub stream_key: Option<String>,
     pub enabled: Option<bool>,
     pub is_fast: Option<bool>,
+    /// #444: a new CUSTOM_RTMP server URL; absent = keep the stored one.
+    #[serde(default)]
+    pub rtmp_url: Option<String>,
 }
 
 pub async fn update_endpoint(
@@ -151,16 +191,24 @@ pub async fn update_endpoint(
         _ => &existing.stream_key,
     };
 
-    db::update_endpoint_config(
+    let service_type = req
+        .service_type
+        .as_deref()
+        .unwrap_or(&existing.service_type);
+    let rtmp_url = rtmp_url_for(
+        service_type,
+        Some(req.rtmp_url.as_deref().unwrap_or(&existing.rtmp_url)),
+    )?;
+
+    db::update_endpoint_config_with_url(
         &state.pool,
         id,
         req.alias.as_deref().unwrap_or(&existing.alias),
-        req.service_type
-            .as_deref()
-            .unwrap_or(&existing.service_type),
+        service_type,
         stream_key,
         req.enabled.unwrap_or(existing.enabled),
         req.is_fast.unwrap_or(existing.is_fast),
+        &rtmp_url,
     )
     .await
     .map_err(|e| {

@@ -102,6 +102,9 @@ pub struct AppState {
     /// Control rooms (#388): the box-hosted Chrome and the account mapping.
     /// Chrome starts only when a room is first opened.
     pub control_rooms: Arc<crate::control_room::ControlRooms>,
+    /// The dashboard's own HTTPS certificate state (#448): written by the
+    /// ACME renewal task, read by `get_status`.
+    pub tls: Arc<crate::acme::TlsState>,
 }
 
 impl AppState {
@@ -135,6 +138,10 @@ impl AppState {
             None
         };
         let config = Arc::new(config);
+        let inpoint_state = InpointState::new();
+        if let Some(orch) = &delivery {
+            orch.set_inpoint(inpoint_state.clone());
+        }
         Self {
             pool,
             config_live: Arc::new(std::sync::RwLock::new(config.clone())),
@@ -145,7 +152,7 @@ impl AppState {
             inpoint_restart_tx: None,
             endpoint_restart_tx: None,
             www_dir: None,
-            inpoint_state: InpointState::new(),
+            inpoint_state,
             delivery_orchestrator: delivery.map(Arc::new),
             cached_delivery: Arc::new(std::sync::RwLock::new(CachedDeliveryStatus::default())),
             obs_client: Arc::new(tokio::sync::RwLock::new(obs_client)),
@@ -162,6 +169,7 @@ impl AppState {
             control_rooms: Arc::new(crate::control_room::ControlRooms::new(
                 &rs_core::paths::data_dir(),
             )),
+            tls: Arc::new(crate::acme::TlsState::default()),
         }
     }
 
@@ -213,6 +221,10 @@ impl AppState {
     }
 
     pub fn with_inpoint_state(mut self, state: InpointState) -> Self {
+        // #446 review: the orchestrator reads the same ingest state.
+        if let Some(orch) = &self.delivery_orchestrator {
+            orch.set_inpoint(state.clone());
+        }
         self.inpoint_state = state;
         self
     }

@@ -149,6 +149,8 @@ fn every_classified_action_has_its_own_text() {
         Action::AvInvariantRestored,
         Action::LongStreamWarning,
         Action::VpsReachable,
+        Action::FailedDeliveryTornDown,
+        Action::DeliveryAutoStoppedAfterSourceEnd,
     ];
     let mut seen = std::collections::HashSet::new();
     for action in routed {
@@ -894,6 +896,22 @@ fn long_stream_warning_is_standalone_not_an_outage() {
     assert!(n.observe(&row(Action::LongStreamWarning), None).is_some());
 }
 
+// #446: the failed-instance teardown is a standalone heads-up (the VPS is
+// already gone, nothing can recover), never an outage episode.
+#[test]
+fn failed_delivery_teardown_is_a_standalone_heads_up() {
+    assert!(matches!(
+        classify(Action::FailedDeliveryTornDown),
+        Some(Signal::Standalone(_))
+    ));
+    let mut n = notifier();
+    assert!(
+        n.observe(&row(Action::FailedDeliveryTornDown), None)
+            .is_some()
+    );
+    assert!(n.episodes.is_empty());
+}
+
 // #311: a CI test event's long-stream warning must never reach the
 // operator alert channel (same E2E-name suppression as outage onsets).
 #[test]
@@ -916,6 +934,18 @@ mod scope;
 fn a_backup_ingest_death_never_alerts() {
     let mut n = notifier();
     let r = row_ep(Action::EndpointBackupPushDied, "YT NLCH 4K");
+    assert!(!n.is_outage_relevant(&r));
+    assert!(n.observe(&r, None).is_none());
+}
+
+/// #446: `source_resumed` is a host bookkeeping row for the auto-stop
+/// window. It reaches no Discord and ends no episode.
+#[test]
+fn a_source_resumed_row_is_informational() {
+    let mut n = notifier();
+    let r = row(Action::SourceResumed);
+    assert!(classify(Action::SourceResumed).is_none());
+    assert!(ends_scope(Action::SourceResumed).is_none());
     assert!(!n.is_outage_relevant(&r));
     assert!(n.observe(&r, None).is_none());
 }

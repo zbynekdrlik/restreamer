@@ -31,4 +31,7 @@ regexes = [
   # Facebook e2e test fixtures (crates/rs-api/src/facebook_tests.rs and the
   # design doc that documents it). Never a real Facebook API credential.
   '''FB-PERSISTENT-KEY-001''',
+  # Placeholder stream key of the custom RTMP endpoint e2e fixture
+  # (e2e/custom-rtmp-endpoint.spec.ts, #444). Never a real credential.
+  '''CUSTOM-RTMP-FIXTURE-KEY-001''',
 ]

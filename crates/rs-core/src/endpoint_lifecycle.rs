@@ -48,6 +48,10 @@ pub const REFUSED_DELIVERY_MODE: &str = "refused";
 /// `stall_reason` of an endpoint refused for an unknown service type (#192).
 pub const UNKNOWN_SERVICE_TYPE_STALL: &str = "unknown_service_type";
 
+/// `stall_reason` of a CUSTOM_RTMP endpoint refused because its server URL
+/// is missing or malformed (#444). Painted like any refused endpoint.
+pub const INVALID_RTMP_URL_STALL: &str = "invalid_rtmp_url";
+
 /// True when `reason` carries the #236 dead-target marker.
 fn stall_reason_is_dead_target(reason: Option<&str>) -> bool {
     reason

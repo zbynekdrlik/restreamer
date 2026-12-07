@@ -2,6 +2,7 @@ pub mod audit;
 pub mod audit_throttle;
 pub mod config;
 pub mod config_redact;
+pub mod custom_rtmp;
 pub mod db;
 pub mod endpoint_lifecycle;
 pub mod error;

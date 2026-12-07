@@ -172,6 +172,11 @@ pub async fn pick_next_uploadable_chunk(
 }
 
 /// Record a successful upload.
+///
+/// Stamps `sent_at` like `set_chunk_sent`: the #279 session clamp of the Live
+/// stepback (`compute_live_stepback_start_chunk`) only counts chunks whose
+/// `sent_at` is inside the current delivery session. A NULL here made every
+/// mid-run add start at the live edge (#445).
 pub async fn record_upload_success(
     pool: &SqlitePool,
     chunk_id: i64,
@@ -182,6 +187,7 @@ pub async fn record_upload_success(
         "UPDATE chunk_records
          SET sent = 1,
              in_process = 0,
+             sent_at = datetime('now'),
              upload_completed_at = ?2,
              upload_duration_ms = ?3,
              upload_last_error = NULL

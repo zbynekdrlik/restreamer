@@ -416,10 +416,13 @@ impl ServiceCore {
             let orphan_orch = std::sync::Arc::clone(orch);
             let orphan_count = std::sync::Arc::clone(&boot_orphan_count);
             let orphan_interval_secs = self.config.delivery.orphan_sweep_interval_secs.max(60);
-            let mut orphan_shutdown_rx = shutdown.subscribe();
+            let (mut orphan_shutdown_rx, orphan_ws) = (shutdown.subscribe(), ws_tx.clone());
             tokio::spawn(async move {
-                // Boot sweep.
+                // Boot sweep (+ #446: failed instances with no health).
                 orphan_orch.reconcile_orphan_vps(&orphan_count).await;
+                orphan_orch
+                    .reap_failed_delivery_instances(Some(&orphan_ws))
+                    .await;
                 let mut tick =
                     tokio::time::interval(std::time::Duration::from_secs(orphan_interval_secs));
                 // A slow sweep (many deletes / Hetzner latency) must NOT be chased
@@ -431,6 +434,7 @@ impl ServiceCore {
                     tokio::select! {
                         _ = tick.tick() => {
                             orphan_orch.reconcile_orphan_vps(&orphan_count).await;
+                            orphan_orch.reap_failed_delivery_instances(Some(&orphan_ws)).await;
                         }
                         _ = orphan_shutdown_rx.recv() => {
                             tracing::info!("orphan reaper: shutting down");

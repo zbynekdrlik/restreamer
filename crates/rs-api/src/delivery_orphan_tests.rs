@@ -47,7 +47,10 @@ async fn start_delivery_deletes_orphaned_stale_vps() {
         &pool,
         4242,
         "rs-delivery-evt-old",
-        "1.2.3.4",
+        // Loopback, and the capture env below points the VPS API port at the
+        // mock (no /api/logs mock: 404): the #449 log capture that now runs
+        // before the delete fails fast instead of waiting out a blackholed IP.
+        "127.0.0.1",
         "cx23",
         Some(event_id),
         "tok",
@@ -62,7 +65,12 @@ async fn start_delivery_deletes_orphaned_stale_vps() {
     // with_base_url points the Hetzner client at the mock; the token is unused
     // by the mock so Config::for_testing()'s default is fine.
     let config = Config::for_testing();
-    let orch = DeliveryOrchestrator::with_base_url(pool.clone(), config, &mock.uri());
+    let dir = tempfile::tempdir().unwrap();
+    let orch = DeliveryOrchestrator::with_base_url(pool.clone(), config, &mock.uri())
+        .with_log_capture_env(crate::delivery_log_capture::LogCaptureEnv {
+            vps_http_port: mock.address().port(),
+            log_dir: dir.path().to_path_buf(),
+        });
 
     // The stale-row cleanup runs FIRST, before start_delivery reaches the
     // (unreachable in tests) S3 wipe / binary-lockstep abort. We only assert the

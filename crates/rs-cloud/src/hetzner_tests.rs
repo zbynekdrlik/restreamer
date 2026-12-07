@@ -88,6 +88,15 @@ fn error_response_deserialize() {
     let json = r#"{"error": {"code": "not_found", "message": "Server not found"}}"#;
     let resp: ErrorResponse = serde_json::from_str(json).unwrap();
     assert_eq!(resp.error.code, "not_found");
+    assert_eq!(
+        api_error_message(&resp.error),
+        "Server not found [not_found]"
+    );
+    let no_code = ApiError {
+        code: String::new(),
+        message: "plain".to_string(),
+    };
+    assert_eq!(api_error_message(&no_code), "plain");
 }
 
 // ----- create_server transient-error retry (#223) -----
@@ -214,6 +223,54 @@ async fn create_server_permanent_4xx_not_retried() {
         CloudError::Api { status, .. } => assert_eq!(status, 400),
         other => panic!("expected Api 400, got {other:?}"),
     }
+}
+
+/// #441: Hetzner's error CODE survives into the error, so the location
+/// fallback can key on it even when the message text names no location.
+#[tokio::test]
+async fn create_server_error_keeps_the_hetzner_error_code() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/servers"))
+        .respond_with(ResponseTemplate::new(422).set_body_json(serde_json::json!({
+            "error": {
+                "code": "unsupported_location_for_server_type",
+                "message": "invalid input"
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = HetznerClient::with_base_url("tok", &server.uri())
+        .with_retry(4, std::time::Duration::from_millis(1));
+    let err = client
+        .create_server(
+            "rs-delivery-evt441",
+            "cpx22",
+            "fsn1",
+            "ubuntu-24.04",
+            &["restreamer".to_string()],
+            "#cloud-config\n",
+            std::collections::HashMap::new(),
+        )
+        .await
+        .expect_err("a 422 must surface");
+    match &err {
+        CloudError::Api { status, message } => {
+            assert_eq!(*status, 422);
+            assert!(message.contains("invalid input"), "{message}");
+            assert!(
+                message.contains("unsupported_location_for_server_type"),
+                "the Hetzner error code was dropped: {message}"
+            );
+        }
+        other => panic!("expected Api 422, got {other:?}"),
+    }
+    assert!(crate::is_location_unavailable(&err));
 }
 
 /// #223 idempotency: a `409` name-conflict means a prior attempt already

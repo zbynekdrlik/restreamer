@@ -210,6 +210,7 @@ fn rust_endpoint(alias: &str, is_fast: bool) -> EndpointConfig {
         start_chunk_id: None,
         pusher: PusherKind::Rust,
         youtube_backup_ingest: false,
+        rtmp_url: String::new(),
     }
 }
 

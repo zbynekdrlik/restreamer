@@ -1,6 +1,7 @@
 pub mod access;
 #[cfg(test)]
 mod access_tests;
+pub mod acme;
 pub mod audit_handlers;
 pub mod av_gate;
 pub mod av_gate_driver;
@@ -17,12 +18,17 @@ pub mod delivery;
 pub(crate) mod delivery_audit_mirror;
 pub mod delivery_binary;
 pub mod delivery_endpoints;
+pub(crate) mod delivery_failed_reaper;
 pub mod delivery_fast_delay;
 pub mod delivery_fb_health;
 pub mod delivery_handlers;
 pub(crate) mod delivery_helpers;
 pub mod delivery_live_edge;
 pub(crate) mod delivery_log_capture;
+#[cfg(test)]
+mod delivery_log_capture_tests;
+#[cfg(test)]
+mod delivery_log_reap_tests;
 pub(crate) mod delivery_monitor;
 pub(crate) mod delivery_orphan;
 pub(crate) mod delivery_orphan_reaper;
@@ -37,8 +43,10 @@ pub(crate) mod delivery_s3_wipe;
 #[cfg(test)]
 mod delivery_second_start_tests;
 pub(crate) mod delivery_status;
+pub mod delivery_stop;
 #[cfg(test)]
 mod delivery_tests;
+pub(crate) mod delivery_vps_create;
 mod delivery_youtube;
 pub mod delivery_yt_health;
 pub(crate) mod diag;
@@ -50,6 +58,8 @@ mod facebook_tests;
 pub mod handlers;
 #[cfg(test)]
 mod handlers_crud_tests;
+#[cfg(test)]
+mod handlers_custom_rtmp_tests;
 pub mod internet_probe;
 pub mod metrics_handlers;
 pub mod oauth_device;
@@ -70,6 +80,9 @@ mod router_start_stream_skew_gate_tests;
 mod router_tests;
 pub mod s3_handlers;
 pub mod source_end;
+pub mod source_end_auto_stop;
+mod source_end_handoff;
+mod source_end_mark;
 pub mod state;
 pub mod status_summary;
 pub mod stream_handlers;
@@ -134,7 +147,9 @@ fn max_non_fast_delivery_chunk(endpoints: &[DeliveryEndpointMetrics]) -> i64 {
 }
 
 /// Middleware that redirects HTTP requests for the configured domain to HTTPS.
-/// Requests via IP address or with `x-forwarded-proto: https` pass through.
+/// Requests via IP address, with `x-forwarded-proto: https`, or that arrived
+/// over one of our own TLS listeners (`acme::https::OverTls`, #448: else a
+/// :443 request for the domain is redirected to itself) pass through.
 async fn https_redirect(
     req: axum::extract::Request,
     next: axum::middleware::Next,
@@ -142,6 +157,9 @@ async fn https_redirect(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
+    if req.extensions().get::<acme::https::OverTls>().is_some() {
+        return next.run(req).await;
+    }
     let forwarded_proto = req
         .headers()
         .get("x-forwarded-proto")
@@ -184,6 +202,7 @@ pub async fn serve(
         let cached = Arc::clone(&state.cached_delivery);
         let config = state.config.clone();
         let audit_tx = state.audit_tx.clone();
+        let stop_orch = Arc::clone(&orch);
         tokio::spawn(async move {
             delivery_broadcast_loop(orch, pool, ws_tx, cached, config, audit_tx).await;
         });
@@ -195,6 +214,15 @@ pub async fn serve(
                 obs: Arc::clone(&state.obs_client),
                 audit_tx: state.audit_tx.clone(),
                 vps_port: 8000,
+                // #446: a deliberate stop that lasts the window stops the
+                // delivery (config snapshot, restart to apply).
+                auto_stop: Some(source_end_auto_stop::AutoStop {
+                    after: std::time::Duration::from_secs(
+                        state.config.delivery.source_end_auto_stop_secs,
+                    ),
+                    orch: stop_orch,
+                    ws_tx: state.ws_tx.clone(),
+                }),
             }
             .run(),
         );
@@ -223,8 +251,17 @@ pub async fn serve(
         app
     };
 
+    // #448: the dashboard's own HTTPS for its public name (ACME, DNS-01),
+    // on the same router. It replaces the static-file listener below; plain
+    // http on api.port stays the emergency path either way.
+    let config_dir = rs_core::config::Config::default_path()
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    let _https = acme::start(&state.config.api, &config_dir, app.clone(), &state.tls);
+
     // Spawn HTTPS listener if TLS enabled and cert/key files exist
-    if state.config.api.tls {
+    if static_tls_listener_wanted(&state.config.api) {
         let cert_path = resolve_tls_path(&state.config.api.tls_cert);
         let key_path = resolve_tls_path(&state.config.api.tls_key);
 
@@ -238,7 +275,7 @@ pub async fn serve(
             let https_addr = SocketAddr::from(([0, 0, 0, 0], state.config.api.https_port));
             info!("HTTPS server listening on {https_addr}");
 
-            let https_app = app.clone();
+            let https_app = app.clone().layer(axum::Extension(acme::https::OverTls));
             tokio::spawn(async move {
                 // Same ConnectInfo<SocketAddr> wiring as the HTTP listener
                 // below (issue #179) so /diag/dump returns 403, not 500,
@@ -273,6 +310,13 @@ pub async fn serve(
     });
 
     Ok((local_addr, handle))
+}
+
+/// Whether the static-file HTTPS listener (`api.tls` + cert/key files) is
+/// started: only when TLS is on and the ACME listener (#448) does not
+/// replace it.
+fn static_tls_listener_wanted(api: &rs_core::config::ApiConfig) -> bool {
+    api.tls && !api.acme.enabled
 }
 
 /// Resolve a TLS file path. If relative, resolve relative to the config directory.
@@ -647,6 +691,27 @@ mod tls_tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::util::ServiceExt;
+
+    /// The static `api.tls` listener runs only with TLS on and ACME off: the
+    /// ACME listener replaces it (#448), and TLS off binds nothing.
+    #[test]
+    fn static_tls_listener_only_with_tls_on_and_acme_off() {
+        let api = |tls, enabled| {
+            let defaults = rs_core::config::ApiConfig::default();
+            rs_core::config::ApiConfig {
+                tls,
+                acme: rs_core::config::AcmeConfig {
+                    enabled,
+                    ..defaults.acme.clone()
+                },
+                ..defaults
+            }
+        };
+        assert!(static_tls_listener_wanted(&api(true, false)));
+        assert!(!static_tls_listener_wanted(&api(true, true)));
+        assert!(!static_tls_listener_wanted(&api(false, false)));
+        assert!(!static_tls_listener_wanted(&api(false, true)));
+    }
 
     #[tokio::test]
     async fn https_redirect_skips_when_forwarded_proto_https() {

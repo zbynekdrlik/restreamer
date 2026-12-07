@@ -119,6 +119,10 @@ pub struct EndpointConfig {
     /// (an older host) keeps the backup ON.
     #[serde(default = "default_youtube_backup_ingest")]
     pub youtube_backup_ingest: bool,
+    /// #444: the server URL of a `CUSTOM_RTMP` endpoint (empty for the
+    /// fixed service types). The endpoint pushes to `<rtmp_url>/<stream_key>`.
+    #[serde(default)]
+    pub rtmp_url: String,
 }
 
 fn default_chunk_format() -> String {
@@ -250,6 +254,7 @@ async fn init_endpoints(
             req.rescue_video_url.clone(),
             Some(Arc::clone(&state.audit_ring)),
             Arc::clone(&disk_cache_arc),
+            crate::warmup_gate::StartKind::EventStart,
         );
 
         endpoints.insert(ep_cfg.alias.clone(), handle);
@@ -573,6 +578,9 @@ async fn add_endpoint(
         rescue_video_url,
         Some(Arc::clone(&state.audit_ring)),
         disk_cache,
+        // #445: the event is already delivering, so its delay is usually
+        // buffered: skip the cold warmup when it is.
+        crate::warmup_gate::StartKind::MidRunAdd,
     );
 
     let alias = req.endpoint.alias.clone();
@@ -679,6 +687,7 @@ pub async fn update_start_handler(
             rescue_video_url,
             Some(Arc::clone(&state.audit_ring)),
             disk_cache,
+            crate::warmup_gate::StartKind::EventStart,
         ),
         None => {
             #[cfg(test)]

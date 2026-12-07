@@ -142,6 +142,54 @@ pub fn resolve_server_type(config_override: &str, endpoint_count: usize) -> Stri
     }
 }
 
+/// The Hetzner locations a delivery VPS create tries, in order (#441): the
+/// configured `primary` first, then each fallback once. Blank entries are
+/// dropped; names are trimmed and lowercased (Hetzner location names are).
+pub fn location_order(primary: &str, fallbacks: &[String]) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    for loc in std::iter::once(primary).chain(fallbacks.iter().map(String::as_str)) {
+        let loc = loc.trim().to_ascii_lowercase();
+        if !loc.is_empty() && !order.contains(&loc) {
+            order.push(loc);
+        }
+    }
+    order
+}
+
+/// True when a `create_server` error means "this location has no capacity
+/// for the server type" (#441): Hetzner's `412 - error during placement`,
+/// or a `resource_unavailable` / placement message, or the server type not
+/// offered there (`422`, code `unsupported_location_for_server_type`, message
+/// "unsupported location for server type"). The message carries Hetzner's
+/// error code as a `[code]` suffix (`HetznerClient::check_error`). Only such
+/// an error moves the create to the next location; anything else (a bad
+/// token, a malformed request) would fail the same way everywhere.
+pub fn is_location_unavailable(err: &CloudError) -> bool {
+    match err {
+        CloudError::Api { status, message } => {
+            let lower = message.to_ascii_lowercase();
+            *status == 412
+                || lower.contains("placement")
+                || lower.contains("resource_unavailable")
+                || lower.contains("resource unavailable")
+                || names_an_unsupported_location(&lower)
+        }
+        _ => false,
+    }
+}
+
+/// A lower-case error text that says the location does not offer the server
+/// type ("unsupported location", "not supported in location fsn1", "not
+/// available in location hel1"). A location named in any other error (e.g.
+/// "invalid location 'xyz1'") does not count.
+fn names_an_unsupported_location(lower: &str) -> bool {
+    lower.contains("unsupported_location")
+        || (lower.contains("location")
+            && (lower.contains("unsupported")
+                || lower.contains("not supported")
+                || lower.contains("not available")))
+}
+
 /// S3 credentials passed to delivery VPS via cloud-init environment file.
 pub struct DeliveryS3Credentials {
     pub bucket: String,
@@ -149,6 +197,28 @@ pub struct DeliveryS3Credentials {
     pub endpoint: String,
     pub access_key_id: String,
     pub secret_access_key: String,
+}
+
+/// Per-instance tag of the S3 delivery-log key (#449): the first 16 hex chars
+/// of SHA-256 over the instance's auth token. Two instances of one event share
+/// the Hetzner name (and so the guest hostname) `rs-delivery-evt{id}`, but each
+/// start draws a fresh auth token, so the tag tells them apart. Hashed because
+/// the S3 key is listable by anyone with the bucket credentials and the token
+/// guards the VPS API.
+pub fn delivery_log_tag(auth_token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("rs-delivery-log:{auth_token}").as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// S3 key of one instance's `rs-delivery.log` copy (#307, #449):
+/// `delivery-logs/{server_name}-{tag}.log`. The guest log-uploader writes
+/// `delivery-logs/$(hostname)-{tag}.log`; the hostname is the server name.
+pub fn delivery_log_s3_key(server_name: &str, auth_token: &str) -> String {
+    format!(
+        "delivery-logs/{server_name}-{}.log",
+        delivery_log_tag(auth_token)
+    )
 }
 
 /// Generate the environment file content for rs-delivery.
@@ -194,7 +264,7 @@ write_files:
       export AWS_SECRET_ACCESS_KEY="$DELIVERY_S3_SECRET_ACCESS_KEY"
       export AWS_DEFAULT_REGION="$DELIVERY_S3_REGION"
       HN=$(hostname)
-      S3_LOG="s3://$DELIVERY_S3_BUCKET/delivery-logs/$HN.log"
+      S3_LOG="s3://$DELIVERY_S3_BUCKET/delivery-logs/$HN-{log_tag}.log"
       while true; do
         if command -v aws >/dev/null 2>&1 && [ -s /opt/restreamer/rs-delivery.log ]; then
           aws s3 cp /opt/restreamer/rs-delivery.log "$S3_LOG" \
@@ -247,6 +317,7 @@ write_files:
 runcmd:
   - /opt/restreamer/setup.sh
 "#,
+        log_tag = delivery_log_tag(auth_token),
         env_lines = env_content
             .lines()
             .map(|l| format!("      {l}"))
@@ -285,7 +356,7 @@ write_files:
       export AWS_SECRET_ACCESS_KEY="$DELIVERY_S3_SECRET_ACCESS_KEY"
       export AWS_DEFAULT_REGION="$DELIVERY_S3_REGION"
       HN=$(hostname)
-      S3_LOG="s3://$DELIVERY_S3_BUCKET/delivery-logs/$HN.log"
+      S3_LOG="s3://$DELIVERY_S3_BUCKET/delivery-logs/$HN-{log_tag}.log"
       while true; do
         if [ -s /opt/restreamer/rs-delivery.log ]; then
           aws s3 cp /opt/restreamer/rs-delivery.log "$S3_LOG" \
@@ -304,6 +375,7 @@ runcmd:
   - bash -c 'set -a; source /opt/restreamer/rs-delivery.env; set +a; nohup /opt/restreamer/rs-delivery > /opt/restreamer/rs-delivery.log 2>&1 &'
   - bash -c 'nohup /opt/restreamer/log-uploader.sh > /var/log/log-uploader.log 2>&1 &'
 "#,
+        log_tag = delivery_log_tag(auth_token),
         env_lines = env_content
             .lines()
             .map(|l| format!("      {l}"))
@@ -315,6 +387,65 @@ runcmd:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn api(status: u16, message: &str) -> CloudError {
+        CloudError::Api {
+            status,
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn location_order_puts_the_configured_location_first_without_duplicates() {
+        let fallbacks: Vec<String> = ["nbg1", "FSN1", " hel1 ", ""]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(location_order("fsn1", &fallbacks), ["fsn1", "nbg1", "hel1"]);
+        assert_eq!(location_order("hel1", &[]), ["hel1"]);
+        assert_eq!(location_order(" ", &fallbacks), ["nbg1", "fsn1", "hel1"]);
+    }
+
+    #[test]
+    fn only_a_capacity_error_is_location_unavailable() {
+        assert!(is_location_unavailable(&api(412, "error during placement")));
+        assert!(is_location_unavailable(&api(412, "precondition failed")));
+        assert!(is_location_unavailable(&api(422, "resource_unavailable")));
+        assert!(is_location_unavailable(&api(409, "Resource Unavailable")));
+        assert!(is_location_unavailable(&api(503, "error during placement")));
+        assert!(!is_location_unavailable(&api(
+            401,
+            "unable to authenticate"
+        )));
+        assert!(!is_location_unavailable(&api(422, "invalid input")));
+        // The server type is not offered in this location (Hetzner 422).
+        assert!(is_location_unavailable(&api(
+            422,
+            "unsupported location for server type"
+        )));
+        assert!(is_location_unavailable(&api(
+            422,
+            "server type cpx22 is not supported in location fsn1"
+        )));
+        assert!(is_location_unavailable(&api(
+            422,
+            "invalid input [unsupported_location_for_server_type]"
+        )));
+        assert!(is_location_unavailable(&api(
+            412,
+            "server type is not available in location hel1"
+        )));
+        // A location named in an unrelated input error is not a capacity
+        // signal.
+        assert!(!is_location_unavailable(&api(
+            422,
+            "invalid location 'xyz1'"
+        )));
+        assert!(!is_location_unavailable(&api(413, "too large")));
+        assert!(!is_location_unavailable(&CloudError::Other(
+            "error during placement".to_string()
+        )));
+    }
 
     fn test_creds() -> DeliveryS3Credentials {
         DeliveryS3Credentials {
@@ -457,6 +588,53 @@ mod tests {
         let out = snapshot_cloud_init("https://cdn.example.com/bin", &creds, "tok-xyz");
         assert!(out.contains("      DELIVERY_S3_BUCKET=test-bucket"));
         assert!(out.contains("      DELIVERY_AUTH_TOKEN=tok-xyz"));
+    }
+
+    /// The `S3_LOG=` line of a cloud-init script.
+    fn s3_log_line(cloud_init: &str) -> String {
+        cloud_init
+            .lines()
+            .find(|l| l.trim_start().starts_with("S3_LOG="))
+            .expect("log-uploader S3_LOG line")
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn delivery_log_key_is_name_plus_16_hex_tag() {
+        let key = delivery_log_s3_key("rs-delivery-evt42", "tok");
+        let tag = delivery_log_tag("tok");
+        assert_eq!(key, format!("delivery-logs/rs-delivery-evt42-{tag}.log"));
+        assert_eq!(tag.len(), 16);
+        assert!(tag.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(tag, delivery_log_tag("tok2"));
+        // Pinned: a host upgrade must keep reading the key an already-running
+        // guest writes.
+        assert_eq!(tag, "e5a1e4cb41786fa1");
+        let line = s3_log_line(&snapshot_cloud_init("https://b", &test_creds(), "tok"));
+        assert_eq!(
+            line,
+            format!("S3_LOG=\"s3://$DELIVERY_S3_BUCKET/delivery-logs/$HN-{tag}.log\"")
+        );
+    }
+
+    #[test]
+    fn log_uploader_key_is_unique_per_instance_of_one_event() {
+        // #449: two instances of one event share the hostname
+        // rs-delivery-evt{id}. A hostname-only key let the reap of the old
+        // instance delete the new VPS's log. The key must differ per instance
+        // (per auth token) on both cloud-init paths, and never carry the token.
+        let creds = test_creds();
+        for render in [snapshot_cloud_init, bootstrap_cloud_init] {
+            let a = s3_log_line(&render("https://b", &creds, "token-old-instance"));
+            let b = s3_log_line(&render("https://b", &creds, "token-new-instance"));
+            assert_ne!(a, b, "two instances upload to the same S3 log key");
+            assert!(a.contains("delivery-logs/$HN-"), "{a}");
+            assert!(
+                !a.contains("token-old-instance"),
+                "auth token leaked into the key: {a}"
+            );
+        }
     }
 
     #[test]

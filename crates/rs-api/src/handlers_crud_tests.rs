@@ -45,6 +45,7 @@ fn create_req(alias: &str, service_type: &str) -> Json<CreateEndpointRequest> {
         service_type: service_type.to_string(),
         stream_key: "key-1".to_string(),
         is_fast: None,
+        rtmp_url: None,
     })
 }
 
@@ -65,6 +66,7 @@ fn update_req() -> UpdateEndpointRequest {
         stream_key: None,
         enabled: None,
         is_fast: None,
+        rtmp_url: None,
     }
 }
 
@@ -206,6 +208,7 @@ async fn update_endpoint_validates_then_persists() {
         stream_key: Some("key-2".into()),
         enabled: Some(false),
         is_fast: Some(true),
+        rtmp_url: None,
     };
     assert_eq!(upd(req).await, Ok(StatusCode::OK));
     let ep = db::get_endpoint_config(&state.pool, id)
@@ -275,6 +278,7 @@ async fn endpoint_read_routes_never_return_the_stored_stream_key() {
             service_type: "FB".into(),
             stream_key: stored_key.into(),
             is_fast: None,
+            rtmp_url: None,
         }),
     )
     .await

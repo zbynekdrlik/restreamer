@@ -47,6 +47,22 @@ impl DeliveryOrchestrator {
             }
         };
 
+        // #449: capture the VPS log (HTTP, else the S3 copy, else a loud
+        // delivery_log_lost row) BEFORE the VPS goes. The S3 key carries a
+        // per-instance tag, so the next VPS of the same event never overwrites
+        // this log, and this reap never deletes the next VPS's log.
+        // Cost: on the stale-row start path the instance is usually failed and
+        // unreachable, so the HTTP fetch waits up to ~10 s before the S3 read
+        // (up to 15 s per GET), which is the real source of the log there.
+        let captured = crate::delivery_log_capture::capture_delivery_log_before_delete(
+            self.config(),
+            self.audit_tx(),
+            self.pool(),
+            &instance,
+            self.log_capture_env(),
+        )
+        .await;
+
         let reason = match self.hetzner().delete_server(instance.hetzner_id).await {
             Ok(()) => {
                 info!(
@@ -69,6 +85,9 @@ impl DeliveryOrchestrator {
         {
             error!(instance_id, "Failed to mark orphaned instance deleted: {e}");
         }
+
+        // Reap the per-VPS S3 log object (#307) only now, after the capture.
+        crate::delivery_log_capture::cleanup_delivery_log_s3(self.config(), captured).await;
 
         if let Some(tx) = self.audit_tx() {
             rs_core::audit::record(

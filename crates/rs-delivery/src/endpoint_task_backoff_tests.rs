@@ -116,6 +116,7 @@ fn backoff_test_ep_cfg() -> EndpointConfig {
         start_chunk_id: None,
         pusher: PusherKind::Ffmpeg,
         youtube_backup_ingest: false,
+        rtmp_url: String::new(),
     }
 }
 

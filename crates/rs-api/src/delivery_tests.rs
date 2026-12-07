@@ -41,6 +41,34 @@ async fn orchestrator_some_with_token() {
     assert!(DeliveryOrchestrator::new(pool, config).is_some());
 }
 
+/// A stopped delivery forgets its event's cached endpoint configs, and only
+/// that event's.
+#[tokio::test]
+async fn forget_endpoint_fast_cache_drops_only_that_event() {
+    let pool = db::create_memory_pool().await.unwrap();
+    let mut config = Config::for_testing();
+    config.hetzner.api_token = "test-token".to_string();
+    let orch = DeliveryOrchestrator::new(pool, config).unwrap();
+    {
+        let mut cache = orch.endpoint_fast_cache_lock().await;
+        for event_id in [1, 2] {
+            cache.insert(event_id, [("yt".to_string(), true)].into());
+        }
+    }
+
+    orch.forget_endpoint_fast_cache(1).await;
+
+    let cache = orch.endpoint_fast_cache_lock().await;
+    assert!(
+        !cache.contains_key(&1),
+        "the stopped event's configs stayed"
+    );
+    assert!(
+        cache.contains_key(&2),
+        "another event's configs were dropped"
+    );
+}
+
 #[tokio::test]
 async fn stop_delivery_noop_when_no_instance() {
     let pool = db::create_memory_pool().await.unwrap();
@@ -271,6 +299,8 @@ fn pick_last_error_line_inline_returns_none_when_only_progress() {
 
 struct MockWiper {
     captured_prefix: std::sync::Mutex<Option<String>>,
+    /// Cutoffs the wipe passed to delete and count (#442).
+    captured_cutoffs: std::sync::Mutex<Vec<chrono::DateTime<chrono::Utc>>>,
     result: Result<u64, String>,
     /// Objects reported as REMAINING under the prefix after the delete (#285
     /// post-wipe verify). Default 0 = the delete emptied the prefix.
@@ -281,6 +311,7 @@ impl MockWiper {
     fn ok(count: u64) -> Self {
         Self {
             captured_prefix: std::sync::Mutex::new(None),
+            captured_cutoffs: std::sync::Mutex::new(Vec::new()),
             result: Ok(count),
             remaining: Ok(0),
         }
@@ -288,6 +319,7 @@ impl MockWiper {
     fn err(msg: &str) -> Self {
         Self {
             captured_prefix: std::sync::Mutex::new(None),
+            captured_cutoffs: std::sync::Mutex::new(Vec::new()),
             result: Err(msg.to_string()),
             remaining: Ok(0),
         }
@@ -305,11 +337,21 @@ impl MockWiper {
 
 #[async_trait::async_trait]
 impl crate::delivery::EventChunkWiper for MockWiper {
-    async fn delete_event_chunks(&self, event_prefix: &str) -> Result<u64, String> {
+    async fn delete_event_chunks(
+        &self,
+        event_prefix: &str,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, String> {
         *self.captured_prefix.lock().unwrap() = Some(event_prefix.to_string());
+        self.captured_cutoffs.lock().unwrap().push(cutoff);
         self.result.clone()
     }
-    async fn count_event_chunks(&self, _event_prefix: &str) -> Result<u64, String> {
+    async fn count_event_chunks(
+        &self,
+        _event_prefix: &str,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, String> {
+        self.captured_cutoffs.lock().unwrap().push(cutoff);
         self.remaining.clone()
     }
 }
@@ -408,4 +450,32 @@ async fn wipe_ok_when_prefix_clean_after_delete() {
     let mock = MockWiper::ok(7); // remaining defaults to 0 (clean)
     let res = wipe_event_s3_chunks_with(&pool, &Config::default(), event_id, &mock).await;
     assert_eq!(res, Ok(7));
+}
+
+// --- #442: one cutoff, taken when the wipe starts, for delete AND count ---
+//
+// On 2.12.2026 a 22 s wipe let a live chunk of the starting session land, and
+// the post-wipe count refused the start. The wipe must hand the S3 side ONE
+// cutoff taken before the delete, so both calls ignore the starting session.
+#[tokio::test]
+async fn wipe_passes_one_cutoff_taken_at_wipe_start_to_delete_and_count() {
+    use crate::delivery::wipe_event_s3_chunks_with;
+    let pool = db::create_memory_pool().await.unwrap();
+    db::run_migrations(&pool).await.unwrap();
+    let event_id = db::upsert_streaming_event(&pool, "evt-cutoff")
+        .await
+        .unwrap();
+    let before = chrono::Utc::now();
+    let mock = MockWiper::ok(3);
+    let res = wipe_event_s3_chunks_with(&pool, &Config::default(), event_id, &mock).await;
+    let after = chrono::Utc::now();
+    assert_eq!(res, Ok(3));
+    let cutoffs = mock.captured_cutoffs.lock().unwrap().clone();
+    assert_eq!(cutoffs.len(), 2, "delete and count each get the cutoff");
+    assert_eq!(cutoffs[0], cutoffs[1], "delete and count share one cutoff");
+    assert!(
+        cutoffs[0] >= before && cutoffs[0] <= after,
+        "cutoff must be the wipe start time, got {} (window {before}..{after})",
+        cutoffs[0]
+    );
 }

@@ -63,6 +63,17 @@ impl ObsState {
         self.stopped_at = None;
     }
 
+    /// OBS says for sure that the operator stopped its stream output (#446):
+    /// the last `outputState` is STOPPED reached through STOPPING (#408
+    /// `stopped_deliberately`). STOPPED straight from RECONNECTING/STARTED is
+    /// an outage, and the connect-time status cannot tell a given-up
+    /// reconnect from a stop, so neither counts.
+    pub fn stream_output_stopped(&self) -> bool {
+        self.connected
+            && self.stopped_deliberately
+            && self.output_state.as_deref() == Some(OUTPUT_STOPPED)
+    }
+
     /// Record the verdict for the new stream-output state at `now`: the
     /// stop instant is kept while the verdict holds and dropped with it.
     pub(crate) fn set_output_state(&mut self, output_state: Option<&str>, now: std::time::Instant) {
@@ -910,3 +921,7 @@ mod tests {
         assert!(state.read().await.recording);
     }
 }
+
+#[cfg(test)]
+#[path = "obs_output_stopped_tests.rs"]
+mod output_stopped_tests;

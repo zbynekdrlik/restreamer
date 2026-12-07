@@ -67,6 +67,8 @@ const SECRET_MARKERS: &[&str] = &[
 /// - `api.tls_cert` — also a path (`cert.pem`). It matches no marker today, so
 ///   the exemption is inert; it is listed so the cert/key pair stays together
 ///   and a future `cert`/`pem` marker cannot silently mask a path.
+/// - `api.acme.token_file` — the *path* of the Cloudflare token file (#448);
+///   the token itself is read from that file at runtime, never stored here.
 /// - `av_gate.oauth_file` / `av_gate.api_token_file` — file *paths* (#357).
 ///   The secrets live IN those files, never in the config, so the paths are
 ///   safe to show. If either ever holds the secret inline, delete it here.
@@ -75,6 +77,7 @@ const READABLE_PATHS: &[&str] = &[
     "hetzner.extra_ssh_key_names",
     "api.tls_cert",
     "api.tls_key",
+    "api.acme.token_file",
     "av_gate.oauth_file",
     "av_gate.api_token_file",
 ];
@@ -523,6 +526,13 @@ mod tests {
         ("api.access.aud", false),
         ("api.access.mode", false),
         ("api.access.team_domain", false),
+        ("api.acme.cert_dir", false),
+        ("api.acme.directory", false),
+        ("api.acme.email", false),
+        ("api.acme.enabled", false),
+        ("api.acme.hostname", false),
+        ("api.acme.propagation_s", false),
+        ("api.acme.token_file", false),
         ("api.bind", false),
         ("api.https_domain", false),
         ("api.https_port", false),
@@ -540,6 +550,7 @@ mod tests {
         ("client_uuid", false),
         ("delivery.delivery_delay_secs", false),
         ("delivery.long_stream_warn_secs", false),
+        ("delivery.source_end_auto_stop_secs", false),
         ("delivery.orphan_delete_grace_secs", false),
         ("delivery.orphan_detect_grace_secs", false),
         ("delivery.orphan_sweep_interval_secs", false),
@@ -551,6 +562,7 @@ mod tests {
         ("hetzner.api_token", true),
         ("hetzner.server_type_override", false),
         ("hetzner.extra_ssh_key_names", false),
+        ("hetzner.fallback_locations", false),
         ("hetzner.location", false),
         ("hetzner.snapshot_label", false),
         ("hetzner.ssh_key_name", false),
@@ -652,6 +664,8 @@ mod tests {
         config.notifications.discord_channel_id = "123".into();
         config.obs.ws_password = "fake-g".into();
         config.api.https_domain = Some("example.test".into());
+        config.api.acme.hostname = Some("box.example.test".into());
+        config.api.acme.email = Some("ops@example.test".into());
 
         let plain = serde_json::to_value(&config).unwrap();
         let mut masked = plain.clone();

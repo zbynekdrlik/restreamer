@@ -171,3 +171,16 @@ job that runs it. If that job has no such output, the WHOLE workflow template fa
 load ("Error reading JToken from JsonReader", #367 run 37402222975). Split the literal
 so Actions never sees the opening `${{`, e.g. in Python `"$" "{{ ... }}"` (adjacent
 literals join).
+
+## Never seed a lane's target dir with `cp -al` from the main checkout's `target/`
+
+A hardlinked copy shares inodes with the main `target/`. rustc rewrites some
+artifacts in place, so a lane building OLDER sources overwrites the main
+checkout's compiled crate under the same fingerprint. The main checkout then
+runs a stale build without recompiling. Observed 6.12.2026 (#441): after four
+lanes, `cargo test --workspace` on dev failed
+`an_unsupported_location_for_the_server_type_moves_to_the_next` with an error
+message from before 313f0b19, while `-p rs-api` passed. `cargo clean -p rs-cloud -p rs-api` fixed it.
+Seed a lane with `cp -a` (a real copy) or `CARGO_TARGET_DIR=<lane>/target`
+from cold, never `cp -al`. If a local result contradicts the source, run
+`cargo clean -p <crate>` before you debug the code.

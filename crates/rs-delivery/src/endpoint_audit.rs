@@ -192,6 +192,25 @@ pub fn emit_unknown_service_type(
     );
 }
 
+/// #444: a CUSTOM_RTMP endpoint refused to start because its server URL is
+/// missing or malformed. Same action as the unknown-service-type refusal
+/// (the host mirrors it into `audit_log`), with `phase: "rtmp_url"`. The URL
+/// is not copied into the row: only the rule that failed.
+pub fn emit_invalid_rtmp_url(audit_ring: &Option<Arc<AuditRing>>, alias: &str, error: &str) {
+    let Some(ring) = audit_ring else { return };
+    ring.push(
+        Severity::Error,
+        Source::Vps,
+        Some(alias.to_string()),
+        Action::EndpointFfmpegRestartFailed,
+        serde_json::json!({
+            "phase": "rtmp_url",
+            "service_type": rs_core::custom_rtmp::CUSTOM_RTMP_SERVICE_TYPE,
+            "error": error,
+        }),
+    );
+}
+
 /// Audit row emitted when the VPS rs-delivery cannot fetch a chunk from S3
 /// (Hetzner 503/504, network blip, etc.). Issue #173 — operator could
 /// previously not distinguish "all endpoints stuck because of upstream S3
@@ -317,6 +336,44 @@ pub fn emit_rtmp_push_died(
     );
 }
 
+/// #449: the chunk a push died on, for the death rows. `chunk_id` is `None`
+/// for a rescue / warmup clip segment; `wire_span` is what the dead push
+/// already put on the wire (`Pushable::attempt_wire_span`), `None` when it
+/// sent no media. Both land in the detail as `chunk_id` / `first_ts` /
+/// `last_ts` (null when unknown), the same names as the #424 `chunk_push`
+/// log line, so several endpoints' deaths line up by chunk. `peer_addr` is
+/// the ingest IP:port the dead session dialled (`Pushable::peer_addr`),
+/// `None` when it never dialled: several channels dying on one ingest IP
+/// point at YouTube, on several at the route.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeathChunk {
+    pub chunk_id: Option<i64>,
+    pub wire_span: Option<rs_rtmp_push::WireSpan>,
+    pub peer_addr: Option<std::net::SocketAddr>,
+}
+
+impl DeathChunk {
+    /// Add `chunk_id` / `first_ts` / `last_ts` to a death row's detail.
+    pub fn insert_into(&self, detail: &mut serde_json::Value) {
+        let Some(obj) = detail.as_object_mut() else {
+            return;
+        };
+        obj.insert("chunk_id".into(), serde_json::json!(self.chunk_id));
+        obj.insert(
+            "first_ts".into(),
+            serde_json::json!(self.wire_span.map(|s| s.first_ts_ms)),
+        );
+        obj.insert(
+            "last_ts".into(),
+            serde_json::json!(self.wire_span.map(|s| s.last_ts_ms)),
+        );
+        obj.insert(
+            "peer_addr".into(),
+            serde_json::json!(self.peer_addr.map(|a| a.to_string())),
+        );
+    }
+}
+
 /// Detailed variant of `emit_rtmp_push_died` that merges
 /// `RtmpPushTelemetry` + close-buffer + pipeline depth into the audit
 /// detail JSON. Phase 1 telemetry -- see spec section 5.3 and issue #176.
@@ -330,9 +387,11 @@ pub fn emit_rtmp_push_died_detailed(
     telemetry: &crate::rtmp_push_telemetry::RtmpPushTelemetry,
     close_first_bytes: &[u8],
     chunks_buffered_in_pipeline: u32,
+    chunk: DeathChunk,
 ) {
     let Some(ring) = audit_ring else { return };
     let mut detail = telemetry.snapshot(close_first_bytes);
+    chunk.insert_into(&mut detail);
     if let Some(obj) = detail.as_object_mut() {
         obj.insert("backend".into(), serde_json::json!("rust_rtmp_push"));
         obj.insert("error".into(), serde_json::json!(error_display));
@@ -491,6 +550,7 @@ mod tests {
             &tel,
             &close_buf,
             0, // chunks_buffered_in_pipeline
+            DeathChunk::default(),
         );
 
         let (rows, _) = ring.since(0i64);

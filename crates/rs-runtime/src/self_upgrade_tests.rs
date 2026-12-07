@@ -481,6 +481,65 @@ fn the_deb_ships_and_enables_the_upgrade_timer() {
     );
 }
 
+/// #448: the GUI (a systemd --user service, no capabilities) binds :443 for
+/// the dashboard's own HTTPS because the .deb lowers the unprivileged port
+/// floor to 443, and postinst applies it at once.
+#[test]
+fn the_deb_lets_the_user_service_bind_443() {
+    let sysctl = linux_file("60-restreamer-https.conf");
+    assert!(
+        sysctl
+            .lines()
+            .any(|l| l.trim() == "net.ipv4.ip_unprivileged_port_start=443"),
+        "{sysctl}"
+    );
+    let postinst = linux_file("postinst");
+    assert!(postinst.contains("sysctl -q -p \"$HTTPS_SYSCTL\""));
+    assert!(postinst.contains("HTTPS_SYSCTL=/usr/lib/sysctl.d/60-restreamer-https.conf"));
+    let conf: Value =
+        serde_json::from_str(include_str!("../../../src-tauri/tauri.linux.conf.json"))
+            .expect("tauri.linux.conf.json parses");
+    assert_eq!(
+        conf.pointer("/bundle/linux/deb/files/~1usr~1lib~1sysctl.d~160-restreamer-https.conf")
+            .and_then(Value::as_str),
+        Some("linux/60-restreamer-https.conf")
+    );
+    // No file capability: it would make the GUI a secure-exec process.
+    assert!(!postinst.contains("setcap"));
+    // Removing (or purging) the package puts the kernel default back; an
+    // upgrade does not (postrm then gets `upgrade`).
+    assert_eq!(
+        conf.pointer("/bundle/linux/deb/postRemoveScript")
+            .and_then(Value::as_str),
+        Some("linux/postrm")
+    );
+    let postrm = linux_file("postrm");
+    assert!(postrm.starts_with("#!/bin/sh\n"), "{postrm}");
+    assert!(postrm.contains("set -eu"), "{postrm}");
+    assert!(
+        postrm.lines().any(|l| l.trim() == "remove|purge)"),
+        "{postrm}"
+    );
+    assert!(
+        postrm.contains("sysctl -q -w net.ipv4.ip_unprivileged_port_start=1024"),
+        "{postrm}"
+    );
+    // Under `set -e` a failing sysctl must never fail the package removal.
+    assert!(
+        postrm
+            .lines()
+            .filter(|l| l.contains("sysctl -q -w"))
+            .all(|l| l.trim_end().ends_with("|| true")),
+        "{postrm}"
+    );
+    assert!(
+        !postrm.lines().any(|l| l.trim().contains("upgrade")
+            && l.trim().ends_with(')')
+            && !l.trim_start().starts_with('#')),
+        "{postrm}"
+    );
+}
+
 /// The journal line of a restart onto a package that was already installed
 /// (a hand `dpkg -i` replaced the running binary) named the latest RELEASE
 /// as an upgrade: "upgraded to 0.29.52 (already installed)" on stream-pp,

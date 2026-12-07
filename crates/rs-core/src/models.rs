@@ -141,6 +141,12 @@ pub struct EndpointConfig {
     /// `#[serde(default)]` keeps existing config.json files parsing.
     #[serde(default)]
     pub youtube_oauth_id: Option<i64>,
+    /// #444: the server URL of a `CUSTOM_RTMP` endpoint (e.g.
+    /// `rtmp://fr.castr.io/static`); the pusher dials `<rtmp_url>/<key>`.
+    /// Empty for every other service type. Not a credential (the key stays
+    /// in `stream_key`, which the read routes mask).
+    #[serde(default)]
+    pub rtmp_url: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -486,6 +492,39 @@ pub struct ServiceStatus {
     /// false-alarms.
     #[serde(default)]
     pub long_stream_warning: bool,
+    /// #448: the dashboard's own HTTPS certificate (ACME). `None` while
+    /// `api.acme.enabled` is false.
+    #[serde(default)]
+    pub tls: Option<TlsStatus>,
+}
+
+/// The state of the dashboard's ACME certificate and its HTTPS listener
+/// (#448). Times are Unix seconds. Never carries the token or the key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsStatus {
+    /// The certificate's name (`api.acme.hostname`).
+    pub domain: String,
+    /// The HTTPS port.
+    pub port: u16,
+    /// Whether the HTTPS listener serves a certificate right now.
+    pub serving: bool,
+    /// Why the feature is off or the listener is down (token file missing,
+    /// port not bindable, no hostname). `None` when it works.
+    pub problem: Option<String>,
+    /// The served certificate's names.
+    pub cert_names: Vec<String>,
+    /// The served certificate's end of validity.
+    pub not_after: Option<i64>,
+    /// Whole days left on the served certificate.
+    pub days_left: Option<i64>,
+    /// The last renewal attempt (start time).
+    pub last_attempt: Option<i64>,
+    /// `"ok"` or `"error: <reason>"` of the last attempt.
+    pub last_result: Option<String>,
+    /// When a certificate was last obtained.
+    pub last_success: Option<i64>,
+    /// Failed attempts in a row.
+    pub failures: u32,
 }
 
 fn default_true() -> bool {

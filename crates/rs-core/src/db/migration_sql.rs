@@ -204,3 +204,49 @@ CREATE INDEX IF NOT EXISTS idx_av_gate_sessions_created
 CREATE INDEX IF NOT EXISTS idx_av_gate_sessions_state
     ON av_gate_sessions(state);
 "#;
+
+/// V31 (#444): rebuild `endpoint_configs` so its `service_type` CHECK accepts
+/// `CUSTOM_RTMP` (SQLite cannot alter a CHECK in place). The new DDL is the
+/// V30 shape (V2 columns + V22 `pusher` + V26 `youtube_oauth_id`) plus the V31
+/// `rtmp_url` column, with `YT_HLS` dropped from the CHECK (V21 deleted every
+/// YT_HLS row). FK enforcement stays ON inside the migration transaction, so
+/// the `DROP TABLE` cascades the `event_endpoints` / `template_endpoints`
+/// links: they are copied aside first and restored after the rename. Run by
+/// `migrate_v31` only when the CHECK does not list `'CUSTOM_RTMP'` yet.
+pub(crate) const MIGRATION_V31_REBUILD_SQL: &str = r#"
+DROP TABLE IF EXISTS endpoint_configs_v31;
+DROP TABLE IF EXISTS event_endpoints_v31_keep;
+DROP TABLE IF EXISTS template_endpoints_v31_keep;
+CREATE TABLE event_endpoints_v31_keep AS SELECT event_id, endpoint_id FROM event_endpoints;
+CREATE TABLE template_endpoints_v31_keep AS SELECT template_id, endpoint_id FROM template_endpoints;
+CREATE TABLE endpoint_configs_v31 (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    alias            TEXT NOT NULL UNIQUE,
+    service_type     TEXT NOT NULL CHECK(service_type IN ('FB','YT_RTMP','VIMEO','INSTAGRAM','TEST_FILE','CUSTOM_RTMP')),
+    stream_key       TEXT NOT NULL DEFAULT '',
+    enabled          INTEGER NOT NULL DEFAULT 1,
+    position_last    INTEGER NOT NULL DEFAULT 0,
+    delivered_bytes  INTEGER NOT NULL DEFAULT 0,
+    is_fast          INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at       TEXT NOT NULL DEFAULT (datetime('now')),
+    pusher           TEXT NOT NULL DEFAULT 'ffmpeg',
+    youtube_oauth_id INTEGER REFERENCES youtube_oauth(id),
+    rtmp_url         TEXT NOT NULL DEFAULT ''
+);
+INSERT INTO endpoint_configs_v31
+    (id, alias, service_type, stream_key, enabled, position_last, delivered_bytes,
+     is_fast, created_at, updated_at, pusher, youtube_oauth_id, rtmp_url)
+SELECT
+    id, alias, service_type, stream_key, enabled, position_last, delivered_bytes,
+    is_fast, created_at, updated_at, pusher, youtube_oauth_id, rtmp_url
+FROM endpoint_configs;
+DROP TABLE endpoint_configs;
+ALTER TABLE endpoint_configs_v31 RENAME TO endpoint_configs;
+INSERT OR IGNORE INTO event_endpoints (event_id, endpoint_id)
+    SELECT event_id, endpoint_id FROM event_endpoints_v31_keep;
+INSERT OR IGNORE INTO template_endpoints (template_id, endpoint_id)
+    SELECT template_id, endpoint_id FROM template_endpoints_v31_keep;
+DROP TABLE event_endpoints_v31_keep;
+DROP TABLE template_endpoints_v31_keep
+"#;
