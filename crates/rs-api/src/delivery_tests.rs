@@ -41,6 +41,34 @@ async fn orchestrator_some_with_token() {
     assert!(DeliveryOrchestrator::new(pool, config).is_some());
 }
 
+/// A stopped delivery forgets its event's cached endpoint configs, and only
+/// that event's.
+#[tokio::test]
+async fn forget_endpoint_fast_cache_drops_only_that_event() {
+    let pool = db::create_memory_pool().await.unwrap();
+    let mut config = Config::for_testing();
+    config.hetzner.api_token = "test-token".to_string();
+    let orch = DeliveryOrchestrator::new(pool, config).unwrap();
+    {
+        let mut cache = orch.endpoint_fast_cache_lock().await;
+        for event_id in [1, 2] {
+            cache.insert(event_id, [("yt".to_string(), true)].into());
+        }
+    }
+
+    orch.forget_endpoint_fast_cache(1).await;
+
+    let cache = orch.endpoint_fast_cache_lock().await;
+    assert!(
+        !cache.contains_key(&1),
+        "the stopped event's configs stayed"
+    );
+    assert!(
+        cache.contains_key(&2),
+        "another event's configs were dropped"
+    );
+}
+
 #[tokio::test]
 async fn stop_delivery_noop_when_no_instance() {
     let pool = db::create_memory_pool().await.unwrap();

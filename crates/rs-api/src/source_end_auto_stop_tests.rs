@@ -589,3 +589,6 @@ mod boot;
 
 #[path = "source_end_column_tests.rs"]
 mod column;
+
+#[path = "source_end_settle_tests.rs"]
+mod settle;

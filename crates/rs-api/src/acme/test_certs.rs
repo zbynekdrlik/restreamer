@@ -89,15 +89,26 @@ pub async fn connect(
     .with_root_certificates(roots)
     .with_no_client_auth();
     config.enable_sni = sni;
-    let tcp = tokio::net::TcpStream::connect(addr)
-        .await
-        .map_err(|e| e.to_string())?;
     let server = rustls::pki_types::ServerName::try_from(name.to_string()).unwrap();
-    tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
-        .connect(server, tcp)
+    // Bounded: a listener that is bound but never serves (the socket listens,
+    // nobody accepts) would hold the handshake forever. A mutant that skips
+    // the server start must fail the test, not time the mutation run out.
+    let connect = async {
+        let tcp = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| e.to_string())?;
+        tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+            .connect(server, tcp)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    tokio::time::timeout(HANDSHAKE_BOUND, connect)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|_| format!("no TLS handshake with {addr} within {HANDSHAKE_BOUND:?}"))?
 }
+
+/// How long [`connect`] waits for the TCP connect plus the TLS handshake.
+pub const HANDSHAKE_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A handshake with `addr` for `name` trusting only `ca_pem`: what the
 /// served certificate covers and until when, or why the handshake failed.
@@ -147,7 +158,8 @@ pub async fn https_get_with(
         .await
         .map_err(|e| e.to_string())?;
     let mut response = Vec::new();
-    let _ = stream.read_to_end(&mut response).await;
+    // `Connection: close`: the server ends the stream; bounded all the same.
+    let _ = tokio::time::timeout(HANDSHAKE_BOUND, stream.read_to_end(&mut response)).await;
     let text = String::from_utf8_lossy(&response).to_string();
     let status = text.lines().next().unwrap_or("").to_string();
     let body = text

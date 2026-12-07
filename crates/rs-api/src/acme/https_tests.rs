@@ -171,3 +171,22 @@ async fn the_access_gate_applies_through_the_tls_listener() {
     https.stop(Duration::from_millis(10));
     assert!(https.stopped(Duration::from_secs(5)).await);
 }
+
+/// `stopped` reports a server that is still running as not ended (the
+/// shutdown waits on it), keeps the task, and reports it ended once the stop
+/// let it go.
+#[tokio::test]
+async fn a_running_server_is_not_reported_stopped_until_it_ends() {
+    let ca = TestCa::new();
+    let https = Https::bind("127.0.0.1:0".parse().unwrap(), app()).unwrap();
+    https.set_cert(&ca.pem(NAME, 60)).unwrap();
+
+    assert!(
+        !https.stopped(Duration::from_millis(50)).await,
+        "a server that was never stopped was reported ended"
+    );
+    // The task is kept: it still serves, and a later wait sees it end.
+    assert!(handshake(https.addr(), NAME, &ca.pem).await.is_ok());
+    https.stop(Duration::from_millis(10));
+    assert!(https.stopped(Duration::from_secs(5)).await);
+}

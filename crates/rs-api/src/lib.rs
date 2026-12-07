@@ -261,7 +261,7 @@ pub async fn serve(
     let _https = acme::start(&state.config.api, &config_dir, app.clone(), &state.tls);
 
     // Spawn HTTPS listener if TLS enabled and cert/key files exist
-    if state.config.api.tls && !state.config.api.acme.enabled {
+    if static_tls_listener_wanted(&state.config.api) {
         let cert_path = resolve_tls_path(&state.config.api.tls_cert);
         let key_path = resolve_tls_path(&state.config.api.tls_key);
 
@@ -310,6 +310,13 @@ pub async fn serve(
     });
 
     Ok((local_addr, handle))
+}
+
+/// Whether the static-file HTTPS listener (`api.tls` + cert/key files) is
+/// started: only when TLS is on and the ACME listener (#448) does not
+/// replace it.
+fn static_tls_listener_wanted(api: &rs_core::config::ApiConfig) -> bool {
+    api.tls && !api.acme.enabled
 }
 
 /// Resolve a TLS file path. If relative, resolve relative to the config directory.
@@ -684,6 +691,27 @@ mod tls_tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::util::ServiceExt;
+
+    /// The static `api.tls` listener runs only with TLS on and ACME off: the
+    /// ACME listener replaces it (#448), and TLS off binds nothing.
+    #[test]
+    fn static_tls_listener_only_with_tls_on_and_acme_off() {
+        let api = |tls, enabled| {
+            let defaults = rs_core::config::ApiConfig::default();
+            rs_core::config::ApiConfig {
+                tls,
+                acme: rs_core::config::AcmeConfig {
+                    enabled,
+                    ..defaults.acme.clone()
+                },
+                ..defaults
+            }
+        };
+        assert!(static_tls_listener_wanted(&api(true, false)));
+        assert!(!static_tls_listener_wanted(&api(true, true)));
+        assert!(!static_tls_listener_wanted(&api(false, false)));
+        assert!(!static_tls_listener_wanted(&api(false, true)));
+    }
 
     #[tokio::test]
     async fn https_redirect_skips_when_forwarded_proto_https() {
