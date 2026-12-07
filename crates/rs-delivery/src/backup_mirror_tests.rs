@@ -40,6 +40,9 @@ struct Mock {
     attempt_span: Option<rs_rtmp_push::WireSpan>,
     /// #449: the ingest address the mock "dialled".
     peer: Option<std::net::SocketAddr>,
+    /// #449: the ingest address of a session that "connected" since the
+    /// last `take_connected_peer`.
+    connected: Option<std::net::SocketAddr>,
 }
 
 /// Set when the mock (and so its "session") is dropped.
@@ -102,6 +105,10 @@ impl Pushable for Mock {
 
     fn peer_addr(&self) -> Option<std::net::SocketAddr> {
         self.peer
+    }
+
+    fn take_connected_peer(&mut self) -> Option<std::net::SocketAddr> {
+        self.connected.take()
     }
 }
 
@@ -384,6 +391,11 @@ async fn finish_finishes_the_primary_and_stops_the_backup() {
 async fn the_tee_reports_the_primary_s_telemetry() {
     use rs_rtmp_push::{AvInvariantEvent, AvInvariantViolation};
     let ack = std::time::Instant::now();
+    let span = rs_rtmp_push::WireSpan {
+        first_ts_ms: 40,
+        last_ts_ms: 2030,
+    };
+    let peer: std::net::SocketAddr = "198.51.100.7:1935".parse().unwrap();
     let violation = AvInvariantEvent::Violated(AvInvariantViolation {
         a_rel_ms: 1,
         v_rel_ms: 2,
@@ -394,14 +406,28 @@ async fn the_tee_reports_the_primary_s_telemetry() {
         skew: -42,
         events: vec![violation],
         ack: Some(ack),
+        attempt_span: Some(span),
+        peer: Some(peer),
+        connected: Some(peer),
         ..Mock::default()
     };
+    let other: std::net::SocketAddr = "192.0.2.9:1935".parse().unwrap();
     let backup = Mock {
         reconnects: 99,
         skew: 99,
+        attempt_span: Some(rs_rtmp_push::WireSpan {
+            first_ts_ms: 99,
+            last_ts_ms: 99,
+        }),
+        peer: Some(other),
+        connected: Some(other),
         ..Mock::default()
     };
     let mut tee = tee_with(primary, backup, None);
+    assert_eq!(Pushable::attempt_wire_span(&tee), Some(span));
+    assert_eq!(Pushable::peer_addr(&tee), Some(peer));
+    assert_eq!(Pushable::take_connected_peer(&mut tee), Some(peer));
+    assert_eq!(Pushable::take_connected_peer(&mut tee), None, "taken once");
     assert_eq!(tee.reconnect_count(), 7);
     assert_eq!(tee.av_skew_ms(), -42);
     assert_eq!(tee.last_upstream_ack_at(), Some(ack));

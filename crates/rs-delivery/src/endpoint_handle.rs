@@ -242,6 +242,46 @@ mod tests {
         );
     }
 
+    struct NoS3;
+
+    #[async_trait::async_trait]
+    impl crate::disk_cache::S3Backend for NoS3 {
+        async fn fetch(
+            &self,
+            _chunk_id: i64,
+        ) -> Result<Option<crate::disk_cache::download_service::FetchedChunk>, String> {
+            Ok(None)
+        }
+    }
+
+    /// #445: `spawn` hands its start kind to the endpoint's buffer state,
+    /// which the warmup reads (`/api/endpoints/add` spawns a `MidRunAdd`).
+    #[tokio::test]
+    async fn spawn_records_the_start_kind_in_the_buffer_state() {
+        use crate::warmup_gate::StartKind;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            crate::disk_cache::DiskCache::new(
+                crate::disk_cache::DiskCacheConfig {
+                    cache_dir: tmp.path().to_path_buf(),
+                    eviction_interval_secs: 3600,
+                    ..Default::default()
+                },
+                Arc::new(NoS3),
+                "evt".to_string(),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        for kind in [StartKind::MidRunAdd, StartKind::EventStart] {
+            let cfg = EndpointHandle::stub_for_test(1).cfg;
+            let h = EndpointHandle::spawn(cfg, 1, 120_000, None, None, Arc::clone(&cache), kind);
+            assert_eq!(h.buffer_state.start_kind, kind);
+            h.stop().await;
+        }
+    }
+
     fn fast_stub() -> EndpointHandle {
         let mut cfg = EndpointHandle::stub_for_test(1).cfg;
         cfg.is_fast = true;

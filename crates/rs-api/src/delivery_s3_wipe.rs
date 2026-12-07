@@ -157,3 +157,7 @@ pub async fn wipe_event_s3_chunks_with(
 fn wipe_cutoff() -> DateTime<Utc> {
     Utc::now()
 }
+
+#[cfg(test)]
+#[path = "delivery_s3_wipe_tests.rs"]
+mod tests;
