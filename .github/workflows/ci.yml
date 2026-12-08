@@ -3317,7 +3317,7 @@ jobs:
       queue: max
       cancel-in-progress: false
     runs-on: [self-hosted, linux, stream-lan]
-    timeout-minutes: 157 # 42min typical + crash-exhaustion gate (#238/#318) up to ~18min + #408 deliberate-stop gate up to 12min + up to 60min #349 rig-lease wait + margin
+    timeout-minutes: 164 # 42min typical + crash-exhaustion gate (#238/#318) up to ~18min + #449 steady wait up to 7min + #408 deliberate-stop gate up to 12min + up to 60min #349 rig-lease wait + margin
     env:
       OBS_WS_HOST: "127.0.0.1"
       OBS_WS_PORT: "4455"
@@ -5878,7 +5878,8 @@ jobs:
       - name: "GATE: crash-exhaustion -> rescue on EVERY endpoint (#238/#280)"
         if: success()
         shell: pwsh
-        timeout-minutes: 25
+        # 25 + 7: the #449 steady-state wait before the kill (up to 420 s).
+        timeout-minutes: 32
         run: |
           # #238/#280: THE core church-stream guarantee. Kill Restreamer
           # mid-stream (source + uploads stop instantly), hold the host DOWN
@@ -5925,6 +5926,35 @@ jobs:
           $st = Invoke-RestMethod -Uri "$vpsBase/api/status" -Headers $vpsHeaders -TimeoutSec 10
           $aliases = @($st.endpoints | ForEach-Object { $_.alias })
           if ($aliases.Count -lt 1) { throw "no endpoints on VPS status" }
+
+          # #449: start from STEADY live delivery. The long-outage step before
+          # this one ends with the endpoints still `recovering` (cushion
+          # refilling, chunk_delay_secs at its 1.5x cap). Phase 1 below counts
+          # rescue OR recovering, so killing the host in that state passed
+          # Phase 1 five seconds after the kill with no exhaustion at all, and
+          # Phase 2 then counted live `normal` pushes as the rescue clip
+          # (main run 47946075161: a vacuous pass that left a 180 s cache and
+          # failed the #408 gate). Wait until every endpoint is back to a live
+          # mode first, so every rescue/recovering Phase 1 sees is caused by
+          # THIS kill.
+          $steadyDeadline = (Get-Date).AddSeconds(420)
+          $steady = $false
+          while ((Get-Date) -lt $steadyDeadline) {
+            $st = Invoke-RestMethod -Uri "$vpsBase/api/status" -Headers $vpsHeaders -TimeoutSec 10
+            $notLive = @($aliases | Where-Object {
+              $a = $_
+              $ep = $st.endpoints | Where-Object { $_.alias -eq $a } | Select-Object -First 1
+              ($null -eq $ep) -or -not ($ep.delivery_mode -eq "normal" -or $ep.delivery_mode -eq "refilling")
+            })
+            $modes = @($st.endpoints | ForEach-Object { "$($_.alias)=$($_.delivery_mode)" }) -join ", "
+            if ($notLive.Count -eq 0) { $steady = $true; Write-Host "steady before the kill: $modes"; break }
+            Write-Host "waiting for steady live delivery before the kill: $modes"
+            Start-Sleep -Seconds 10
+          }
+          if (-not $steady) {
+            throw "FAILED (#449): endpoints not back to live delivery 420 s after the previous outage step ($modes) -- the crash gate would pass vacuously"
+          }
+          $hostSt = Invoke-RestMethod -Uri "$base/api/v1/delivery/status?event_id=$eventId" -TimeoutSec 30
 
           # Exhaustion budget: the deepest cache window keeps non-fast
           # endpoints fed for ~chunk_delay_secs after the kill; add margin
