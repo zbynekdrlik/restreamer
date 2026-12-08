@@ -35,7 +35,12 @@ YouTube leg blocks the release. Contract: camera-box issue 1404, `measure=true` 
   camera-box's venue-network preflight (`NETCFG-RULES-FAIL`, e.g. a new VLAN on the SNV switches,
   0.29.66): the baseline lives on camera-box `main`, so a rerun fails the same way until camera-box
   re-captures it and releases. Ask camera-box, wait for "rig ready for measurement", then rerun
-  only the failed jobs of the main run (the tag follows on green).
+  only the failed jobs of the main run (the tag follows on green). It recurs (0.29.66, 0.29.69):
+  a baseline re-captured on camera-box `dev` does not help until their release reaches `main`.
+  Another is their disk preflight (`insufficient disk for a 300s run`, 0.29.69): dev1 filled by
+  another project's build, transient. Before any rerun, read the camera-box run's
+  `--log-failed` for the cause, so you know if it is transient (rerun once it clears) or waits
+  for their release.
 - **A red verdict** keeps the evidence, because the next delivery of E2E-Test wipes the S3 prefix:
   artifact `camera-box-red-chunks` (chunks + verdict, from the gate job) and
   `camera-box-red-delivery-log` (job `camera-box-red-evidence`, on the box).
