@@ -416,15 +416,17 @@ mod tests {
 
     #[tokio::test]
     async fn detect_returns_none_when_no_lag() {
-        // current=100, delay=60, no chunks exist beyond current+120.
+        // current=100 at the live edge (no chunk beyond it): no jump, for a
+        // delayed and for a fast endpoint. #454 dropped the probe-count
+        // assertion: it pinned the delayed ladder's first rung (current +
+        // 2 x delay), and a delayed endpoint no longer probes at all
+        // (delayed_endpoint_never_skips_content_even_far_behind_live).
         let f = MockFetcher {
             highest_existing: 100,
             probe_count: AtomicU32::new(0),
         };
-        let r = detect_lag_and_jump(&f, 100, 60, false).await;
-        assert_eq!(r, None);
-        // First probe at current+120=220 returns None → break immediately.
-        assert_eq!(f.probe_count.load(Ordering::SeqCst), 1);
+        assert_eq!(detect_lag_and_jump(&f, 100, 60, false).await, None);
+        assert_eq!(detect_lag_and_jump(&f, 100, 15, true).await, None);
     }
 
     #[tokio::test]
