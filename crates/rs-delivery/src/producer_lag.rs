@@ -428,16 +428,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detect_returns_max_minus_delay_when_chunks_far_ahead() {
-        // current=100, delay=60, chunks exist up to 5000.
-        // Ladder: 220, 340, 580, 1060, 2020, 3940, 7780, ...
-        // 7780 > 5000 → break. Last existing = 3940. Result = 3940-60 = 3880.
+    async fn delayed_endpoint_never_skips_content_even_far_behind_live() {
+        // #454 (owner ROZHODNUTE 8.12.2026, "2"): a delayed (main) output never
+        // skips content. After an outage longer than its cushion it plays every
+        // chunk at 1x and stays behind live for the rest of the event.
+        // REPLACES `detect_returns_max_minus_delay_when_chunks_far_ahead`, which
+        // asserted the old ladder jump (current 100 -> 3880 with the edge at
+        // 5000): a 1-2 min visible cut that still left the endpoint up to
+        // 2x delay behind live (2.12. concert, CI 8.12. chunk 864 -> 932).
         let f = MockFetcher {
             highest_existing: 5000,
             probe_count: AtomicU32::new(0),
         };
-        let r = detect_lag_and_jump(&f, 100, 60, false).await;
-        assert_eq!(r, Some(3880));
+        assert_eq!(detect_lag_and_jump(&f, 100, 60, false).await, None);
+        assert_eq!(
+            f.probe_count.load(Ordering::SeqCst),
+            0,
+            "a delayed endpoint has nothing to look for: no probe at all"
+        );
+    }
+
+    #[tokio::test]
+    async fn maybe_jump_never_moves_a_delayed_endpoint_across_many_intervals() {
+        // #454: ten whole probe intervals far behind live, the read pointer of a
+        // delayed endpoint never moves and nothing is reported as a skip.
+        let f = MockFetcher {
+            highest_existing: 1_000_000,
+            probe_count: AtomicU32::new(0),
+        };
+        let mut chunk_id = 100;
+        let mut iters = 0u32;
+        for _ in 0..(LAG_PROBE_INTERVAL_ITERS * 10) {
+            assert!(!maybe_jump(&f, &mut chunk_id, 60, &mut iters, "test", false).await);
+        }
+        assert_eq!(chunk_id, 100);
+        assert_eq!(f.probe_count.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -478,17 +503,18 @@ mod tests {
 
     #[tokio::test]
     async fn detect_respects_ladder_cap() {
-        // With infinite chunks ahead, ladder must stop at LAG_PROBE_LADDER_MAX
-        // probes regardless. current=0, delay=1, all chunks exist.
+        // With infinite chunks ahead, the (fast) ladder must stop at
+        // LAG_PROBE_FAST_LADDER_MAX probes regardless; with no miss there is no
+        // refine. current=0, all chunks exist. (#454: only fast endpoints probe.)
         let f = MockFetcher {
             highest_existing: i64::MAX,
             probe_count: AtomicU32::new(0),
         };
-        let _ = detect_lag_and_jump(&f, 0, 1, false).await;
+        let _ = detect_lag_and_jump(&f, 0, 1, true).await;
         assert_eq!(
             f.probe_count.load(Ordering::SeqCst),
-            LAG_PROBE_LADDER_MAX,
-            "ladder must cap at {LAG_PROBE_LADDER_MAX} probes"
+            LAG_PROBE_FAST_LADDER_MAX,
+            "ladder must cap at {LAG_PROBE_FAST_LADDER_MAX} probes"
         );
     }
 
@@ -746,11 +772,11 @@ mod tests {
         let mut iters = 0u32;
         // Call < LAG_PROBE_INTERVAL_ITERS times: no probe.
         for _ in 0..(LAG_PROBE_INTERVAL_ITERS - 1) {
-            assert!(!maybe_jump(&f, &mut chunk_id, 60, &mut iters, "test", false).await);
+            assert!(!maybe_jump(&f, &mut chunk_id, 60, &mut iters, "test", true).await);
         }
         assert_eq!(f.probe_count.load(Ordering::SeqCst), 0);
         // Hit the threshold: ladder runs.
-        let _ = maybe_jump(&f, &mut chunk_id, 60, &mut iters, "test", false).await;
+        let _ = maybe_jump(&f, &mut chunk_id, 60, &mut iters, "test", true).await;
         assert!(f.probe_count.load(Ordering::SeqCst) > 0);
         // Counter resets to 0 after firing.
         assert_eq!(iters, 0);
