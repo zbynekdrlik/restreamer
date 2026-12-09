@@ -41,6 +41,16 @@ YouTube leg blocks the release. Contract: camera-box issue 1404, `measure=true` 
   another project's build, transient. Before any rerun, read the camera-box run's
   `--log-failed` for the cause, so you know if it is transient (rerun once it clears) or waits
   for their release.
+- **A session-video red after a camera-box deploy is theirs, not ours.** camera-box's
+  session-video check needs the whole strih OBS session to be loss-free. A camera-box deploy or
+  camera restart inside that session reddens every later run until strih OBS restarts
+  (0.29.69, camera-box#1534). Before blaming our egress, read the VPS log of that run: on
+  stream.lan (Linux `stream-snv`, reach it via `mcp__fleet__Call machine=linux-stream-snv`) it
+  is in `~/.local/share/restreamer/restreamer.db`, table `delivery_logs` (`sqlite3 -readonly`,
+  strip ANSI with `sed -E 's/\x1b\[[0-9;]*m//g'` before grepping " WARN "). Clean
+  `rs_rtmp_push` "chunk done" lines (no reconnect, `reanchor=0`, small `av_skew_ms`) mean the
+  fault is not in our egress. Then ask camera-box for a fresh OBS session plus its 60 s
+  settle, and rerun only the failed jobs.
 - **A red verdict** keeps the evidence, because the next delivery of E2E-Test wipes the S3 prefix:
   artifact `camera-box-red-chunks` (chunks + verdict, from the gate job) and
   `camera-box-red-delivery-log` (job `camera-box-red-evidence`, on the box).
