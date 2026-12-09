@@ -5965,8 +5965,9 @@ jobs:
           # outage steps of this job it can sit FAR behind live (main run on
           # a51b809a: `e2e rtmp` at chunk 861 with the edge at 1070 = 418 s
           # of program to play at 1x before it exhausts). The host's
-          # chunk_delay_secs is capped at 1.5x the target and hides that, so
-          # read the real backlog of every endpoint from the host DB: the
+          # chunk_delay_secs hid that behind a 1.5x-target cap until 0.29.71
+          # and is only as fresh as its last poll, so read the real backlog
+          # of every endpoint from the host DB: the
           # uploaded chunks above the VPS read position, uncapped. Uploads
           # stop with the kill, so this backlog is exactly what each endpoint
           # still has to play.

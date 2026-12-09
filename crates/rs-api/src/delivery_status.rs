@@ -220,8 +220,11 @@ const DELAYED_ENDPOINT_DELAY_CAP_MULT: f64 = 1.5;
 ///
 /// - **Fast endpoints** (`delivery_delay_secs == 0`): a `target * 1.5` cap
 ///   would be `0`, which is wrong. Cap at `FAST_ENDPOINT_DELAY_CAP_SECS`.
-/// - **Delayed endpoints**: cap at `target_delay_secs * 1.5`, mirroring the
-///   global cap. A zero/garbage target falls back to the fast cap so the
+/// - **Delayed endpoints**: with a real read position (`current_chunk_id > 0`)
+///   the value is the real backlog and is shown uncapped (#454: a delayed
+///   endpoint never skips content, so it can sit minutes behind live). Only
+///   the position-0 ghost is capped at `target_delay_secs * 1.5`, mirroring
+///   the global cap. A zero/garbage target falls back to the fast cap so the
 ///   number can never blow up.
 pub(crate) fn cap_endpoint_delay_secs(
     raw: f64,
@@ -229,10 +232,13 @@ pub(crate) fn cap_endpoint_delay_secs(
     target_delay_secs: u64,
     current_chunk_id: i64,
 ) -> f64 {
-    let _ = current_chunk_id;
     let raw = raw.max(0.0);
     if is_fast || target_delay_secs == 0 {
         raw.min(FAST_ENDPOINT_DELAY_CAP_SECS)
+    } else if current_chunk_id > 0 {
+        // #454: a delayed endpoint never skips content, so with a real read
+        // position everything above it is its real backlog. Show all of it.
+        raw
     } else {
         raw.min(target_delay_secs as f64 * DELAYED_ENDPOINT_DELAY_CAP_MULT)
     }
