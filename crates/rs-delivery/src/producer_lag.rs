@@ -17,10 +17,12 @@
 //!   `LAG_PROBE_FAST_FIRST_RUNG`), and a binary refine pins the edge exactly.
 //!   Pre-#232 a fast endpoint had `delivery_delay_chunks == 0` and jumped to
 //!   the live edge itself; it now always trails by its ratcheted buffer.
-//! - **Delayed endpoints** (`delivery_delay_ms > 0`, main YT/FB): jump target
-//!   is `latest_known - delivery_delay_chunks`, holding a constant gap behind
-//!   live equal to the configured delay. Unchanged behavior — deliberately so:
-//!   correcting their drift would mean skipping content on the main outputs.
+//! - **Delayed endpoints** (`delivery_delay_ms > 0`, main YT/FB): NEVER jump
+//!   (#454, owner ROZHODNUTE 8.12.2026). After an outage longer than the
+//!   cushion they play every chunk at 1x and stay behind live for the rest of
+//!   the event; no content is skipped. Before #454 a ladder starting at
+//!   `2 * delay` cut 1-2 min of program once the lag reached 2x delay, and
+//!   still left the endpoint up to 2x delay behind live.
 //!
 //! RTMP push itself is always strictly 1× — this only moves the READ pointer
 //! (which chunk to fetch next); it never speeds up delivery.
@@ -42,10 +44,6 @@ use crate::endpoint_task::ChunkFetcher;
 /// delivery_delay budget. Tunable; tests assert exact-match behavior.
 pub(crate) const LAG_PROBE_INTERVAL_ITERS: u32 = 30;
 
-/// Max exponential-probe ladder steps: 12 = up to 4096× delivery_delay
-/// search window. Each rung is HEAD-only (no body download).
-const LAG_PROBE_LADDER_MAX: u32 = 12;
-
 /// First ladder rung (chunks ahead) for FAST endpoints (#294).
 ///
 /// Delayed endpoints start the ladder at `2 * delivery_delay_chunks`, which
@@ -64,18 +62,15 @@ const LAG_PROBE_FAST_FIRST_RUNG: i64 = 2;
 
 /// Ladder steps for FAST endpoints (#294).
 ///
-/// Reach is `first_rung * 2^(steps - 1)`. The delayed-endpoint ladder starts at
-/// `2 * delivery_delay_chunks`, so its reach SCALES with the configured delay;
-/// pinning the fast first rung to a small constant would otherwise shrink a
-/// ratcheted fast endpoint's reach dramatically (at a 32-chunk target, from
-/// 131072 chunks down to 4096). More steps restore it: `2 * 2^15` = 65536
+/// Reach is `first_rung * 2^(steps - 1)`. The first rung is a small constant,
+/// so the reach comes from the step count: `2 * 2^15` = 65536
 /// chunks ≈ 36 h at 2 s chunks — far beyond any real outage (the worst observed
 /// in prod was ~70 min ≈ 2100 chunks) while staying HEAD-only and running at
 /// most once per `LAG_PROBE_INTERVAL_ITERS` fetches.
 const LAG_PROBE_FAST_LADDER_MAX: u32 = 16;
 
 /// Safety cap on the binary-refine loop (see `pin_live_edge`). The bracket it
-/// narrows is at most `LAG_PROBE_LADDER_MAX` doublings wide, so it converges in
+/// narrows is at most `LAG_PROBE_FAST_LADDER_MAX` doublings wide, so it converges in
 /// well under this many probes; the cap only bounds a pathological fetcher.
 const LAG_REFINE_MAX_PROBES: u32 = 16;
 
@@ -111,17 +106,16 @@ async fn pin_live_edge<F: ChunkFetcher>(fetcher: &F, lo: i64, hi: i64) -> i64 {
 /// of `current`. Returns `Some(new_id)` to jump to, or `None` if no skip
 /// needed. Cost: O(log lag) probes when lag is large, 1 probe when not.
 ///
-/// `delivery_delay_chunks == 0` means "jump target = live edge" (fast
-/// endpoints). `> 0` means "jump target = live edge - delay" (delayed
-/// endpoints). Negative is nonsensical → `None`.
+/// Only FAST endpoints ever jump (#294): a small constant first rung so the
+/// ladder is always armed, plus a binary refine that pins the live edge
+/// exactly; the target is `live edge - delivery_delay_chunks` (the ratcheted
+/// target). A negative delay is nonsensical → `None`.
 ///
-/// `is_fast` selects the fast-endpoint behaviour (#294): a small constant first
-/// rung so the ladder is always armed, plus a binary refine that pins the live
-/// edge exactly. Delayed endpoints are deliberately left byte-for-byte
-/// unchanged — correcting their drift would mean SKIPPING content on the main
-/// YouTube/Facebook outputs (a visible jump-cut) to shave latency the operator
-/// has already chosen to buy. Skipping to stay near-live is the fast endpoint's
-/// whole documented purpose; it is not the delayed endpoints'.
+/// A delayed endpoint (`!is_fast` with a delay > 0, the main YouTube/Facebook
+/// outputs) always gets `None` without a probe (#454, owner ROZHODNUTE 8.12.2026): skipping
+/// would cut program content, so after an outage it stays behind live instead.
+/// Skipping to stay near-live is the fast endpoint's whole documented purpose;
+/// it is not the delayed endpoints'.
 ///
 /// ## Buffer invariant (#294 — operator-locked)
 ///
@@ -140,22 +134,16 @@ pub(crate) async fn detect_lag_and_jump<F: ChunkFetcher>(
     delivery_delay_chunks: i64,
     is_fast: bool,
 ) -> Option<i64> {
-    if delivery_delay_chunks < 0 {
+    // #454: an output with a cache (a delayed main YouTube/Facebook output)
+    // never skips content, so there is nothing to look for: no probe at all.
+    // An endpoint of an event with no cache (delay 0) still follows the live
+    // edge, like a fast endpoint (#232).
+    let keeps_its_cache = !is_fast && delivery_delay_chunks > 0;
+    if keeps_its_cache || delivery_delay_chunks < 0 {
         return None;
     }
-    // The ladder must always step strictly forward. For a delayed endpoint with
-    // a zero delay the natural start `delivery_delay_chunks * 2` is 0, which
-    // would probe `current` forever and never advance — clamp to +2.
-    let mut probe_offset: i64 = if is_fast {
-        LAG_PROBE_FAST_FIRST_RUNG
-    } else {
-        delivery_delay_chunks.saturating_mul(2).max(2)
-    };
-    let ladder_max = if is_fast {
-        LAG_PROBE_FAST_LADDER_MAX
-    } else {
-        LAG_PROBE_LADDER_MAX
-    };
+    let mut probe_offset: i64 = LAG_PROBE_FAST_FIRST_RUNG;
+    let ladder_max = LAG_PROBE_FAST_LADDER_MAX;
     let mut last_existing: Option<i64> = None;
     let mut first_missing: Option<i64> = None;
     for _ in 0..ladder_max {
@@ -173,16 +161,13 @@ pub(crate) async fn detect_lag_and_jump<F: ChunkFetcher>(
         }
     }
     let mut max_id = last_existing?;
-    // Fast endpoints: pin the edge exactly so the correction lands ON the
-    // ratcheted target rather than crawling toward it one chunk per cycle.
-    if is_fast && let Some(miss) = first_missing {
+    // Pin the edge exactly so the correction lands ON the ratcheted target
+    // rather than crawling toward it one chunk per cycle.
+    if let Some(miss) = first_missing {
         max_id = pin_live_edge(fetcher, max_id, miss).await;
     }
     let target = max_id - delivery_delay_chunks;
-    // Only a genuine forward catch-up counts. For delayed endpoints this is
-    // unconditionally true whenever the ladder hit at all (their first rung is
-    // `2 * delay`, so `max_id >= current + 2*delay` ⇒ `target >= current +
-    // delay > current`), which is why their behaviour is unchanged.
+    // Only a genuine forward catch-up of at least FAST_JUMP_MIN_CHUNKS counts.
     is_real_lag(target - current, is_fast).then_some(target)
 }
 
@@ -219,9 +204,8 @@ const REFILL_PROBE_FIRST_RUNG: i64 = 1;
 /// VPS does know: the read pointer `current` and the live edge it probes for.
 ///
 /// This is a MEASUREMENT ONLY — unlike `detect_lag_and_jump` it never moves the
-/// read pointer. The delayed-endpoint jump geometry (`2 * delay` first rung,
-/// intentional blind band, no content-skipping on the main outputs) is left
-/// byte-for-byte unchanged; this probe is purely additive.
+/// read pointer (delayed endpoints never jump at all, #454); this probe is
+/// purely additive.
 ///
 /// Cost: 1 probe in the steady state (the chunk at `current + target` exists →
 /// cushion >= target → `None`), `O(log cushion)` probes only when genuinely
@@ -416,28 +400,55 @@ mod tests {
 
     #[tokio::test]
     async fn detect_returns_none_when_no_lag() {
-        // current=100, delay=60, no chunks exist beyond current+120.
+        // current=100 at the live edge (no chunk beyond it): no jump, for a
+        // delayed and for a fast endpoint. #454 dropped the probe-count
+        // assertion: it pinned the delayed ladder's first rung (current +
+        // 2 x delay), and a delayed endpoint no longer probes at all
+        // (delayed_endpoint_never_skips_content_even_far_behind_live).
         let f = MockFetcher {
             highest_existing: 100,
             probe_count: AtomicU32::new(0),
         };
-        let r = detect_lag_and_jump(&f, 100, 60, false).await;
-        assert_eq!(r, None);
-        // First probe at current+120=220 returns None → break immediately.
-        assert_eq!(f.probe_count.load(Ordering::SeqCst), 1);
+        assert_eq!(detect_lag_and_jump(&f, 100, 60, false).await, None);
+        assert_eq!(detect_lag_and_jump(&f, 100, 15, true).await, None);
     }
 
     #[tokio::test]
-    async fn detect_returns_max_minus_delay_when_chunks_far_ahead() {
-        // current=100, delay=60, chunks exist up to 5000.
-        // Ladder: 220, 340, 580, 1060, 2020, 3940, 7780, ...
-        // 7780 > 5000 → break. Last existing = 3940. Result = 3940-60 = 3880.
+    async fn delayed_endpoint_never_skips_content_even_far_behind_live() {
+        // #454 (owner ROZHODNUTE 8.12.2026, "2"): a delayed (main) output never
+        // skips content. After an outage longer than its cushion it plays every
+        // chunk at 1x and stays behind live for the rest of the event.
+        // REPLACES `detect_returns_max_minus_delay_when_chunks_far_ahead`, which
+        // asserted the old ladder jump (current 100 -> 3880 with the edge at
+        // 5000): a 1-2 min visible cut that still left the endpoint up to
+        // 2x delay behind live (2.12. concert, CI 8.12. chunk 864 -> 932).
         let f = MockFetcher {
             highest_existing: 5000,
             probe_count: AtomicU32::new(0),
         };
-        let r = detect_lag_and_jump(&f, 100, 60, false).await;
-        assert_eq!(r, Some(3880));
+        assert_eq!(detect_lag_and_jump(&f, 100, 60, false).await, None);
+        assert_eq!(
+            f.probe_count.load(Ordering::SeqCst),
+            0,
+            "a delayed endpoint has nothing to look for: no probe at all"
+        );
+    }
+
+    #[tokio::test]
+    async fn maybe_jump_never_moves_a_delayed_endpoint_across_many_intervals() {
+        // #454: ten whole probe intervals far behind live, the read pointer of a
+        // delayed endpoint never moves and nothing is reported as a skip.
+        let f = MockFetcher {
+            highest_existing: 1_000_000,
+            probe_count: AtomicU32::new(0),
+        };
+        let mut chunk_id = 100;
+        let mut iters = 0u32;
+        for _ in 0..(LAG_PROBE_INTERVAL_ITERS * 10) {
+            assert!(!maybe_jump(&f, &mut chunk_id, 60, &mut iters, "test", false).await);
+        }
+        assert_eq!(chunk_id, 100);
+        assert_eq!(f.probe_count.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -478,17 +489,18 @@ mod tests {
 
     #[tokio::test]
     async fn detect_respects_ladder_cap() {
-        // With infinite chunks ahead, ladder must stop at LAG_PROBE_LADDER_MAX
-        // probes regardless. current=0, delay=1, all chunks exist.
+        // With infinite chunks ahead, the (fast) ladder must stop at
+        // LAG_PROBE_FAST_LADDER_MAX probes regardless; with no miss there is no
+        // refine. current=0, all chunks exist. (#454: only fast endpoints probe.)
         let f = MockFetcher {
             highest_existing: i64::MAX,
             probe_count: AtomicU32::new(0),
         };
-        let _ = detect_lag_and_jump(&f, 0, 1, false).await;
+        let _ = detect_lag_and_jump(&f, 0, 1, true).await;
         assert_eq!(
             f.probe_count.load(Ordering::SeqCst),
-            LAG_PROBE_LADDER_MAX,
-            "ladder must cap at {LAG_PROBE_LADDER_MAX} probes"
+            LAG_PROBE_FAST_LADDER_MAX,
+            "ladder must cap at {LAG_PROBE_FAST_LADDER_MAX} probes"
         );
     }
 
@@ -746,11 +758,11 @@ mod tests {
         let mut iters = 0u32;
         // Call < LAG_PROBE_INTERVAL_ITERS times: no probe.
         for _ in 0..(LAG_PROBE_INTERVAL_ITERS - 1) {
-            assert!(!maybe_jump(&f, &mut chunk_id, 60, &mut iters, "test", false).await);
+            assert!(!maybe_jump(&f, &mut chunk_id, 60, &mut iters, "test", true).await);
         }
         assert_eq!(f.probe_count.load(Ordering::SeqCst), 0);
         // Hit the threshold: ladder runs.
-        let _ = maybe_jump(&f, &mut chunk_id, 60, &mut iters, "test", false).await;
+        let _ = maybe_jump(&f, &mut chunk_id, 60, &mut iters, "test", true).await;
         assert!(f.probe_count.load(Ordering::SeqCst) > 0);
         // Counter resets to 0 after firing.
         assert_eq!(iters, 0);

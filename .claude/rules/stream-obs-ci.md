@@ -88,7 +88,10 @@ may only START and STOP OBS streaming. CI never kills, relaunches, schedules, re
     gave up on ours: it is not adopted (exit 1), and the teardown then refuses it. If the
     output is gone, it writes marker=false. Residual: if ours is still reconnecting after
     90 s, it anchors at now. The guard enforces this after every
-    restart chain. The YT job has one, after the crash gates. While OBS reconnects, its
+    restart chain. The YT job has one, after the crash gates. The crash-exhaustion gate keeps
+    Restreamer down for minutes, and OBS backs off between reconnects (each wait 1.5x the
+    last), so it writes `OBS_REBASELINE_WINDOW_S` = outage + 180 s to `GITHUB_ENV` (#454,
+    0.29.70: a 456 s outage put the reconnect 183 s after the restart). While OBS reconnects, its
     output stays active, so no second session can start meanwhile.
   - Before StopStream, Stop-OurStream refuses an active session whose `outputDuration` is under
     half the time since that record (after the first 60 s).
