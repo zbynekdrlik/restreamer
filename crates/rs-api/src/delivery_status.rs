@@ -223,7 +223,13 @@ const DELAYED_ENDPOINT_DELAY_CAP_MULT: f64 = 1.5;
 /// - **Delayed endpoints**: cap at `target_delay_secs * 1.5`, mirroring the
 ///   global cap. A zero/garbage target falls back to the fast cap so the
 ///   number can never blow up.
-pub(crate) fn cap_endpoint_delay_secs(raw: f64, is_fast: bool, target_delay_secs: u64) -> f64 {
+pub(crate) fn cap_endpoint_delay_secs(
+    raw: f64,
+    is_fast: bool,
+    target_delay_secs: u64,
+    current_chunk_id: i64,
+) -> f64 {
+    let _ = current_chunk_id;
     let raw = raw.max(0.0);
     if is_fast || target_delay_secs == 0 {
         raw.min(FAST_ENDPOINT_DELAY_CAP_SECS)
@@ -408,6 +414,7 @@ impl DeliveryOrchestrator {
                                     .unwrap_or(0.0),
                                 is_fast,
                                 target_delay_secs,
+                                chunk_id,
                             );
 
                             // Update DB with latest status
