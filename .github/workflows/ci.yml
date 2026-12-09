@@ -2047,6 +2047,9 @@ jobs:
         shell: pwsh
         timeout-minutes: 62 # waits at most the rest of the job's 60-min lease budget
         env:
+          # #458: the job's real hold (camera-box plans the rig on it; the heartbeat extends a slow run).
+          RIG_LEASE_HOLD_S: "600"
+          RIG_LEASE_REASON: "Deploy: restart Restreamer on stream-snv"
           RIG_LEASE_TOKEN: ${{ secrets.RIG_LEASE_TOKEN }}
         run: pwsh -NoProfile -File scripts/ci/rig-lease-hold.ps1 -Action Acquire
 
@@ -2380,6 +2383,9 @@ jobs:
         shell: pwsh
         timeout-minutes: 62 # waits at most the rest of the job's 60-min lease budget
         env:
+          # #458: the job's real hold (camera-box plans the rig on it; the heartbeat extends a slow run).
+          RIG_LEASE_HOLD_S: "1800"
+          RIG_LEASE_REASON: "Streaming E2E: OBS test publish into Restreamer on stream-snv"
           RIG_LEASE_TOKEN: ${{ secrets.RIG_LEASE_TOKEN }}
         run: pwsh -NoProfile -File scripts/ci/rig-lease-hold.ps1 -Action Acquire
 
@@ -3730,6 +3736,9 @@ jobs:
         shell: pwsh
         timeout-minutes: 62 # waits at most the rest of the job's 60-min lease budget
         env:
+          # #458: the job's real hold (camera-box plans the rig on it; the heartbeat extends a slow run).
+          RIG_LEASE_HOLD_S: "4200"
+          RIG_LEASE_REASON: "OBS-to-YouTube E2E: OBS streaming via Restreamer to YouTube"
           RIG_LEASE_TOKEN: ${{ secrets.RIG_LEASE_TOKEN }}
         run: pwsh -NoProfile -File scripts/ci/rig-lease-hold.ps1 -Action Acquire
 
@@ -6970,6 +6979,9 @@ jobs:
         shell: pwsh
         timeout-minutes: 62 # waits at most the rest of the job's 60-min lease budget
         env:
+          # #458: the job's real hold (camera-box plans the rig on it; the heartbeat extends a slow run).
+          RIG_LEASE_HOLD_S: "3000"
+          RIG_LEASE_REASON: "FB push E2E: OBS streaming via Restreamer to Facebook"
           RIG_LEASE_TOKEN: ${{ secrets.RIG_LEASE_TOKEN }}
         run: pwsh -NoProfile -File scripts/ci/rig-lease-hold.ps1 -Action Acquire
 
