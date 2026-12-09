@@ -5960,10 +5960,33 @@ jobs:
           # endpoints fed for ~chunk_delay_secs after the kill; add margin
           # for the bounded fetch surfacing (#284) + the 3x miss counter +
           # the 8s rescue threshold + rescue session establishment.
+          #
+          # #454: a delayed endpoint never skips content, so after the earlier
+          # outage steps of this job it can sit FAR behind live (main run on
+          # a51b809a: `e2e rtmp` at chunk 861 with the edge at 1070 = 418 s
+          # of program to play at 1x before it exhausts). The host's
+          # chunk_delay_secs is capped at 1.5x the target and hides that, so
+          # read the real backlog of every endpoint from the host DB: the
+          # uploaded chunks above the VPS read position, uncapped. Uploads
+          # stop with the kill, so this backlog is exactly what each endpoint
+          # still has to play.
           $maxDelay = ($hostSt.endpoint_details | Measure-Object -Property chunk_delay_secs -Maximum).Maximum
           if (-not $maxDelay -or $maxDelay -lt 0) { $maxDelay = 0 }
-          $budget = [int][math]::Ceiling($maxDelay) + 240
-          Write-Host "kill -> all-rescue budget: ${budget}s (max chunk_delay_secs=$maxDelay)"
+          $stPre = Invoke-RestMethod -Uri "$vpsBase/api/status" -Headers $vpsHeaders -TimeoutSec 10
+          $maxBacklog = 0.0
+          foreach ($a in $aliases) {
+            $ep = $stPre.endpoints | Where-Object { $_.alias -eq $a } | Select-Object -First 1
+            if ($null -eq $ep) { throw "endpoint $a missing from VPS status before the kill" }
+            $cur = [int64]$ep.current_chunk_id
+            $ms = (& $sqlite -readonly "$HOME/.local/share/restreamer/restreamer.db" "SELECT COALESCE(SUM(duration_ms),0) FROM chunk_records WHERE streaming_event_id = $([int64]$eventId) AND sent = 1 AND sequence_number > $cur;") | Select-Object -First 1
+            if ($LASTEXITCODE -ne 0 -or -not ("$ms" -match '^[0-9]+$')) { throw "could not read the backlog of $a from the host DB ($ms)" }
+            $secs = [double]$ms / 1000.0
+            Write-Host "backlog before the kill: $a at chunk $cur, ${secs}s of uploaded program still to play"
+            if ($secs -gt $maxBacklog) { $maxBacklog = $secs }
+          }
+          $deepest = [math]::Max([double]$maxDelay, $maxBacklog)
+          $budget = [int][math]::Ceiling($deepest) + 240
+          Write-Host "kill -> all-rescue budget: ${budget}s (max chunk_delay_secs=$maxDelay, max real backlog=${maxBacklog}s)"
 
           Write-Host "KILLING Restreamer mid-stream (uploads stop; VPS must exhaust and rescue)..."
           . scripts/ci/restreamer-box.ps1
