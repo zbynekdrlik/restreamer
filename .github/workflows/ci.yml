@@ -5991,6 +5991,7 @@ jobs:
           Write-Host "KILLING Restreamer mid-stream (uploads stop; VPS must exhaust and rescue)..."
           . scripts/ci/restreamer-box.ps1
           $killedPid = Stop-RestreamerHard
+          $killedAt = Get-Date
           Write-Host "Restreamer killed (PID $killedPid); it stays down until restarted below"
 
           # PHASE 1: EVERY endpoint reaches rescue/recovering within budget.
@@ -6058,6 +6059,14 @@ jobs:
           Write-Host "Restarting Restreamer (the user unit)..."
           $restreamerPid = Start-Restreamer
           Write-Host "Restreamer started (PID $restreamerPid)"
+          # #454: OBS backs off between reconnect attempts (each wait 1.5x the last), so
+          # after a long outage its next try can come minutes after this restart. Any
+          # wait is under half the time OBS has already been retrying, so the outage
+          # plus 180 s bounds when its reconnect lands. The Rebaseline step reads it.
+          $downSecs = [int][math]::Ceiling(((Get-Date) - $killedAt).TotalSeconds)
+          $rebaselineWindow = [math]::Max(180, $downSecs + 180)
+          "OBS_REBASELINE_WINDOW_S=$rebaselineWindow" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Restreamer was down ${downSecs}s; OBS reconnect window for the Rebaseline: ${rebaselineWindow}s"
           $apiUp = $false
           for ($i = 0; $i -lt 30; $i++) {
             Start-Sleep -Seconds 3
