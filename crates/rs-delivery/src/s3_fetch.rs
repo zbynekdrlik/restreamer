@@ -20,6 +20,19 @@ use thiserror::Error;
 /// YouTube output froze 48 s). HEAD has no body, so its total bound stays.
 const S3_REQUEST_TIMEOUT_SECS: u64 = 20;
 
+/// Idle bound of the chunk GET (connect, and every body read). A healthy
+/// 4.8 MB read never goes 5 s without a byte; a slow-but-flowing body still
+/// completes (#432). It was the 20 s request bound until #459: on 10.12. every
+/// GET of a fresh chunk idled after its headers, so 3 attempts x 20 s froze
+/// every output for ~60 s.
+const S3_GET_IDLE_SECS: u64 = 5;
+
+/// #459: when the chunk GET has not completed after this long, a second GET
+/// of the same presigned URL starts on a fresh (unpooled) connection and the
+/// first complete answer wins. A healthy GET ends well inside it, so a
+/// healthy link sends one request per chunk.
+const S3_GET_HEDGE_AFTER_MS: u64 = 2_000;
+
 /// Lifetime of the presigned URL of one chunk GET. The request starts at
 /// once; this only has to outlive the connect.
 const PRESIGN_EXPIRY_SECS: u32 = 300;
@@ -96,37 +109,61 @@ pub struct S3Fetcher {
     bucket: Box<Bucket>,
     /// The chunk GET client: idle-bounded, never total-bounded (#432).
     http: reqwest::Client,
+    /// The hedge client (#459): same bounds, no connection pool, so the
+    /// hedged GET never reuses the stuck connection.
+    http_fresh: reqwest::Client,
+    /// When an unfinished chunk GET is hedged (#459).
+    hedge_after: Duration,
     event_identifier: String,
 }
 
 impl S3Fetcher {
     pub fn new(config: &S3Config, event_identifier: &str) -> Result<Self, S3FetchError> {
-        Self::new_with_timeout(
+        Self::build(
             config,
             event_identifier,
             Duration::from_secs(S3_REQUEST_TIMEOUT_SECS),
+            Duration::from_secs(S3_GET_IDLE_SECS),
+            Duration::from_millis(S3_GET_HEDGE_AFTER_MS),
         )
     }
 
-    /// RED skeleton (#459): the hedge bound is accepted but not used yet.
+    /// Test seam: one bound for HEAD and the GET idle, hedge at twice it.
     #[cfg(test)]
-    fn new_with_bounds(
-        config: &S3Config,
-        event_identifier: &str,
-        request_timeout: Duration,
-        _hedge_after: Duration,
-    ) -> Result<Self, S3FetchError> {
-        Self::new_with_timeout(config, event_identifier, request_timeout)
-    }
-
-    /// Construct a fetcher with an explicit request bound (`S3_REQUEST_TIMEOUT_SECS`
-    /// in production): the HEAD total timeout and the chunk GET's connect and
-    /// idle-read timeout. Dependency-injection seam so the bounds are
-    /// unit-testable fast.
     fn new_with_timeout(
         config: &S3Config,
         event_identifier: &str,
         request_timeout: Duration,
+    ) -> Result<Self, S3FetchError> {
+        Self::build(
+            config,
+            event_identifier,
+            request_timeout,
+            request_timeout,
+            request_timeout * 2,
+        )
+    }
+
+    /// Test seam (#459): explicit GET idle bound and hedge delay.
+    #[cfg(test)]
+    fn new_with_bounds(
+        config: &S3Config,
+        event_identifier: &str,
+        get_idle: Duration,
+        hedge_after: Duration,
+    ) -> Result<Self, S3FetchError> {
+        Self::build(config, event_identifier, get_idle, get_idle, hedge_after)
+    }
+
+    /// `head_timeout` is the HEAD total timeout; `get_idle` the chunk GET's
+    /// connect and idle-read timeout; `hedge_after` when an unfinished GET is
+    /// hedged on a fresh connection (#459).
+    fn build(
+        config: &S3Config,
+        event_identifier: &str,
+        head_timeout: Duration,
+        get_idle: Duration,
+        hedge_after: Duration,
     ) -> Result<Self, S3FetchError> {
         let region = Region::Custom {
             region: config.region.clone(),
@@ -149,19 +186,27 @@ impl S3Fetcher {
         // GET uses `http` below instead (#432).
         let bucket = Bucket::new(&config.bucket, region, credentials)
             .map_err(|e| S3FetchError::Bucket(e.to_string()))?
-            .with_request_timeout(request_timeout)
+            .with_request_timeout(head_timeout)
             .map_err(|e| S3FetchError::Bucket(e.to_string()))?
             .with_path_style();
 
         let http = reqwest::Client::builder()
-            .connect_timeout(request_timeout)
-            .read_timeout(request_timeout)
+            .connect_timeout(get_idle)
+            .read_timeout(get_idle)
+            .build()
+            .map_err(|e| S3FetchError::Bucket(error_chain(&e)))?;
+        let http_fresh = reqwest::Client::builder()
+            .connect_timeout(get_idle)
+            .read_timeout(get_idle)
+            .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| S3FetchError::Bucket(error_chain(&e)))?;
 
         Ok(Self {
             bucket,
             http,
+            http_fresh,
+            hedge_after,
             event_identifier: event_identifier.to_string(),
         })
     }
@@ -169,6 +214,10 @@ impl S3Fetcher {
     /// Fetch a chunk with metadata (duration_ms from S3 object metadata header).
     /// GETs the key `{event}/{seq}.bin` through a presigned URL with the
     /// idle-bounded client (#432), so the `x-amz-meta-*` headers come along.
+    ///
+    /// #459: a GET still unfinished after `hedge_after` is hedged by a second
+    /// GET of the same URL on a fresh connection; the first complete answer
+    /// wins and the loser is dropped. Both failing returns the first error.
     pub async fn fetch_chunk_with_meta(
         &self,
         chunk_id: i64,
@@ -180,9 +229,52 @@ impl S3Fetcher {
             .await
             .map_err(|e| S3FetchError::Fetch(format!("presign: {e}")))?;
 
-        let response = self
-            .http
-            .get(&url)
+        let first = self.get_once(&self.http, &url, chunk_id);
+        tokio::pin!(first);
+        tokio::select! {
+            r = &mut first => return r,
+            _ = tokio::time::sleep(self.hedge_after) => {}
+        }
+        tracing::warn!(
+            chunk_id,
+            hedge_after_ms = self.hedge_after.as_millis() as u64,
+            "S3 chunk GET unfinished; hedging on a fresh connection (#459)"
+        );
+        let second = self.get_once(&self.http_fresh, &url, chunk_id);
+        tokio::pin!(second);
+        tokio::select! {
+            r = &mut first => match r {
+                Err(e) => {
+                    tracing::warn!(chunk_id, "S3 first GET failed while hedged: {e}");
+                    second.await.map_err(|_| e)
+                }
+                ok => {
+                    tracing::info!(chunk_id, "S3 hedge: the first GET won");
+                    ok
+                }
+            },
+            r = &mut second => match r {
+                Err(e) => {
+                    tracing::warn!(chunk_id, "S3 hedged GET failed: {e}");
+                    first.await
+                }
+                ok => {
+                    tracing::info!(chunk_id, "S3 hedge: the fresh-connection GET won");
+                    ok
+                }
+            },
+        }
+    }
+
+    /// One GET of a presigned chunk URL on `client`.
+    async fn get_once(
+        &self,
+        client: &reqwest::Client,
+        url: &str,
+        chunk_id: i64,
+    ) -> Result<Option<ChunkData>, S3FetchError> {
+        let response = client
+            .get(url)
             .timeout(Duration::from_secs(S3_GET_MAX_SECS))
             .send()
             .await
