@@ -108,6 +108,17 @@ impl S3Fetcher {
         )
     }
 
+    /// RED skeleton (#459): the hedge bound is accepted but not used yet.
+    #[cfg(test)]
+    fn new_with_bounds(
+        config: &S3Config,
+        event_identifier: &str,
+        request_timeout: Duration,
+        _hedge_after: Duration,
+    ) -> Result<Self, S3FetchError> {
+        Self::new_with_timeout(config, event_identifier, request_timeout)
+    }
+
     /// Construct a fetcher with an explicit request bound (`S3_REQUEST_TIMEOUT_SECS`
     /// in production): the HEAD total timeout and the chunk GET's connect and
     /// idle-read timeout. Dependency-injection seam so the bounds are
@@ -405,6 +416,137 @@ mod tests {
             Ok(_) => panic!("a stalled body must fail"),
             Err(_) => panic!("a stalled body must be bounded by the idle timeout"),
         }
+    }
+
+    /// #459 regression: on 10.12. every GET of a freshly uploaded chunk sent
+    /// its headers and then went idle, each one for the full 20 s idle bound,
+    /// so 3 attempts froze every output for ~60 s. A GET that makes no
+    /// progress must be hedged: a second GET on a fresh connection starts after
+    /// `hedge_after`, and the first complete body wins.
+    ///
+    /// The first connection sends headers + 10 kB and then holds the socket;
+    /// every later connection serves the whole object. The idle bound is 10 s,
+    /// so without a hedge the fetch cannot end inside the 3 s ceiling.
+    #[tokio::test]
+    async fn a_stuck_get_is_hedged_on_a_fresh_connection() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const BODY: usize = 200_000;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connections = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = connections.clone();
+        let _server = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 4096];
+                let _ = sock.read(&mut req).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {BODY}\r\n\
+                     x-amz-meta-duration-ms: 2000\r\n\r\n"
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                if n == 0 {
+                    let _ = sock.write_all(&[7u8; 10_000]).await;
+                    held.push(sock); // the stuck first GET never finishes
+                } else {
+                    let _ = sock.write_all(&[7u8; BODY]).await;
+                }
+            }
+        });
+
+        let config = crate::api::S3Config {
+            bucket: "b".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: format!("http://{addr}"),
+            access_key_id: "k".to_string(),
+            secret_access_key: "s".to_string(),
+        };
+        let fetcher = S3Fetcher::new_with_bounds(
+            &config,
+            "evt",
+            Duration::from_secs(10),
+            Duration::from_millis(300),
+        )
+        .unwrap();
+
+        let result =
+            tokio::time::timeout(Duration::from_secs(3), fetcher.fetch_chunk_with_meta(867))
+                .await
+                .expect("a stuck first GET must be hedged, not waited out (#459)");
+        let chunk = result
+            .expect("the hedged GET must deliver the chunk")
+            .expect("the object exists");
+        assert_eq!(chunk.data.len(), BODY);
+        assert!(chunk.data.iter().all(|&b| b == 7));
+        assert_eq!(chunk.duration_ms, 2000);
+        assert!(
+            connections.load(Ordering::SeqCst) >= 2,
+            "the hedge must open a second connection, not reuse the stuck one"
+        );
+    }
+
+    /// #459: a GET that completes before `hedge_after` must not start a
+    /// second request (no doubled S3 traffic on a healthy link).
+    #[tokio::test]
+    async fn a_fast_get_is_not_hedged() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let _server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut req = [0u8; 4096];
+                    while let Ok(n) = sock.read(&mut req).await {
+                        if n == 0 {
+                            return;
+                        }
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let config = crate::api::S3Config {
+            bucket: "b".to_string(),
+            region: "us-east-1".to_string(),
+            endpoint: format!("http://{addr}"),
+            access_key_id: "k".to_string(),
+            secret_access_key: "s".to_string(),
+        };
+        let fetcher = S3Fetcher::new_with_bounds(
+            &config,
+            "evt",
+            Duration::from_secs(10),
+            Duration::from_millis(500),
+        )
+        .unwrap();
+
+        let chunk = fetcher
+            .fetch_chunk_with_meta(1)
+            .await
+            .expect("fetch ok")
+            .expect("object exists");
+        assert_eq!(chunk.data, b"abc");
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "a GET that finished before hedge_after must not be duplicated"
+        );
     }
 
     /// Review of #432: a failed chunk GET goes into the audit row and the
