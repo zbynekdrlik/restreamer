@@ -146,9 +146,13 @@ jobs:
           # #316: gyan.dev throws transient 503s (three runs blocked on
           # 2026-07-24 alone). Retry with backoff, then fall back to the
           # GitHub-hosted BtbN build - never hard-depend on one origin.
+          # BtbN: the fixed `latest` TAG, not GitHub's "latest release"
+          # redirect. On 2026-12-11 that redirect pointed at a new
+          # `autobuild-*` release without the master-latest asset (404),
+          # while gyan.dev answered 503: run 48785879555 had no source.
           $sources = @(
             "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-            "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip"
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
           )
           $downloaded = $false
           foreach ($url in $sources) {
