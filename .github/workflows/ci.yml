@@ -7639,6 +7639,8 @@ jobs:
         id: measure
         env:
           GH_TOKEN: ${{ secrets.CAMERA_BOX_ACTIONS_TOKEN }}
+          # camera-box chooses the ref it measures from (repo variable, default main).
+          CAMERA_BOX_REF: ${{ vars.CAMERA_BOX_REF || 'main' }}
         run: |
           VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
           python3 scripts/ci/camera_box_gate.py measure \

@@ -64,3 +64,13 @@ YouTube leg blocks the release. Contract: camera-box issue 1404, `measure=true` 
   script is tested by `tests/ci/test_camera_box_gate.py` with a fake `gh` (obs-scripts-test).
 - **Attach by hand** to a run: `python3 scripts/ci/camera_box_gate.py measure --run-id <id>
   --caller restreamer@<version> --out <new dir>`.
+
+## Measuring from another camera-box ref
+
+`camera_box_gate.py` dispatches camera-box's workflow on `CAMERA_BOX_REF`. The value comes from the repo variable
+`vars.CAMERA_BOX_REF` and defaults to `main`. Change it only when camera-box asks.
+
+- **Example (11.12.2026):** camera-box's dev pinned intercom 1.9.57, which the rig ran. Its main still pinned 1.9.54,
+  so the pin gate failed. camera-box also does not release main the night before an event.
+- **How:** `gh variable set CAMERA_BOX_REF --body dev`. Rerun only the measurement and E2E Gate jobs.
+- **Afterwards:** set it back with `gh variable delete CAMERA_BOX_REF` once camera-box releases main.

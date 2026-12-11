@@ -105,16 +105,22 @@ def workflow_run_ids() -> dict[int, str] | None:
 
 def dispatch_and_find(caller: str) -> tuple[int | None, str]:
     """The dispatch API returns no run id: the newest run we had not seen is the candidate."""
+    # camera-box chooses the ref its measurement runs from (repo variable
+    # CAMERA_BOX_REF, default main): on 11.12. only its dev pinned the intercom
+    # the rig ran, and main could not be released the night before an event.
+    ref = os.environ.get("CAMERA_BOX_REF", "").strip() or "main"
+    if not re.fullmatch(r"[A-Za-z0-9._/-]{1,100}", ref) or ".." in ref:
+        return None, f"refusing camera-box ref {ref!r}: not a plain branch/tag name"
     before = workflow_run_ids()
     if before is None:
         return None, "could not list camera-box runs (token?)"
     p = gh(
-        "workflow", "run", WORKFLOW, "-R", CAMERA_BOX, "--ref", "main",
+        "workflow", "run", WORKFLOW, "-R", CAMERA_BOX, "--ref", ref,
         "-f", "measure=true", "-f", f"caller={caller}",
     )  # fmt: skip
     if p.returncode != 0:
         return None, f"dispatch refused: {p.stderr.strip()}"
-    print(f"dispatched {WORKFLOW} on {CAMERA_BOX}@main, caller={caller}")
+    print(f"dispatched {WORKFLOW} on {CAMERA_BOX}@{ref}, caller={caller}")
     deadline = time.monotonic() + float(os.environ.get("GATE_FIND_TIMEOUT_S", "120"))
     while time.monotonic() < deadline:
         now = workflow_run_ids()
