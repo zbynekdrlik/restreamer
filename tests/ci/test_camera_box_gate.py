@@ -194,7 +194,7 @@ RUNNING = {"status": "in_progress", "conclusion": None, "html_url": "u"}
 OUR_LOG = "full-path\tPer-point report\t2026-10-30T09:00:00.0Z   E2E_CALLER: restreamer@1.2.3\n"
 
 
-def run_cli(tmp: Path, name: str, scenario: dict, *args: str):
+def run_cli(tmp: Path, name: str, scenario: dict, *args: str, extra_env: dict | None = None):
     d = tmp / name
     d.mkdir()
     fake = d / "gh"
@@ -210,6 +210,8 @@ def run_cli(tmp: Path, name: str, scenario: dict, *args: str):
         GATE_POLL_S="0",
         GATE_FIND_TIMEOUT_S="2",
     )
+    env.pop("CAMERA_BOX_REF", None)
+    env.update(extra_env or {})
     p = subprocess.run(
         [sys.executable, "-B", str(SCRIPT), *args],
         env=env,
@@ -225,7 +227,7 @@ def run_cli(tmp: Path, name: str, scenario: dict, *args: str):
     return p, outputs, argv
 
 
-def measure(tmp: Path, name: str, **scenario) -> tuple:
+def measure(tmp: Path, name: str, extra_env: dict | None = None, **scenario) -> tuple:
     base = {
         "old_ids": [[5, "2026-10-30T01:00:00Z"]],
         "new_ids": [[6, "2026-10-30T02:00:00Z"]],
@@ -245,6 +247,7 @@ def measure(tmp: Path, name: str, **scenario) -> tuple:
         str(tmp / name / "art"),
         "--deadline-min",
         "1",
+        extra_env=extra_env,
     )
 
 
@@ -256,6 +259,17 @@ def measure_cases(tmp: Path) -> None:
     dispatch = next(a for a in argv if a[:2] == ["workflow", "run"])
     for want in ("measure=true", "caller=restreamer@1.2.3", "main", "full-path-e2e.yml"):
         check(f"measure: dispatch carries {want}", want in dispatch, dispatch)
+    check("measure: default ref is main", dispatch[dispatch.index("--ref") + 1] == "main", dispatch)
+
+    # camera-box may ask for its measurement from another ref (11.12.: dev pins
+    # the intercom the rig runs, main does not, and main cannot be released
+    # the night before an event).
+    p, o, argv = measure(tmp, "ref-dev", extra_env={"CAMERA_BOX_REF": "dev"})
+    dispatch = next(a for a in argv if a[:2] == ["workflow", "run"])
+    check("measure: CAMERA_BOX_REF picks the ref", dispatch[dispatch.index("--ref") + 1] == "dev", dispatch)
+    check("measure: the ref is logged", "@dev" in p.stdout, p.stdout)
+    p, o, argv = measure(tmp, "ref-bad", extra_env={"CAMERA_BOX_REF": "dev; rm -rf /"})
+    check("measure: a malformed ref is refused", p.returncode != 0 and o.get("verdict") == "unknown", (p.returncode, o, p.stdout))
 
     p, o, _ = measure(tmp, "red", verdict={"youtube_leg": RED_LEG})
     check("measure: red verdict fails", p.returncode == 1, p.returncode)
