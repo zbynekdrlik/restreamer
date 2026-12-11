@@ -362,7 +362,7 @@ pub fn EndpointTree() -> impl IntoView {
                                     is_running_memo.get().then(move || {
                                         let remove_alias = remove_alias.clone();
                                         view! {
-                                            <button
+                                            <button data-testid="endpoint-remove"
                                                 class="btn-remove-endpoint"
                                                 title="Remove endpoint"
                                                 on:click=move |_| {
@@ -523,7 +523,7 @@ pub fn EndpointTree() -> impl IntoView {
                                         })
                                     }
                                 }
-                                <button
+                                <button data-testid="endpoint-history-toggle"
                                     class="btn-endpoint-history"
                                     title="Toggle chunk_delay history"
                                     on:click=move |_| show_history.update(|v| *v = !*v)
@@ -541,7 +541,7 @@ pub fn EndpointTree() -> impl IntoView {
             <Show when=move || is_running.get() fallback=|| ()>
                 <div class="endpoint-branch">
                     <span class="branch-connector">{"\u{2514}\u{2500}\u{2500}"}</span>
-                    <button
+                    <button data-testid="endpoint-add"
                         class="btn-add-endpoint"
                         on:click=move |_| show_add_modal.set(true)
                     >

@@ -193,7 +193,7 @@ pub fn OAuthAuthorize() -> impl IntoView {
                     }}
                 </tbody>
             </table>
-            <button on:click=move |_| {
+            <button data-testid="oauth-authorize-open" on:click=move |_| {
                 modal_open.set(true);
             }>"Authorize new channel"</button>
             {move || {
@@ -216,17 +216,17 @@ pub fn OAuthAuthorize() -> impl IntoView {
                                                     <label for="oauth-label-input">
                                                         "Channel label"
                                                     </label>
-                                                    <input
+                                                    <input data-testid="oauth-channel-label"
                                                         id="oauth-label-input"
                                                         type="text"
                                                         on:input=move |ev| {
                                                             label_input.set(event_target_value(&ev));
                                                         }
                                                     />
-                                                    <button on:click=start_authorize>
+                                                    <button data-testid="oauth-authorize-start" on:click=start_authorize>
                                                         "Start authorization"
                                                     </button>
-                                                    <button on:click=move |_| {
+                                                    <button data-testid="oauth-authorize-cancel" on:click=move |_| {
                                                         modal_open.set(false);
                                                     }>"Cancel"</button>
                                                 </div>

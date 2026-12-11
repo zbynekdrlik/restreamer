@@ -26,7 +26,7 @@ pub fn UploadsView() -> impl IntoView {
         <div class="uploads-page">
             <h1>"Uploads"</h1>
             <label class="uploads-filter">
-                <input type="checkbox"
+                <input data-testid="uploads-filter" type="checkbox"
                        prop:checked=move || filter_errors.get()
                        on:change=move |ev| {
                            filter_errors.set(event_target_checked(&ev));

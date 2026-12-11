@@ -70,19 +70,19 @@ pub fn TemplatesView() -> impl IntoView {
             })}
 
             <div class="create-form">
-                <input
+                <input data-testid="template-new-name"
                     type="text"
                     placeholder="Template name"
                     prop:value=move || new_name.get()
                     on:input=move |ev| set_new_name.set(event_target_value(&ev))
                 />
-                <input
+                <input data-testid="template-new-cache-delay"
                     type="number"
                     placeholder="Cache delay (optional)"
                     prop:value=move || new_cache.get()
                     on:input=move |ev| set_new_cache.set(event_target_value(&ev))
                 />
-                <button on:click=on_create disabled=move || loading.get()>
+                <button data-testid="template-create" on:click=on_create disabled=move || loading.get()>
                     {move || if loading.get() { "Creating..." } else { "Create Template" }}
                 </button>
             </div>
@@ -160,7 +160,7 @@ pub fn TemplateCard(
                         <span class="badge">{format!("Cache: {d}s")}</span>
                     })}
                 </div>
-                <button class="btn-danger" on:click=on_delete>"Delete"</button>
+                <button data-testid="template-delete" class="btn-danger" on:click=on_delete>"Delete"</button>
             </div>
 
             {move || error.get().map(|e| view! {
@@ -170,14 +170,14 @@ pub fn TemplateCard(
             <div class="card-body">
                 <div class="cache-edit">
                     <label>"Rescue video URL:"</label>
-                    <input
+                    <input data-testid="template-rescue-url"
                         type="text"
                         class="rescue-video-input"
                         placeholder="https://s3.example.com/rescue-video.mp4"
                         prop:value=move || rescue_url.get()
                         on:input=move |ev| rescue_url.set(event_target_value(&ev))
                     />
-                    <button class="btn-small" on:click=move |_| {
+                    <button data-testid="template-rescue-url-save" class="btn-small" on:click=move |_| {
                         let val = rescue_url.get();
                         let url = if val.trim().is_empty() { None } else { Some(val) };
                         let tid = template_id;
@@ -194,7 +194,7 @@ pub fn TemplateCard(
                     }>"Save"</button>
                     <label class="btn-small file-upload-btn">
                         "Upload"
-                        <input
+                        <input data-testid="template-rescue-upload"
                             type="file"
                             accept="video/mp4,video/webm,video/quicktime,video/x-matroska"
                             style="display:none"
@@ -258,7 +258,7 @@ pub fn TemplateCard(
                                 view! {
                                     <span class="endpoint-tag">
                                         {alias}
-                                        <button class="tag-remove" on:click=move |_| {
+                                        <button data-testid="template-endpoint-detach" class="tag-remove" on:click=move |_| {
                                             spawn_local(async move {
                                                 if let Err(e) = api::detach_template_endpoint(tid, ep_id).await {
                                                     set_error.set(Some(format!("Detach failed: {e}")));
@@ -275,7 +275,7 @@ pub fn TemplateCard(
                             }).collect::<Vec<_>>()
                         }}
                     </div>
-                    <select on:change=move |ev| {
+                    <select data-testid="template-endpoint-attach" on:change=move |ev| {
                         let val = event_target_value(&ev);
                         if let Ok(ep_id) = val.parse::<i64>() {
                             let tid = template_id;

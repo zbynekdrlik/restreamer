@@ -150,7 +150,7 @@ pub fn ChangeKeyModal(
                         >
                             {move || if busy.get() { "Changing\u{2026}" } else { "Change Key" }}
                         </button>
-                        <button
+                        <button data-testid="change-key-cancel"
                             class="modal-cancel-btn"
                             on:click=on_cancel
                             disabled=move || busy.get()

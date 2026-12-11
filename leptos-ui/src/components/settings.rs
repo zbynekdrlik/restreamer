@@ -25,13 +25,13 @@ pub fn SettingsView() -> impl IntoView {
         <div class="settings-page">
             <h2>"Settings"</h2>
             <div class="settings-tabs">
-                <button
+                <button data-testid="settings-tab-events"
                     class=move || if settings_tab.get() == "events" { "tab active" } else { "tab" }
                     on:click=move |_| set_settings_tab.set("events".to_string())
                 >
                     "Events"
                 </button>
-                <button
+                <button data-testid="settings-tab-templates"
                     class=move || {
                         if settings_tab.get() == "templates" { "tab active" } else { "tab" }
                     }
@@ -39,7 +39,7 @@ pub fn SettingsView() -> impl IntoView {
                 >
                     "Templates"
                 </button>
-                <button
+                <button data-testid="settings-tab-config"
                     class=move || if settings_tab.get() == "config" { "tab active" } else { "tab" }
                     on:click=move |_| set_settings_tab.set("config".to_string())
                 >
@@ -156,7 +156,7 @@ fn ObsSettingsSection() -> impl IntoView {
             <div class="obs-settings-form">
                 <div class="edit-row checkboxes">
                     <label class="checkbox-label">
-                        <input
+                        <input data-testid="obs-enabled"
                             type="checkbox"
                             prop:checked=move || enabled.get()
                             on:change=move |ev| {
@@ -168,7 +168,7 @@ fn ObsSettingsSection() -> impl IntoView {
                 </div>
                 <div class="edit-row">
                     <label>"WebSocket URL"</label>
-                    <input
+                    <input data-testid="obs-ws-url"
                         type="text"
                         placeholder="ws://127.0.0.1:4455"
                         prop:value=move || ws_url.get()
@@ -178,13 +178,13 @@ fn ObsSettingsSection() -> impl IntoView {
                 <div class="edit-row">
                     <label>"Password"</label>
                     <div class="key-input-wrapper">
-                        <input
+                        <input data-testid="obs-ws-password"
                             type=move || if show_password.get() { "text" } else { "password" }
                             placeholder="(optional)"
                             prop:value=move || ws_password.get()
                             on:input=move |ev| ws_password.set(event_target_value(&ev))
                         />
-                        <button
+                        <button data-testid="obs-ws-password-toggle"
                             class="toggle-key-btn"
                             on:click=move |_| show_password.update(|v| *v = !*v)
                         >
@@ -193,7 +193,7 @@ fn ObsSettingsSection() -> impl IntoView {
                     </div>
                 </div>
                 <div class="obs-settings-actions">
-                    <button
+                    <button data-testid="obs-settings-save"
                         class="btn-small"
                         on:click=on_save
                         disabled=move || saving.get()
@@ -236,14 +236,14 @@ fn CacheDelayEditor(event_id: i64, initial_delay: Option<i64>) -> impl IntoView 
     view! {
         <div class="cache-edit">
             <label>"Cache delay (seconds):"</label>
-            <input
+            <input data-testid="event-cache-delay"
                 type="number"
                 class="cache-delay-input"
                 placeholder="Default (120)"
                 prop:value=move || delay_value.get()
                 on:input=move |ev| delay_value.set(event_target_value(&ev))
             />
-            <button class="btn-small" on:click=on_save>"Save"</button>
+            <button data-testid="event-cache-delay-save" class="btn-small" on:click=on_save>"Save"</button>
             <span class="cache-hint">
                 {move || {
                     if delay_value.get().trim().is_empty() {
@@ -318,17 +318,17 @@ fn RescueVideoEditor(event_id: i64, initial_url: Option<String>) -> impl IntoVie
     view! {
         <div class="cache-edit">
             <label>"Rescue video URL:"</label>
-            <input
+            <input data-testid="event-rescue-url"
                 type="text"
                 class="rescue-video-input"
                 placeholder="https://s3.example.com/rescue-video.mp4"
                 prop:value=move || url_value.get()
                 on:input=move |ev| url_value.set(event_target_value(&ev))
             />
-            <button class="btn-small" on:click=on_save>"Save"</button>
+            <button data-testid="event-rescue-url-save" class="btn-small" on:click=on_save>"Save"</button>
             <label class="btn-small file-upload-btn">
                 "Upload"
-                <input
+                <input data-testid="event-rescue-upload"
                     type="file"
                     accept="video/mp4,video/webm,video/quicktime,video/x-matroska"
                     style="display:none"
@@ -389,7 +389,7 @@ fn EventEndpoints(event_id: i64) -> impl IntoView {
                         view! {
                             <span class="endpoint-tag">
                                 {alias}
-                                <button class="tag-remove" on:click=move |_| {
+                                <button data-testid="event-endpoint-detach" class="tag-remove" on:click=move |_| {
                                     spawn_local(async move {
                                         let _ = api::detach_endpoint(eid, ep_id).await;
                                         if let Ok(eps) = api::get_event_endpoints(eid).await {
@@ -402,7 +402,7 @@ fn EventEndpoints(event_id: i64) -> impl IntoView {
                     }).collect::<Vec<_>>()
                 }}
             </div>
-            <select on:change=move |ev| {
+            <select data-testid="event-endpoint-attach" on:change=move |ev| {
                 let val = event_target_value(&ev);
                 if let Ok(ep_id) = val.parse::<i64>() {
                     let eid = event_id;
@@ -562,7 +562,7 @@ fn EventsManagement() -> impl IntoView {
             <h2>"Events"</h2>
 
             <div class="events-actions-bar">
-                <button
+                <button data-testid="event-new-from-template"
                     class="btn-primary"
                     on:click=move |_| {
                         set_template_error.set(None);
@@ -578,7 +578,7 @@ fn EventsManagement() -> impl IntoView {
             {move || action_error.get().map(|err| view! {
                 <div class="error-message">
                     {err}
-                    <button
+                    <button data-testid="events-error-dismiss"
                         class="banner-dismiss-btn"
                         on:click=move |_| action_error.set(None)
                     >
@@ -681,7 +681,7 @@ fn EventsManagement() -> impl IntoView {
                                     <EventEndpoints event_id=id />
                                 </div>
                                 <div class="card-actions">
-                                    <button
+                                    <button data-testid="event-clear-s3"
                                         class="btn-secondary"
                                         disabled=move || is_streaming || busy_event_id.get() == Some(id)
                                         on:click=move |_| {
@@ -699,7 +699,7 @@ fn EventsManagement() -> impl IntoView {
                                             }
                                         }}
                                     </button>
-                                    <button
+                                    <button data-testid="event-delete"
                                         class="btn-danger"
                                         disabled=move || is_streaming || busy_event_id.get() == Some(id)
                                         on:click=move |_| {
@@ -764,7 +764,7 @@ fn EventsManagement() -> impl IntoView {
                                         let tid = t.id;
                                         let tname = t.name.clone();
                                         view! {
-                                            <button
+                                            <button data-testid="event-template-pick"
                                                 class="template-pick-btn"
                                                 on:click=move |_| {
                                                     let tname = tname.clone();
@@ -794,7 +794,7 @@ fn EventsManagement() -> impl IntoView {
                             }}
                         </div>
                         <div class="modal-actions">
-                            <button
+                            <button data-testid="event-template-cancel"
                                 class="modal-cancel-btn"
                                 on:click=move |_| show_template_modal.set(false)
                             >

@@ -51,10 +51,10 @@ pub fn ConfirmModal(
                     <h3 class="confirm-modal-title">{title}</h3>
                     <p class="confirm-modal-message">{move || message.get()}</p>
                     <div class="modal-actions">
-                        <button class="confirm-btn-danger" on:click=on_confirm_click>
+                        <button data-testid="confirm-modal-confirm" class="confirm-btn-danger" on:click=on_confirm_click>
                             {confirm_label}
                         </button>
-                        <button class="modal-cancel-btn" on:click=on_cancel>
+                        <button data-testid="confirm-modal-cancel" class="modal-cancel-btn" on:click=on_cancel>
                             "Cancel"
                         </button>
                     </div>

@@ -263,7 +263,7 @@ fn ControlBar() -> impl IntoView {
         <div class="control-bar">
             <div class="control-bar-left">
                 <label class="event-selector-label">"Event:"</label>
-                <select
+                <select data-testid="event-selector"
                     class="event-selector"
                     disabled=move || is_delivering_active()
                     on:change=move |ev| {
@@ -284,7 +284,7 @@ fn ControlBar() -> impl IntoView {
                         }).collect::<Vec<_>>()
                     }}
                 </select>
-                <button
+                <button data-testid="start-delivering"
                     class="start-btn"
                     on:click=on_start
                     disabled=move || {
@@ -324,7 +324,7 @@ fn ControlBar() -> impl IntoView {
                         "Spustiť napriek rozídeniu"
                     </button>
                 </Show>
-                <button
+                <button data-testid="stop-delivering"
                     class="stop-btn"
                     on:click=on_stop_click
                     disabled=move || loading.get() || !(is_active() || is_delivering_active())
@@ -595,7 +595,7 @@ fn Pipeline() -> impl IntoView {
                     let o = obs();
                     if o.connected {
                         Some(view! {
-                            <button
+                            <button data-testid="obs-stream-toggle"
                                 class="obs-toggle-btn"
                                 on:click=on_obs_toggle
                                 disabled=move || obs_toggle_loading.get()

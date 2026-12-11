@@ -49,15 +49,15 @@ pub fn EndpointRemoveConfirmModal(
                         <code>{move || event_name.get()}</code>
                         ") to confirm:"
                     </p>
-                    <input
+                    <input data-testid="endpoint-remove-typed-name"
                         class="endpoint-remove-modal__input"
                         type="text"
                         prop:value=move || typed.get()
                         on:input=move |ev| set_typed.set(event_target_value(&ev))
                     />
                     <div class="endpoint-remove-modal__actions">
-                        <button on:click=move |_| on_cancel_stored.with_value(|f| f())>"Cancel"</button>
-                        <button
+                        <button data-testid="endpoint-remove-cancel" on:click=move |_| on_cancel_stored.with_value(|f| f())>"Cancel"</button>
+                        <button data-testid="endpoint-remove-confirm"
                             class="confirm-btn-danger"
                             prop:disabled=move || !match_ok.get()
                             on:click=move |_| on_confirm_stored.with_value(|f| f())

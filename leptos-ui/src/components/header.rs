@@ -34,9 +34,9 @@ pub fn Header() -> impl IntoView {
         <header class="app-header">
             {move || {
                 if is_settings() {
-                    view! { <A href="/" attr:class="header-nav-btn">{"\u{2190} Dashboard"}</A> }.into_any()
+                    view! { <A attr:data-testid="nav-dashboard" href="/" attr:class="header-nav-btn">{"\u{2190} Dashboard"}</A> }.into_any()
                 } else {
-                    view! { <A href="/settings" attr:class="header-nav-btn">{"\u{2699} Settings"}</A> }.into_any()
+                    view! { <A attr:data-testid="nav-settings" href="/settings" attr:class="header-nav-btn">{"\u{2699} Settings"}</A> }.into_any()
                 }
             }}
             <h1 class="app-title">"Restreamer"</h1>
