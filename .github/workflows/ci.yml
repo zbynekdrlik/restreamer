@@ -146,9 +146,13 @@ jobs:
           # #316: gyan.dev throws transient 503s (three runs blocked on
           # 2026-07-24 alone). Retry with backoff, then fall back to the
           # GitHub-hosted BtbN build - never hard-depend on one origin.
+          # BtbN: the fixed `latest` TAG, not GitHub's "latest release"
+          # redirect. On 2026-12-11 that redirect pointed at a new
+          # `autobuild-*` release without the master-latest asset (404),
+          # while gyan.dev answered 503: run 48785879555 had no source.
           $sources = @(
             "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
-            "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip"
+            "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
           )
           $downloaded = $false
           foreach ($url in $sources) {
@@ -2047,6 +2051,9 @@ jobs:
         shell: pwsh
         timeout-minutes: 62 # waits at most the rest of the job's 60-min lease budget
         env:
+          # #458: the job's real hold (camera-box plans the rig on it; the heartbeat extends a slow run).
+          RIG_LEASE_HOLD_S: "600"
+          RIG_LEASE_REASON: "Deploy: restart Restreamer on stream-snv"
           RIG_LEASE_TOKEN: ${{ secrets.RIG_LEASE_TOKEN }}
         run: pwsh -NoProfile -File scripts/ci/rig-lease-hold.ps1 -Action Acquire
 
@@ -2380,6 +2387,9 @@ jobs:
         shell: pwsh
         timeout-minutes: 62 # waits at most the rest of the job's 60-min lease budget
         env:
+          # #458: the job's real hold (camera-box plans the rig on it; the heartbeat extends a slow run).
+          RIG_LEASE_HOLD_S: "1800"
+          RIG_LEASE_REASON: "Streaming E2E: OBS test publish into Restreamer on stream-snv"
           RIG_LEASE_TOKEN: ${{ secrets.RIG_LEASE_TOKEN }}
         run: pwsh -NoProfile -File scripts/ci/rig-lease-hold.ps1 -Action Acquire
 
@@ -3730,6 +3740,9 @@ jobs:
         shell: pwsh
         timeout-minutes: 62 # waits at most the rest of the job's 60-min lease budget
         env:
+          # #458: the job's real hold (camera-box plans the rig on it; the heartbeat extends a slow run).
+          RIG_LEASE_HOLD_S: "4200"
+          RIG_LEASE_REASON: "OBS-to-YouTube E2E: OBS streaming via Restreamer to YouTube"
           RIG_LEASE_TOKEN: ${{ secrets.RIG_LEASE_TOKEN }}
         run: pwsh -NoProfile -File scripts/ci/rig-lease-hold.ps1 -Action Acquire
 
@@ -5965,8 +5978,9 @@ jobs:
           # outage steps of this job it can sit FAR behind live (main run on
           # a51b809a: `e2e rtmp` at chunk 861 with the edge at 1070 = 418 s
           # of program to play at 1x before it exhausts). The host's
-          # chunk_delay_secs is capped at 1.5x the target and hides that, so
-          # read the real backlog of every endpoint from the host DB: the
+          # chunk_delay_secs hid that behind a 1.5x-target cap until 0.29.71
+          # and is only as fresh as its last poll, so read the real backlog
+          # of every endpoint from the host DB: the
           # uploaded chunks above the VPS read position, uncapped. Uploads
           # stop with the kill, so this backlog is exactly what each endpoint
           # still has to play.
@@ -6286,7 +6300,7 @@ jobs:
       - name: "GATE: a deliberate OBS stop ends every endpoint without rescue (#408)"
         if: success()
         shell: pwsh
-        timeout-minutes: 12
+        timeout-minutes: 18  # dead air up to 645 s + 120 s resume wait + checks
         run: |
           # #408: the operator stopping the stream in OBS is the end of the
           # program, not an outage. Restreamer's own obs-websocket client sees
@@ -6313,9 +6327,15 @@ jobs:
           if ($aliases.Count -lt 1) { throw "FAILED (#408): no endpoint attached to event $eventId" }
           $maxDelay = ($hostSt.endpoint_details | Measure-Object -Property chunk_delay_secs -Maximum).Maximum
           if (-not $maxDelay -or $maxDelay -lt 0) { $maxDelay = 0 }
-          $gap = 210
-          if (([double]$maxDelay + 45) -gt $gap) {
-            throw "FAILED (#408): the deepest cache (${maxDelay}s) does not drain inside the ${gap}s of dead air; raise -GapSeconds"
+          # #454 (owner ruling "2"): a delayed endpoint never skips content, so
+          # after the outage + crash steps it can sit far behind live (run
+          # 48647585420: e2e rtmp 524.9 s). The dead air must outlast the
+          # deepest REAL backlog (uncapped since 0.29.71), plus 45 s margin;
+          # 210 s stays the floor. Above 600 s the backlog is not a backlog
+          # but a stuck endpoint: fail instead of waiting it out.
+          $gap = [int][math]::Max(210, [math]::Ceiling([double]$maxDelay + 45))
+          if ([double]$maxDelay -gt 600) {
+            throw "FAILED (#408): the deepest cache (${maxDelay}s) is beyond any outage this job injects (> 600 s): an endpoint is stuck, not behind"
           }
           Write-Host "endpoints: [$($aliases -join ', ')], deepest cache ${maxDelay}s, dead air ${gap}s"
 
@@ -6326,7 +6346,7 @@ jobs:
           }
 
           Write-Host "Deliberate OBS stop, ${gap}s of dead air, then the checked restart..."
-          & pwsh -NoProfile -File scripts/ci/obs-stream.ps1 -Action Republish -GapSeconds 210
+          & pwsh -NoProfile -File scripts/ci/obs-stream.ps1 -Action Republish -GapSeconds $gap
           if ($LASTEXITCODE -ne 0) { throw "FAILED: OBS republish for the #408 gate (see the ::error:: line above)" }
 
           # @(): PowerShell 5.1 unrolls a one-row result into a PSCustomObject,
@@ -6969,6 +6989,9 @@ jobs:
         shell: pwsh
         timeout-minutes: 62 # waits at most the rest of the job's 60-min lease budget
         env:
+          # #458: the job's real hold (camera-box plans the rig on it; the heartbeat extends a slow run).
+          RIG_LEASE_HOLD_S: "3000"
+          RIG_LEASE_REASON: "FB push E2E: OBS streaming via Restreamer to Facebook"
           RIG_LEASE_TOKEN: ${{ secrets.RIG_LEASE_TOKEN }}
         run: pwsh -NoProfile -File scripts/ci/rig-lease-hold.ps1 -Action Acquire
 

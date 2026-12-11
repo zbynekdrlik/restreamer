@@ -3,10 +3,13 @@
 # rig-busy gate sees a NAMED holder instead of an anonymous OBS stream.
 #
 #   -Action Acquire  right before "Start OBS stream", after rig-lease-wait.ps1. POSTs
-#                    /rig-lease/acquire; on 409 (camera-box holds the rig) it retries until
-#                    the job's shared deadline (RIG_LEASE_DEADLINE_EPOCH, recorded by
-#                    rig-lease-wait.ps1), then fails the job with the holder. On 200 it
-#                    keeps the lease id in $RUNNER_TEMP, writes RIG_LEASE_HELD=true to
+#                    /rig-lease/acquire with the job's declared hold (RIG_LEASE_HOLD_S,
+#                    max_hold_s) and reason (RIG_LEASE_REASON), camera-box issue 1580 /
+#                    restreamer #458. A 409 (the rig is held; we keep our FIFO place) retries
+#                    until the job's shared deadline (RIG_LEASE_DEADLINE_EPOCH, recorded by
+#                    rig-lease-wait.ps1), then fails the job with the holder. A 403 (over our
+#                    ceiling without a camera-box booking) is final: it fails at once. On 200
+#                    it keeps the lease id in $RUNNER_TEMP, writes RIG_LEASE_HELD=true to
 #                    GITHUB_ENV and starts a detached heartbeat (-Action Beat).
 #   -Action Beat     the detached heartbeat: POST /rig-lease/heartbeat every
 #                    RIG_LEASE_BEAT_S (30) while the lease file holds ITS lease. A 404
@@ -14,6 +17,11 @@
 #                    leaves a "lost" file that Release turns into a failed job. When its
 #                    job's Runner.Worker is gone (a force-cancel: no Release step, no
 #                    job-end cleanup) it releases its lease itself and exits (job-owner.ps1).
+#                    A heartbeat never moves the release time any more (#458): when the
+#                    declared hold is within RIG_LEASE_EXTEND_MARGIN_S (300) of running
+#                    out, it asks camera-box for RIG_LEASE_EXTEND_STEP_S (1800) more via
+#                    /rig-lease/extend. A 403 extend_not_granted is final: it asks no more,
+#                    and the server reclaims the lease 180 s after the hold.
 #   -Action Release  in an always() step after the OBS stop: stops the heartbeat, POSTs
 #                    /rig-lease/release (idempotent), and fails the job if the lease was
 #                    lost while we streamed.
@@ -40,6 +48,11 @@ $BeatPidFile = Join-Path $StateDir "rig-lease-beat.pid"
 $LostFile = Join-Path $StateDir "rig-lease-lost"
 $BeatLog = Join-Path $StateDir "rig-lease-beat.log"
 $OwnerFile = Join-Path $StateDir "rig-lease-job-owner"
+$HoldFile = Join-Path $StateDir "rig-lease-hold"
+# camera-box issue 1580: restreamer's standing ceiling (longer needs their booking) and
+# the server's hard maximum for one hold.
+$HoldCeilingS = 4500
+$HoldMaxS = 14400
 
 function Get-NowEpoch { return [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() / 1000.0 }
 
@@ -73,20 +86,36 @@ function Format-Holder($h) {
   return "$who$url"
 }
 
+# One line, <= 200 chars (camera-box issue 1580): why this job holds the rig.
+function Get-LeaseReason {
+  $why = if ($env:RIG_LEASE_REASON) { $env:RIG_LEASE_REASON } else { "restreamer CI job" }
+  $line = "$why ($($env:GITHUB_JOB), run $($env:GITHUB_RUN_ID))" -replace "[\r\n]+", " "
+  if ($line.Length -gt 200) { $line = $line.Substring(0, 200) }
+  return $line
+}
+
 function Invoke-Acquire {
   if (-not $Token) {
     Write-Host "::warning::[rig-lease] RIG_LEASE_TOKEN is not set -- lease not taken (fail-open)"
     return
   }
-  $hold = if ($env:RIG_LEASE_HOLD_S) { [int]$env:RIG_LEASE_HOLD_S } else { 5400 }
+  # The job's real hold, declared up front (#458): camera-box plans the rig on it.
+  $hold = $HoldCeilingS
+  if ($env:RIG_LEASE_HOLD_S) { $hold = $env:RIG_LEASE_HOLD_S -as [int] }
+  if ($null -eq $hold -or $hold -lt 60 -or $hold -gt $HoldCeilingS) {
+    Write-Host "::error::[rig-lease] RIG_LEASE_HOLD_S='$($env:RIG_LEASE_HOLD_S)' must be 60..$HoldCeilingS (our ceiling; longer needs a camera-box booking)"
+    exit 1
+  }
   $runUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
-  $body = @{
+  $body = [ordered]@{
     # owner/name: the server checks the holder's run state on GitHub with it.
     repo = "$($env:GITHUB_REPOSITORY)"
     run_id = "$($env:GITHUB_RUN_ID)"
     run_url = $runUrl
     job = "$($env:GITHUB_JOB)"
-    expected_secs = $hold
+    max_hold_s = $hold
+    reason = Get-LeaseReason
+    resources = @("strih-snv", "stream-snv")
   }
   $deadline = $env:RIG_LEASE_DEADLINE_EPOCH -as [double]
   $poll = if ($env:RIG_LEASE_POLL_S) { [int]$env:RIG_LEASE_POLL_S } else { 30 }
@@ -97,13 +126,20 @@ function Invoke-Acquire {
         $id = $r.body.lease_id
         if (-not $id) { throw "acquire answered 200 without a lease_id: $($r.text)" }
         Set-Content -Path $LeaseFile -Value $id -Encoding ascii -NoNewline
+        Set-Content -Path $HoldFile -Value "$([long](Get-NowEpoch)) $hold" -Encoding ascii -NoNewline
         Remove-Item -Path $LostFile -ErrorAction SilentlyContinue
         if ($env:GITHUB_ENV) { "RIG_LEASE_HELD=true" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append }
         $owner = Write-JobOwnerRecord $OwnerFile
         Start-Beat
         $note = if ($r.body.reclaimed) { ", reclaimed from a stale holder" } else { "" }
-        Write-Host "[rig-lease] acquired for $($body.job) until $($r.body.expected_release_at)$note; heartbeat $owner"
+        Write-Host "[rig-lease] acquired for $($body.job) until $($r.body.expected_release_at) (declared hold ${hold}s: $($body.reason))$note; heartbeat $owner"
         return
+      }
+      403 {
+        # Final (camera-box issue 1580): over our ceiling without a booking. Retrying
+        # never helps; the ask is recorded on their side (/rig-lease.json asks).
+        Write-Host "::error::[rig-lease] acquire refused 403 ($($r.text)): a ${hold}s hold needs a camera-box booking -- not starting OBS streaming"
+        exit 1
       }
       409 {
         $holder = Format-Holder $r.body.holder
@@ -113,7 +149,8 @@ function Invoke-Acquire {
           exit 1
         }
         $left = $deadline - $now
-        Write-Host "[rig-lease] held by $holder (heartbeat $($r.body.heartbeat_age_s)s ago) -- waiting, $([math]::Round($left))s of the job's budget left"
+        $queue = if ($null -ne $r.body.queue_position) { ", queue position $($r.body.queue_position)" } else { "" }
+        Write-Host "[rig-lease] held by $holder (heartbeat $($r.body.heartbeat_age_s)s ago$queue) -- waiting, $([math]::Round($left))s of the job's budget left"
         Start-Sleep -Seconds ([math]::Max(1, [math]::Min($poll, [math]::Ceiling($left))))
       }
       0 {
@@ -157,6 +194,15 @@ function Invoke-Beat {
   $owner = Read-JobOwnerRecord $OwnerFile
   if (-not (Test-Path $LeaseFile)) { return }
   $mine = Read-LeaseId
+  $margin = if ($env:RIG_LEASE_EXTEND_MARGIN_S) { [int]$env:RIG_LEASE_EXTEND_MARGIN_S } else { 300 }
+  $step = if ($env:RIG_LEASE_EXTEND_STEP_S) { [int]$env:RIG_LEASE_EXTEND_STEP_S } else { 1800 }
+  $acquiredAt = $null
+  $hold = $null
+  $extendRefused = $false
+  if (Test-Path $HoldFile) {
+    $parts = ([System.IO.File]::ReadAllText($HoldFile).Trim()) -split " "
+    if ($parts.Count -eq 2) { $acquiredAt = $parts[0] -as [double]; $hold = $parts[1] -as [int] }
+  }
   while ($true) {
     Start-Sleep -Seconds $every
     if (Test-JobOwnerGone $owner) {
@@ -174,6 +220,21 @@ function Invoke-Beat {
     if ((Read-LeaseId) -ne $mine) {
       Write-BeatLog "the lease file holds another job's lease now: this heartbeat exits without touching it"
       return
+    }
+    if ($null -ne $acquiredAt -and $null -ne $hold -and -not $extendRefused -and $hold -lt $HoldMaxS -and
+        (Get-NowEpoch) -ge $acquiredAt + $hold - $margin) {
+      # #458: the release no longer slides with the heartbeat. Ask before the hold runs out.
+      $want = [math]::Min($HoldMaxS, $hold + $step)
+      $e = Invoke-LeaseCall "extend" ([ordered]@{ lease_id = $mine; max_hold_s = $want; reason = "$(Get-LeaseReason): still running after ${hold}s" })
+      if ($e.code -eq 200) {
+        $hold = $want
+        Write-BeatLog "hold extended to ${want}s, release at $($e.body.expected_release_at)"
+      } elseif ($e.code -eq 403) {
+        $extendRefused = $true
+        Write-BeatLog "extend to ${want}s refused ($($e.text)): the lease ends ${hold}s after the acquire"
+      } else {
+        Write-BeatLog "extend answered $($e.code): $($e.text) -- asking again next beat"
+      }
     }
     $r = Invoke-LeaseCall "heartbeat" @{ lease_id = $mine }
     if ($r.code -eq 200) { Write-BeatLog "heartbeat ok, release at $($r.body.expected_release_at)"; continue }
@@ -205,6 +266,7 @@ function Invoke-Release {
   if ($beat) { Stop-Process -Id $beat.Id -Force -ErrorAction SilentlyContinue }
   Remove-Item -Path $BeatPidFile -ErrorAction SilentlyContinue
   Remove-Item -Path $OwnerFile -ErrorAction SilentlyContinue
+  Remove-Item -Path $HoldFile -ErrorAction SilentlyContinue
   if (Test-Path $BeatLog) { Write-Host "[rig-lease] heartbeat log:"; Get-Content -Path $BeatLog | ForEach-Object { Write-Host "  $_" } }
   if (Test-Path $LeaseFile) {
     $id = Read-LeaseId
