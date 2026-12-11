@@ -88,9 +88,9 @@ pub mod status_summary;
 pub mod stream_handlers;
 pub mod template_handlers;
 pub mod throughput_endpoints;
-pub mod ui_usage_handlers;
 #[cfg(test)]
 mod ui_usage_control_ids_tests;
+pub mod ui_usage_handlers;
 pub mod uploads_endpoints;
 pub mod websocket;
 pub mod youtube;
