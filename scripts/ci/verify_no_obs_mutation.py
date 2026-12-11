@@ -78,7 +78,12 @@ RESTREAMER_RESTART = re.compile(
     r"systemctl\s+--user\s+(?:kill|restart|start|stop)[^\n]*restreamer|"
     r"\bkill\s+-\S+[^\n]*(?:restreamer|\$rspid)", re.I)
 READINESS_RUN = PS + "obs-readiness-check.ps1"
-REPUBLISH_LINE = re.compile(r"&\s*" + re.escape(PS + "obs-stream.ps1 -Action Republish -GapSeconds") + r" \d+")
+# The gap is a literal, or `$gap` (#408: the dead air follows the deepest real
+# backlog, #454). -GapSeconds is an [int] parameter, so a variable there can
+# only change how long OBS stays stopped, never which OBS action runs.
+REPUBLISH_LINE = re.compile(
+    r"&\s*" + re.escape(PS + "obs-stream.ps1 -Action Republish -GapSeconds") + r" (?:\d+|\$gap)"
+)
 WHOLE_RUNS = {START_RUN, STOP_RUN, ASSERT_RUN, READINESS_RUN, REBASELINE_RUN}
 TEARDOWN_IF = f"always() && env.{MARKER} == 'true'"
 SUCCESS_ONLY = {"", "success()"}

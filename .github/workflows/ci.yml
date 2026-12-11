@@ -6296,7 +6296,7 @@ jobs:
       - name: "GATE: a deliberate OBS stop ends every endpoint without rescue (#408)"
         if: success()
         shell: pwsh
-        timeout-minutes: 12
+        timeout-minutes: 18  # dead air up to 645 s + 120 s resume wait + checks
         run: |
           # #408: the operator stopping the stream in OBS is the end of the
           # program, not an outage. Restreamer's own obs-websocket client sees
@@ -6323,9 +6323,15 @@ jobs:
           if ($aliases.Count -lt 1) { throw "FAILED (#408): no endpoint attached to event $eventId" }
           $maxDelay = ($hostSt.endpoint_details | Measure-Object -Property chunk_delay_secs -Maximum).Maximum
           if (-not $maxDelay -or $maxDelay -lt 0) { $maxDelay = 0 }
-          $gap = 210
-          if (([double]$maxDelay + 45) -gt $gap) {
-            throw "FAILED (#408): the deepest cache (${maxDelay}s) does not drain inside the ${gap}s of dead air; raise -GapSeconds"
+          # #454 (owner ruling "2"): a delayed endpoint never skips content, so
+          # after the outage + crash steps it can sit far behind live (run
+          # 48647585420: e2e rtmp 524.9 s). The dead air must outlast the
+          # deepest REAL backlog (uncapped since 0.29.71), plus 45 s margin;
+          # 210 s stays the floor. Above 600 s the backlog is not a backlog
+          # but a stuck endpoint: fail instead of waiting it out.
+          $gap = [int][math]::Max(210, [math]::Ceiling([double]$maxDelay + 45))
+          if ([double]$maxDelay -gt 600) {
+            throw "FAILED (#408): the deepest cache (${maxDelay}s) is beyond any outage this job injects (> 600 s): an endpoint is stuck, not behind"
           }
           Write-Host "endpoints: [$($aliases -join ', ')], deepest cache ${maxDelay}s, dead air ${gap}s"
 
@@ -6336,7 +6342,7 @@ jobs:
           }
 
           Write-Host "Deliberate OBS stop, ${gap}s of dead air, then the checked restart..."
-          & pwsh -NoProfile -File scripts/ci/obs-stream.ps1 -Action Republish -GapSeconds 210
+          & pwsh -NoProfile -File scripts/ci/obs-stream.ps1 -Action Republish -GapSeconds $gap
           if ($LASTEXITCODE -ne 0) { throw "FAILED: OBS republish for the #408 gate (see the ::error:: line above)" }
 
           # @(): PowerShell 5.1 unrolls a one-row result into a PSCustomObject,
