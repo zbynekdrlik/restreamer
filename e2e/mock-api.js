@@ -1315,8 +1315,90 @@ app.get("/api/v1/diagnostics/pacing", (_req, res) => {
   });
 });
 
+// #457: the dashboard's usage log. Every batch the page POSTs (by fetch as
+// application/json, by navigator.sendBeacon as text/plain) is kept with its
+// content type; GET /api/v1/_test/ui-usage lists them, and the summary
+// aggregates them like rs-core `ui_usage::UsageSummary` (`live` is always 0:
+// the mock has no delivering event).
+let uiUsagePosts = [];
+const UI_USAGE_KINDS = ["click", "change", "submit", "page"];
+app.post("/api/v1/ui-usage", express.text({ type: "text/plain" }), (req, res) => {
+  let body = req.body;
+  if (typeof body === "string") {
+    try {
+      body = JSON.parse(body);
+    } catch (_e) {
+      return res.status(400).send("a usage batch is not JSON");
+    }
+  }
+  const events = body && Array.isArray(body.events) ? body.events : null;
+  const valid =
+    events &&
+    events.length <= 200 &&
+    events.every(
+      (e) =>
+        Number.isInteger(e.ts_ms) &&
+        e.ts_ms >= 0 &&
+        typeof e.page === "string" &&
+        typeof e.control === "string" &&
+        UI_USAGE_KINDS.includes(e.kind),
+    );
+  if (!valid) return res.status(400).send("a usage batch is malformed");
+  const now = Date.now();
+  uiUsagePosts.push({
+    content_type: req.headers["content-type"] || "",
+    events: events.map((e) => ({ ...e, ts_ms: Math.min(e.ts_ms, now) })),
+  });
+  res.status(204).end();
+});
+app.get("/api/v1/ui-usage/summary", (req, res) => {
+  const days = req.query.days === undefined ? 400 : Number(req.query.days);
+  if (!Number.isInteger(days) || days < 1 || days > 400) {
+    return res.status(400).send("days must be a whole number from 1 to 400");
+  }
+  const now = Date.now();
+  const fromMs = now - days * 86400000;
+  const rows = new Map();
+  for (const e of uiUsagePosts.flatMap((p) => p.events)) {
+    if (e.ts_ms < fromMs || e.ts_ms > now) continue;
+    const key = JSON.stringify([e.page, e.control, e.kind]);
+    const row = rows.get(key) || {
+      page: e.page,
+      control: e.control,
+      kind: e.kind,
+      count: 0,
+      dates: new Set(),
+      first_ms: e.ts_ms,
+      last_ms: e.ts_ms,
+      live: 0,
+    };
+    row.count += 1;
+    row.dates.add(new Date(e.ts_ms).toDateString());
+    row.first_ms = Math.min(row.first_ms, e.ts_ms);
+    row.last_ms = Math.max(row.last_ms, e.ts_ms);
+    rows.set(key, row);
+  }
+  const out = [...rows.values()]
+    .map(({ dates, ...row }) => ({ ...row, days_used: dates.size }))
+    .sort((a, b) => b.count - a.count);
+  res.json({
+    now_ms: now,
+    days,
+    from_ms: fromMs,
+    events: out.reduce((n, r) => n + r.count, 0),
+    first_ms: out.length ? Math.min(...out.map((r) => r.first_ms)) : null,
+    rows: out,
+  });
+});
+app.get("/api/v1/_test/ui-usage", (_req, res) => res.json({ posts: uiUsagePosts }));
+app.post("/api/v1/_test/ui-usage-reset", (_req, res) => {
+  uiUsagePosts = [];
+  res.status(204).end();
+});
+
 // Test-only: reset all mock data to initial state between tests
 app.post("/api/v1/__reset", (_req, res) => {
+  uiUsagePosts = [];
   events = JSON.parse(JSON.stringify(initialEvents));
   endpoints = JSON.parse(JSON.stringify(initialEndpoints));
   templates = JSON.parse(JSON.stringify(initialTemplates));

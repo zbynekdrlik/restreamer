@@ -6,6 +6,7 @@ use leptos_router::path;
 
 use crate::components::{AlertGlow, Header, OperatorDashboard, SettingsView, UploadsView};
 use crate::store::DashboardStore;
+use crate::usage::UsageLog;
 use crate::ws;
 
 /// Main application component.
@@ -19,6 +20,9 @@ pub fn App() -> impl IntoView {
 
     view! {
         <Router>
+            // #457: the per-control usage log; inside the Router (it reads the
+            // route), outside Routes (it never unmounts).
+            <UsageLog />
             <div class="app">
                 <AlertGlow />
                 <Header />
