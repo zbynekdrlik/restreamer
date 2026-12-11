@@ -115,10 +115,16 @@ pub fn ChangeKeyModal(
 
     view! {
         <Show when=move || show.get() fallback=|| ()>
-            <div class="modal-overlay" on:click=on_overlay_click>
+            <div
+                class="modal-overlay"
+                data-testid="change-key-overlay"
+                data-usage="control"
+                on:click=on_overlay_click
+            >
                 <div
                     class="change-key-modal"
                     data-testid="change-key-modal"
+                    data-usage="stop"
                     on:click=move |ev| ev.stop_propagation()
                 >
                     <h3>"Change Key"</h3>

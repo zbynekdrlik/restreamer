@@ -5,14 +5,22 @@
 //! change. The server side is rs-core `ui_usage` + rs-api
 //! `ui_usage_handlers`; the reference design is songplayer's #256.
 //!
-//! - An event names its page (the router path), its control (the nearest
-//!   `data-testid`, else `<tag>`: every control carries its own id, pinned
-//!   by rs-api `ui_usage_control_ids_tests`), its kind and `Date.now()`.
+//! - An event names its page (the router path), its control, its kind and
+//!   `Date.now()`. The control is the nearest element that is one
+//!   ([`CONTROL_SELECTOR`]: a native control, or an element marked
+//!   `data-usage="control"`), named by its `data-testid` (else `<tag>`).
+//!   Every control carries its own id: rs-api `ui_usage_control_ids_tests`
+//!   fails one without. A click outside any control is not recorded, nor
+//!   one inside a `data-usage="stop"` container (a modal's body) that sits
+//!   within a marked control (its backdrop).
 //! - A click on a `<label>` of a control is not recorded: the browser
 //!   clicks the control itself next, and that click is.
-//! - A page view counts only while the operator can see the page (visible
-//!   and focused); one shown while it cannot be seen is recorded once it
-//!   can (`focus`, `visibilitychange`).
+//! - A page view counts only once a person used this page life (a click,
+//!   change, submit or key press) and while the page can be seen (visible
+//!   and focused); until then it is owed. The operator window (Tauri) and
+//!   the stream-pp kiosk load the dashboard visible and focused at every
+//!   start, CI restarts included: without the input gate each restart
+//!   would count a view nobody made.
 //! - Events wait in a buffer and go to `POST /api/v1/ui-usage` every 10 s
 //!   when there are any, at once when 200 are waiting, and by
 //!   `navigator.sendBeacon` when the page is hidden.
@@ -42,6 +50,12 @@ const MAX_EVENTS: usize = 200;
 /// A page or a control is clipped to this many characters (the server
 /// refuses a longer one, and with it the whole batch).
 const MAX_TEXT_CHARS: usize = 120;
+
+/// The elements an event is counted on: native controls, plus the
+/// elements the dashboard marks as controls (a clickable strip, a modal
+/// backdrop).
+const CONTROL_SELECTOR: &str =
+    "button, a, input, select, textarea, form, summary, [data-usage=control]";
 
 /// The localStorage key that turns the log off in one browser (any value).
 pub const NO_USAGE_KEY: &str = "restreamer_no_usage";
@@ -144,26 +158,40 @@ impl UsageBuffer {
     }
 }
 
-/// Which page views are recorded: only a page the operator can SEE. The
-/// Tauri window may load the dashboard before the operator looks at it;
-/// such a view is owed until the page can be seen.
+/// Which page views are recorded: a page a PERSON looks at. A view is owed
+/// from the route change until the page can be seen AND a person has used
+/// this page life (any click, change, submit or key press); then it is
+/// recorded once. A window that loads by itself (the operator window at
+/// every Restreamer start) records nothing until someone touches it.
 #[derive(Debug, Default)]
 pub struct PageViews {
     owed: bool,
+    used: bool,
 }
 
 impl PageViews {
     /// The shown page changed; `seen` = the operator can see it now.
     /// Whether to record its view now.
     pub fn changed(&mut self, seen: bool) -> bool {
-        self.owed = !seen;
-        seen
+        self.owed = true;
+        self.take_due(seen)
     }
 
     /// The page may have come into view. Whether the owed view is recorded
-    /// now (once).
+    /// now.
     pub fn came_into_view(&mut self, seen: bool) -> bool {
-        let due = self.owed && seen;
+        self.take_due(seen)
+    }
+
+    /// A person used the page. Whether the owed view is recorded now
+    /// (before the use itself).
+    pub fn used(&mut self, seen: bool) -> bool {
+        self.used = true;
+        self.take_due(seen)
+    }
+
+    fn take_due(&mut self, seen: bool) -> bool {
+        let due = self.owed && self.used && seen;
         if due {
             self.owed = false;
         }
@@ -194,6 +222,7 @@ fn install(pathname: Memo<String>) {
     };
     for kind in [UsageKind::Click, UsageKind::Change, UsageKind::Submit] {
         let listener = Closure::wrap(Box::new(move |ev: web_sys::Event| {
+            record_use(pathname);
             record_target(kind, &ev, pathname);
         }) as Box<dyn FnMut(web_sys::Event)>);
         // Capture phase: recorded before the control's own handler runs, so
@@ -205,6 +234,16 @@ fn install(pathname: Memo<String>) {
         );
         listener.forget();
     }
+    // A key press is a use too (it is not recorded as a control use).
+    let on_key = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
+        record_use(pathname);
+    }) as Box<dyn FnMut(web_sys::Event)>);
+    let _ = document.add_event_listener_with_callback_and_bool(
+        "keydown",
+        on_key.as_ref().unchecked_ref(),
+        true,
+    );
+    on_key.forget();
     let on_visibility = Closure::wrap(Box::new(move |_ev: web_sys::Event| {
         if page_hidden() {
             send_beacon();
@@ -268,11 +307,34 @@ fn seen() -> bool {
 }
 
 fn record_owed_view(pathname: Memo<String>) {
-    if VIEWS.with(|views| views.borrow_mut().came_into_view(seen()))
-        && let Some(shown) = pathname.try_get_untracked()
-    {
+    if VIEWS.with(|views| views.borrow_mut().came_into_view(seen())) {
+        record_page_view(pathname);
+    }
+}
+
+/// A person used the page: the view it owes goes first.
+fn record_use(pathname: Memo<String>) {
+    if VIEWS.with(|views| views.borrow_mut().used(seen())) {
+        record_page_view(pathname);
+    }
+}
+
+fn record_page_view(pathname: Memo<String>) {
+    if let Some(shown) = pathname.try_get_untracked() {
         record(UsageEvent::new(now_ms(), &shown, "", UsageKind::Page));
     }
+}
+
+/// The control an event on `element` counts for: the nearest
+/// [`CONTROL_SELECTOR`] match, unless a `data-usage="stop"` container lies
+/// between them (a click in a modal's body is not one on its backdrop).
+fn control_of(element: &web_sys::Element) -> Option<web_sys::Element> {
+    let control = element.closest(CONTROL_SELECTOR).ok().flatten()?;
+    let stop = element.closest("[data-usage=stop]").ok().flatten();
+    if stop.is_some_and(|stop| stop != control && control.contains(Some(stop.unchecked_ref()))) {
+        return None;
+    }
+    Some(control)
 }
 
 /// A click inside a `<label>` that labels a control, other than on the
@@ -301,12 +363,15 @@ fn record_target(kind: UsageKind, ev: &web_sys::Event, pathname: Memo<String>) {
     if kind == UsageKind::Click && is_label_relay(&element) {
         return;
     }
-    let testid = element
+    let Some(control) = control_of(&element) else {
+        return;
+    };
+    let testid = control
         .closest("[data-testid]")
         .ok()
         .flatten()
         .and_then(|found| found.get_attribute("data-testid"));
-    let control = control_name(testid.as_deref(), &element.tag_name());
+    let control = control_name(testid.as_deref(), &control.tag_name());
     let Some(shown) = pathname.try_get_untracked() else {
         return;
     };
@@ -407,10 +472,23 @@ mod tests {
     }
 
     #[test]
+    fn a_page_view_is_owed_until_a_person_used_the_page() {
+        let mut views = PageViews::default();
+        // The window loads visible and focused, nobody touches it.
+        assert!(!views.changed(true));
+        assert!(!views.came_into_view(true));
+        // The first use records the owed view, once.
+        assert!(views.used(true));
+        assert!(!views.used(true));
+        assert!(!views.came_into_view(true));
+        // After a use, a route change records at once.
+        assert!(views.changed(true));
+    }
+
+    #[test]
     fn a_page_view_is_owed_until_it_can_be_seen() {
         let mut views = PageViews::default();
-        assert!(views.changed(true));
-        assert!(!views.came_into_view(true));
+        assert!(!views.used(false));
         assert!(!views.changed(false));
         assert!(!views.came_into_view(false));
         assert!(views.came_into_view(true));

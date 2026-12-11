@@ -1802,6 +1802,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: leptos-ui
+      - name: "Leptos UI unit tests (#457)"
+        # leptos-ui is outside the workspace, so `cargo test --workspace`
+        # never runs its tests (the usage log's client rules among them).
+        working-directory: leptos-ui
+        run: cargo test --lib
       - name: Set build version and timestamp
         run: |
           VERSION=$(grep '^version' Cargo.toml | head -1 | sed 's/.*"\(.*\)".*/\1/')

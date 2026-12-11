@@ -62,8 +62,17 @@ pub fn AddEndpointModal(show: RwSignal<bool>) -> impl IntoView {
 
     view! {
         <Show when=move || show.get() fallback=|| ()>
-            <div class="modal-overlay" on:click=on_overlay_click>
-                <div class="add-endpoint-modal" on:click=move |ev| ev.stop_propagation()>
+            <div
+                class="modal-overlay"
+                data-testid="add-endpoint-overlay"
+                data-usage="control"
+                on:click=on_overlay_click
+            >
+                <div
+                    class="add-endpoint-modal"
+                    data-usage="stop"
+                    on:click=move |ev| ev.stop_propagation()
+                >
                     <h3>"Add Endpoint"</h3>
                     <div class="modal-endpoint-list">
                         {move || {
@@ -75,6 +84,8 @@ pub fn AddEndpointModal(show: RwSignal<bool>) -> impl IntoView {
                                 view! {
                                     <div
                                         class="modal-endpoint-row"
+                                        data-testid="add-endpoint-pick"
+                                        data-usage="control"
                                         class:selected=is_selected
                                         on:click=move |_| selected_ep_id.set(Some(ep_id))
                                     >

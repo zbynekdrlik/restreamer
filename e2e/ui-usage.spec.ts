@@ -207,9 +207,74 @@ test("an automated session and a browser with restreamer_no_usage send nothing",
   }
 });
 
+test("a page loaded and left untouched records no view (the operator window's own start)", async ({
+  page,
+  request,
+}) => {
+  watchConsole(page);
+  await asAPerson(page);
+  await page.goto("/");
+  await expect(page.locator(".audit-panel")).toBeVisible();
+  await page.reload();
+  await expect(page.locator(".audit-panel")).toBeVisible();
+  await hide(page);
+  await page.waitForTimeout(1000);
+  expect(await posts(request), "no input, no view").toEqual([]);
+});
+
+test("a view owed while the page cannot be seen is recorded once it is seen and used", async ({
+  page,
+  request,
+}) => {
+  watchConsole(page);
+  await asAPerson(page);
+  // The window is not focused at load (a Tauri window behind OBS).
+  await page.addInitScript(() => {
+    let focused = false;
+    document.hasFocus = () => focused;
+    (window as unknown as { rsFocus: () => void }).rsFocus = () => {
+      focused = true;
+      window.dispatchEvent(new Event("focus"));
+    };
+  });
+  await page.goto("/");
+  await expect(page.locator(".audit-panel")).toBeVisible();
+  // A key press while unfocused: a use, but the page cannot be seen yet.
+  await page.keyboard.press("Shift");
+  await page.evaluate(() => (window as unknown as { rsFocus: () => void }).rsFocus());
+  await hide(page);
+  await expect.poll(() => recorded(request), { timeout: 5000 }).toEqual([
+    { page: "/", control: "", kind: "page" },
+  ]);
+});
+
+test("a click on a modal backdrop counts, a click inside the modal does not", async ({
+  page,
+  request,
+}) => {
+  watchConsole(page);
+  await asAPerson(page);
+  await page.goto("/settings");
+  await page.getByTestId("event-new-from-template").click();
+  const overlay = page.getByTestId("template-modal-overlay");
+  await expect(overlay).toBeVisible();
+  // Inside the modal's body (a heading, no control): not counted.
+  await page.getByRole("heading", { name: "New Event from Template" }).click();
+  await expect(overlay).toBeVisible();
+  // On the backdrop itself: the dismiss control.
+  await overlay.click({ position: { x: 5, y: 5 } });
+  await expect(overlay).toBeHidden();
+  await hide(page);
+  await expect.poll(() => recorded(request), { timeout: 5000 }).toEqual([
+    { page: "/settings", control: "", kind: "page" },
+    { page: "/settings", control: "event-new-from-template", kind: "click" },
+    { page: "/settings", control: "template-modal-overlay", kind: "click" },
+  ]);
+});
+
 test("every control rendered on every page carries its own data-testid", async ({ page }) => {
   watchConsole(page);
-  const CONTROLS = "button, input, select, textarea, a[href], form";
+  const CONTROLS = "button, input, select, textarea, a[href], form, [data-usage=control]";
   const missing = async (where: string) =>
     (
       await page.locator(CONTROLS).evaluateAll((els) =>

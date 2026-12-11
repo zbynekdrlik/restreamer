@@ -37,7 +37,13 @@ pub fn UploadStrip() -> impl IntoView {
     };
 
     view! {
-        <div class="upload-strip" on:click=on_click title="S3 upload telemetry — click for detail">
+        <div
+            class="upload-strip"
+            data-testid="upload-strip"
+            data-usage="control"
+            on:click=on_click
+            title="S3 upload telemetry — click for detail"
+        >
             <span class="upload-strip__rate">
                 {move || format!("Upload: {:.1} c/s", stats.get().chunks_per_sec)}
             </span>

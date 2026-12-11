@@ -1341,6 +1341,9 @@ app.post("/api/v1/ui-usage", express.text({ type: "text/plain" }), (req, res) =>
         e.ts_ms >= 0 &&
         typeof e.page === "string" &&
         typeof e.control === "string" &&
+        // 120 characters (code points, like Rust's chars()), as rs-core.
+        [...e.page].length <= 120 &&
+        [...e.control].length <= 120 &&
         UI_USAGE_KINDS.includes(e.kind),
     );
   if (!valid) return res.status(400).send("a usage batch is malformed");

@@ -222,3 +222,26 @@ async fn an_empty_summary_has_no_first_use() {
     assert!(s.rows.is_empty());
     assert_eq!(s.from_ms, s.now_ms - 400 * DAY);
 }
+
+#[tokio::test]
+async fn a_body_over_the_limit_is_refused_before_it_is_parsed() {
+    let state = test_state().await;
+    let pad = "x".repeat(super::MAX_BODY_BYTES);
+    let body = format!(r#"{{"events":[],"pad":"{pad}"}}"#);
+    let (status, _) = post(&state, "application/json", body).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(rows_in_table(&state).await, 0);
+}
+
+#[tokio::test]
+async fn a_full_batch_under_the_limit_is_taken() {
+    let state = test_state().await;
+    let long = "\u{e9}".repeat(120);
+    let now = now_ms();
+    let events: Vec<(i64, &str, &str, &str)> = (0..200)
+        .map(|_| (now, long.as_str(), long.as_str(), "click"))
+        .collect();
+    let (status, body) = post(&state, "application/json", batch(&events)).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(rows_in_table(&state).await, 200);
+}

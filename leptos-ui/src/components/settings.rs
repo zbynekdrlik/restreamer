@@ -743,9 +743,15 @@ fn EventsManagement() -> impl IntoView {
 
             // Template picker modal
             <Show when=move || show_template_modal.get() fallback=|| ()>
-                <div class="modal-overlay" on:click=move |_| show_template_modal.set(false)>
+                <div
+                    class="modal-overlay"
+                    data-testid="template-modal-overlay"
+                    data-usage="control"
+                    on:click=move |_| show_template_modal.set(false)
+                >
                     <div
                         class="confirm-modal"
+                        data-usage="stop"
                         on:click=move |ev| ev.stop_propagation()
                     >
                         <h3 class="confirm-modal-title">"New Event from Template"</h3>

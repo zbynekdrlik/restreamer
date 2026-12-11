@@ -253,7 +253,15 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
         )
         .route("/av-gate/status", get(crate::av_gate_handlers::status))
         // Dashboard usage log (#457): every control use, and its summary.
-        .route("/ui-usage", post(crate::ui_usage_handlers::post_ui_usage))
+        .route(
+            "/ui-usage",
+            post(crate::ui_usage_handlers::post_ui_usage)
+                // 200 events of at most 2 x 120 characters fit in a few tens
+                // of KiB; refuse anything bigger before it is parsed.
+                .layer(DefaultBodyLimit::max(
+                    crate::ui_usage_handlers::MAX_BODY_BYTES,
+                )),
+        )
         .route(
             "/ui-usage/summary",
             get(crate::ui_usage_handlers::get_ui_usage_summary),

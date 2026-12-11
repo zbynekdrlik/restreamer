@@ -14,8 +14,9 @@
 //!   [`parse_batch`]: a typed parse (never `serde_json::Value`), the bounds
 //!   of [`check_batch`], every stamp capped at the server's clock. Anything
 //!   else is refused whole with [`BATCH_REFUSAL`]. `leptos-ui` mirrors the
-//!   shape (it is outside the workspace and wasm-only); the Playwright spec
-//!   `e2e/ui-usage.spec.ts` pins the wire.
+//!   shape (it is outside the workspace and wasm-only); the client's own
+//!   serialization (`usage.rs` `the_wire_matches_the_server`) is parsed
+//!   here by `the_clients_serialized_batch_parses`.
 //! - **The summary.** [`SUMMARY_PATH`]`?days=N` ([`parse_days`]) answers a
 //!   [`UsageSummary`].
 
@@ -163,7 +164,10 @@ pub struct UsageRow {
     pub days_used: i64,
     pub first_ms: i64,
     pub last_ms: i64,
-    /// The uses while a streaming event was delivering (the live window).
+    /// The uses recorded while a streaming event was delivering: each
+    /// batch is flagged when it ARRIVES (up to the client's 10 s flush
+    /// after the use), and any delivering event counts, CI's `E2E-Test`
+    /// included.
     pub live: i64,
 }
 

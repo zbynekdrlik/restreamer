@@ -137,3 +137,30 @@ fn a_summary_totals_its_rows() {
     assert_eq!(empty.events, 0);
     assert_eq!(empty.first_ms, None);
 }
+
+/// The literal leptos-ui's `usage.rs` test `the_wire_matches_the_server`
+/// pins for the client's serialization: the server must take it.
+const CLIENT_WIRE: &str =
+    r#"{"events":[{"ts_ms":5,"page":"/settings","control":"","kind":"page"}]}"#;
+
+#[test]
+fn the_clients_serialized_batch_parses() {
+    let batch = parse_batch(CLIENT_WIRE.as_bytes(), 10).unwrap();
+    assert_eq!(
+        batch.events,
+        vec![event(5, "/settings", "", UsageKind::Page)]
+    );
+}
+
+#[test]
+fn a_full_batch_of_the_longest_texts_fits_the_body_limit() {
+    // rs-api's route limit (256 KiB) must take the largest valid batch:
+    // 200 events, page and control at the cap in 4-byte characters.
+    let long = "\u{1F600}".repeat(MAX_TEXT_CHARS);
+    let batch = UsageBatch {
+        events: vec![event(i64::MAX, &long, &long, UsageKind::Submit); MAX_EVENTS],
+    };
+    assert_eq!(check_batch(&batch), Ok(()));
+    let bytes = serde_json::to_vec(&batch).unwrap().len();
+    assert!(bytes < 256 * 1024, "{bytes} bytes");
+}

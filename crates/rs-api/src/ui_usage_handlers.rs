@@ -27,6 +27,11 @@ use tracing::{debug, info, warn};
 
 use crate::state::AppState;
 
+/// The largest body `POST /api/v1/ui-usage` reads (the route's
+/// `DefaultBodyLimit`): a full batch (200 events, page and control at most
+/// 120 characters each, up to 4 bytes per character) is under 220 KiB.
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
+
 /// `POST /api/v1/ui-usage`.
 pub async fn post_ui_usage(State(state): State<AppState>, body: Bytes) -> Response {
     let now_ms = chrono::Utc::now().timestamp_millis();

@@ -37,7 +37,11 @@ pub fn EndpointRemoveConfirmModal(
     view! {
         <Show when=move || visible.get()>
             <div class="modal__backdrop">
-                <div class="endpoint-remove-modal" on:click=move |ev| ev.stop_propagation()>
+                <div
+                    class="endpoint-remove-modal"
+                    data-usage="stop"
+                    on:click=move |ev| ev.stop_propagation()
+                >
                     <h3>"Remove last endpoint"</h3>
                     <p>
                         "Removing "
