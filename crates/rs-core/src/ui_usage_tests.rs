@@ -88,6 +88,15 @@ fn the_event_cap_is_exact() {
 }
 
 #[test]
+fn a_stamp_of_zero_is_taken_only_a_negative_one_is_refused() {
+    let at = |ts_ms| UsageBatch {
+        events: vec![event(ts_ms, "/", "x", UsageKind::Click)],
+    };
+    assert_eq!(check_batch(&at(0)), Ok(()));
+    assert_eq!(check_batch(&at(-1)), Err(BATCH_REFUSAL));
+}
+
+#[test]
 fn an_empty_batch_is_taken() {
     assert_eq!(parse_batch(br#"{"events":[]}"#, 1).unwrap().events, vec![]);
 }
