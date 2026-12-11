@@ -250,3 +250,17 @@ INSERT OR IGNORE INTO template_endpoints (template_id, endpoint_id)
 DROP TABLE event_endpoints_v31_keep;
 DROP TABLE template_endpoints_v31_keep
 "#;
+
+/// V33 (#457): the dashboard's usage log, one row per recorded use of a
+/// control (`rs_core::ui_usage`). `live` = an event was delivering when the
+/// batch arrived. Read by `ts_ms` only (the summary window and the prune).
+pub(crate) const MIGRATION_V33_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS ui_usage (
+    ts_ms   INTEGER NOT NULL,
+    page    TEXT    NOT NULL,
+    control TEXT    NOT NULL,
+    kind    TEXT    NOT NULL,
+    live    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_ui_usage_ts ON ui_usage (ts_ms)
+"#;
