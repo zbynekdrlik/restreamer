@@ -223,7 +223,8 @@ def run_cli(tmp: Path, name: str, scenario: dict, *args: str, extra_env: dict | 
     outputs = dict(
         line.split("=", 1) for line in (out.read_text().splitlines() if out.exists() else [])
     )
-    argv = [json.loads(x) for x in (d / "argv.log").read_text().splitlines()]
+    log = d / "argv.log"
+    argv = [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
     return p, outputs, argv
 
 
