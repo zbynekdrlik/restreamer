@@ -21,16 +21,22 @@ gloo-utils = "0.2"
 gloo-timers = { version = "0.3", features = ["futures"] }
 web-sys = { version = "0.3", features = [
     "console",
+    "Document",
+    "Element",
     "Event",
     "EventTarget",
     "File",
     "FileList",
     "FormData",
     "HtmlInputElement",
+    "HtmlLabelElement",
     "Location",
+    "Navigator",
+    "Node",
     "Request",
     "RequestInit",
     "Response",
+    "Storage",
     "Window",
 ] }
 leptos_router = "0.7"

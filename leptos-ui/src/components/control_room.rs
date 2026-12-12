@@ -477,7 +477,7 @@ fn ControlRoomView(dest: RoomDestination) -> impl IntoView {
                 <span class="cr-room__account" data-testid="cr-room-account" title="Prihlás sa týmto účtom">
                     {account_line(&dest)}
                 </span>
-                <button class="cr-btn" on:click=move |_| editing.update(|e| *e = !*e)>"Zmeniť účet"</button>
+                <button data-testid="cr-account-edit" class="cr-btn" on:click=move |_| editing.update(|e| *e = !*e)>"Zmeniť účet"</button>
                 <span class="cr-room__status" data-testid="cr-room-status">{move || status.get()}</span>
             </header>
             <Show when=move || editing.get()>
@@ -493,14 +493,14 @@ fn ControlRoomView(dest: RoomDestination) -> impl IntoView {
                 </div>
             </Show>
             <div class="cr-room__bar">
-                <button class="cr-btn" title="Späť" on:click=move |_| send(r#"{"t":"back"}"#.into())>"←"</button>
+                <button data-testid="cr-nav-back" class="cr-btn" title="Späť" on:click=move |_| send(r#"{"t":"back"}"#.into())>"←"</button>
                 <input
                     class="cr-input cr-room__url"
                     data-testid="cr-url"
                     prop:value=move || url.get()
                     on:input=move |ev| url.set(event_target_value(&ev))
                 />
-                <button
+                <button data-testid="cr-nav-open-url"
                     class="cr-btn"
                     on:click=move |_| send(serde_json::json!({"t": "nav", "url": url.get_untracked()}).to_string())
                 >
@@ -517,7 +517,7 @@ fn ControlRoomView(dest: RoomDestination) -> impl IntoView {
                 >
                     "⟳ Obnoviť"
                 </button>
-                <button class="cr-btn" title="Znova pripojiť obraz" on:click=move |_| {
+                <button data-testid="cr-reconnect-video" class="cr-btn" title="Znova pripojiť obraz" on:click=move |_| {
                     viewer.set_value(None);
                     attach();
                 }>"↻"</button>

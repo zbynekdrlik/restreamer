@@ -37,6 +37,9 @@ pub mod drift;
 
 pub mod metrics;
 
+pub mod ui_usage;
+pub use ui_usage::{insert_ui_usage_batch, prune_ui_usage, ui_usage_summary_rows};
+
 #[cfg(test)]
 mod tests;
 

@@ -177,14 +177,14 @@ pub fn AuditPanel() -> impl IntoView {
             <header class="audit-panel__header">
                 <h3>"Activity"</h3>
                 <label class="audit-panel__group-toggle">
-                    <input
+                    <input data-testid="audit-group-bursts"
                         type="checkbox"
                         prop:checked=move || group_bursts.get()
                         on:change=move |ev| set_group_bursts.set(event_target_checked(&ev))
                     />
                     "Group bursts"
                 </label>
-                <select
+                <select data-testid="audit-source-filter"
                     class="audit-panel__filter"
                     on:change=move |ev| {
                         let v = event_target_value(&ev);
