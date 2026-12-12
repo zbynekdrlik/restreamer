@@ -126,6 +126,36 @@ fn liveness_cap(seed_elapsed: Duration) -> Duration {
     LIVENESS_CAP_FLOOR.max(seed_elapsed * LIVENESS_CAP_SEED_FACTOR)
 }
 
+/// How long the claim phase may go without a new seeded claim (or, once every
+/// seeded chunk is claimed, without finishing) before it counts as hung.
+const STALL_LIMIT: Duration = Duration::from_secs(30);
+
+/// Progress-based liveness watchdog for the claim phase (#382). It trips only
+/// when the seeded-claim count stops moving for STALL_LIMIT, so a slow but
+/// progressing drain on a starved runner never fails, while a pick or a
+/// committer that never returns still does.
+struct ProgressWatch {
+    last: usize,
+    since: Duration,
+}
+
+impl ProgressWatch {
+    fn new() -> Self {
+        Self {
+            last: 0,
+            since: Duration::ZERO,
+        }
+    }
+
+    /// `progress` = seeded chunks claimed so far, `now` = time since the claim
+    /// phase started. Returns true when the phase counts as hung.
+    fn hung(&mut self, progress: usize, now: Duration) -> bool {
+        // RED skeleton: the old total-duration cap.
+        let _ = (progress, self.last, self.since);
+        now >= LIVENESS_CAP_FLOOR
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn picker_no_busy_storm_under_production_write_mix() {
     // A directory, not a NamedTempFile: its drop also removes SQLite's
@@ -449,4 +479,36 @@ fn only_an_immediate_busy_is_the_storm() {
     assert!(is_storm_busy(Duration::from_millis(4499)));
     assert!(!is_storm_busy(Duration::from_millis(4500)));
     assert!(!is_storm_busy(Duration::from_millis(5426)));
+}
+
+#[test]
+fn a_drain_that_keeps_progressing_past_a_minute_is_not_hung() {
+    // Dev run 48857541373: all 800 claimed, 0 errors, yet a 60 s total cap
+    // fired. A slow drain that keeps claiming must never count as a hang.
+    let mut w = ProgressWatch::new();
+    for step in 1..=24usize {
+        let now = Duration::from_secs(5 * step as u64);
+        assert!(!w.hung(step, now), "progressing drain flagged at {now:?}");
+    }
+}
+
+#[test]
+fn no_new_claim_for_the_stall_limit_is_hung() {
+    let mut w = ProgressWatch::new();
+    assert!(!w.hung(5, Duration::from_secs(1)));
+    assert!(!w.hung(5, Duration::from_millis(30_999)));
+    assert!(
+        w.hung(5, Duration::from_secs(31)),
+        "exactly STALL_LIMIT quiet"
+    );
+}
+
+#[test]
+fn a_phase_that_never_finishes_after_the_last_claim_is_hung() {
+    // Every seeded chunk claimed at 2 s, then a worker or committer never
+    // returns: the count stops moving, so the watch trips 30 s later.
+    let mut w = ProgressWatch::new();
+    assert!(!w.hung(800, Duration::from_secs(2)));
+    assert!(!w.hung(800, Duration::from_secs(20)));
+    assert!(w.hung(800, Duration::from_secs(32)));
 }
