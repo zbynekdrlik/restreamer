@@ -32,10 +32,11 @@
 //! tolerated up to SLOW_BUSY_CAP per run.
 //!
 //! The run is COUNT-based, not time-boxed (#382): the workers drain until every
-//! seeded chunk is claimed, however long a loaded runner takes. A liveness cap
-//! of max(60 s, 10x the measured seed time) bounds it; it trips on a hang, a
-//! deadlock, or a drain more than 10x slower than serial seeding on the same
-//! runner, never on plain runner slowness. The old shape (claim for 4 s, then require >= 100 claims) failed on a
+//! seeded chunk is claimed, however long a loaded runner takes. A progress
+//! watchdog bounds it: it trips when no new seeded chunk is claimed for
+//! STALL_LIMIT (or the phase does not finish STALL_LIMIT after the last claim),
+//! never on plain runner slowness. A 60 s total cap fired with all 800 chunks
+//! claimed and zero errors (dev run 48857541373). The old shape (claim for 4 s, then require >= 100 claims) failed on a
 //! starved Windows runner with no logic fault (PR run 37558129876: 19 claims).
 
 use std::collections::{HashMap, HashSet};
@@ -107,25 +108,6 @@ fn note_busy(
     }
 }
 
-/// Floor of the liveness cap on the whole claim phase. It is NOT a throughput
-/// target: a correct picker drains 800 chunks in about 0.5 s on a normal host.
-const LIVENESS_CAP_FLOOR: Duration = Duration::from_secs(60);
-
-/// How many seed-phase durations the claim phase may take before the cap
-/// trips. Seeding is 800 serial INSERTs; draining is at least 2 serialised
-/// writes per seeded chunk (the claim UPDATE + `record_upload_success`) plus
-/// the committer writes, so a correct picker needs about 2-3x the seed time.
-const LIVENESS_CAP_SEED_FACTOR: u32 = 10;
-
-/// The liveness cap, scaled to THIS runner's measured write speed. A starved
-/// CI runner (#382: a Windows job whose seeding alone took ~80 s) gets a
-/// proportionally longer cap, so only a real hang (a pick that never returns,
-/// a pool deadlock) or a drain more than 10x slower than serial seeding on the
-/// same runner trips it, never plain runner slowness.
-fn liveness_cap(seed_elapsed: Duration) -> Duration {
-    LIVENESS_CAP_FLOOR.max(seed_elapsed * LIVENESS_CAP_SEED_FACTOR)
-}
-
 /// How long the claim phase may go without a new seeded claim (or, once every
 /// seeded chunk is claimed, without finishing) before it counts as hung.
 const STALL_LIMIT: Duration = Duration::from_secs(30);
@@ -150,9 +132,12 @@ impl ProgressWatch {
     /// `progress` = seeded chunks claimed so far, `now` = time since the claim
     /// phase started. Returns true when the phase counts as hung.
     fn hung(&mut self, progress: usize, now: Duration) -> bool {
-        // RED skeleton: the old total-duration cap.
-        let _ = (progress, self.last, self.since);
-        now >= LIVENESS_CAP_FLOOR
+        if progress != self.last {
+            self.last = progress;
+            self.since = now;
+            return false;
+        }
+        now.saturating_sub(self.since) >= STALL_LIMIT
     }
 }
 
@@ -188,7 +173,6 @@ async fn picker_no_busy_storm_under_production_write_mix() {
         seeded_ids.insert(id);
     }
     let seed_elapsed = seed_started.elapsed();
-    let cap = liveness_cap(seed_elapsed);
     assert_eq!(seeded_ids.len(), SEED, "seeding produced duplicate ids");
     let seeded_ids = Arc::new(seeded_ids);
 
@@ -350,16 +334,16 @@ async fn picker_no_busy_storm_under_production_write_mix() {
         }));
     }
 
-    // The liveness cap wraps the WHOLE claim phase in one timeout, so it also
-    // trips when a single pick (or commit) never returns, not only when the
-    // worker loop is slow. On a trip, abort every task so the test fails fast
+    // The progress watch covers the WHOLE claim phase, so it also trips when a
+    // single pick (or commit) never returns, not only when the worker loop
+    // stops claiming. On a trip, abort every task so the test fails fast
     // instead of leaving them running against the pool.
     let abort_handles: Vec<_> = workers
         .iter()
         .chain(committers.iter())
         .map(|h| h.abort_handle())
         .collect();
-    let phase = tokio::time::timeout(cap, async {
+    let phase = async {
         for h in workers {
             h.await.expect("claimer worker panicked");
         }
@@ -367,10 +351,22 @@ async fn picker_no_busy_storm_under_production_write_mix() {
         for h in committers {
             h.await.expect("committer task panicked");
         }
-    })
-    .await;
+    };
+    tokio::pin!(phase);
+    let mut watch = ProgressWatch::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let cap_hit = loop {
+        tokio::select! {
+            _ = &mut phase => break false,
+            _ = tick.tick() => {
+                if watch.hung(seeded_claimed.load(Ordering::SeqCst), started.elapsed()) {
+                    break true;
+                }
+            }
+        }
+    };
     let elapsed = started.elapsed();
-    let cap_hit = phase.is_err();
+    let last_claim_at = watch.since;
     if cap_hit {
         for h in &abort_handles {
             h.abort();
@@ -395,7 +391,7 @@ async fn picker_no_busy_storm_under_production_write_mix() {
          {total_claims} claims in total (incl. committer-inserted), \
          {busy} storm BUSY, {slow_busy} BUSY after a full busy_timeout (slow writer), \
          {other} other claim/mark errors, {rounds} committer rounds ok, \
-         elapsed {elapsed:?} (seed {seed_elapsed:?}, cap {cap:?})"
+         elapsed {elapsed:?} (seed {seed_elapsed:?}, last seeded claim at {last_claim_at:?})"
     );
 
     // Liveness: a distinct message, so a hang is never mistaken for the BUSY
@@ -403,10 +399,10 @@ async fn picker_no_busy_storm_under_production_write_mix() {
     // seeded row or a BUSY storm can also keep the workers from finishing.
     assert!(
         !cap_hit,
-        "liveness cap hit: only {seeded_done}/{SEED} seeded chunks claimed after \
-         {cap:?} (seeding took {seed_elapsed:?}) — the picker or a committer hung \
-         or deadlocked, or the drain ran more than 10x slower than serial \
-         seeding. {busy} storm BUSY, {slow_busy} slow-writer BUSY, {other} other \
+        "claim phase stalled: {seeded_done}/{SEED} seeded chunks claimed, the last \
+         at {last_claim_at:?}, then nothing for {STALL_LIMIT:?} (phase ran \
+         {elapsed:?}, seeding took {seed_elapsed:?}) — the picker or a committer \
+         hung or deadlocked. {busy} storm BUSY, {slow_busy} slow-writer BUSY, {other} other \
          claim/mark errors, {} seeded ids \
          never claimed (first: {:?})",
         missing.len(),
