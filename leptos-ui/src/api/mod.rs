@@ -199,7 +199,7 @@ extern "C" {
     fn js_is_tauri() -> bool;
 }
 
-fn api_base() -> String {
+pub(crate) fn api_base() -> String {
     compute_api_base()
 }
 

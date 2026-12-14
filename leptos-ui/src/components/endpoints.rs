@@ -214,13 +214,13 @@ pub fn EndpointsView() -> impl IntoView {
             })}
 
             <div class="create-form">
-                <input
+                <input data-testid="endpoint-new-alias"
                     type="text"
                     placeholder="Alias (e.g. YouTube)"
                     prop:value=move || new_alias.get()
                     on:input=move |ev| set_new_alias.set(event_target_value(&ev))
                 />
-                <select
+                <select data-testid="endpoint-new-type"
                     on:change=move |ev| set_new_type.set(event_target_value(&ev))
                 >
                     <option value="YT_RTMP" selected=move || new_type.get() == "YT_RTMP">"YouTube RTMP"</option>
@@ -239,13 +239,13 @@ pub fn EndpointsView() -> impl IntoView {
                         on:input=move |ev| set_new_url.set(event_target_value(&ev))
                     />
                 })}
-                <input
+                <input data-testid="endpoint-new-key"
                     type="text"
                     placeholder="Stream key..."
                     prop:value=move || new_key.get()
                     on:input=move |ev| set_new_key.set(event_target_value(&ev))
                 />
-                <button on:click=on_create>"Add Endpoint"</button>
+                <button data-testid="endpoint-create" on:click=on_create>"Add Endpoint"</button>
             </div>
 
             <div class="endpoint-list">
@@ -267,7 +267,7 @@ pub fn EndpointsView() -> impl IntoView {
                                         <div class="endpoint-edit-form">
                                             <div class="edit-row">
                                                 <label>"Alias"</label>
-                                                <input
+                                                <input data-testid="endpoint-edit-alias"
                                                     type="text"
                                                     prop:value=move || edit_alias.get()
                                                     on:input=move |ev| set_edit_alias.set(event_target_value(&ev))
@@ -275,7 +275,7 @@ pub fn EndpointsView() -> impl IntoView {
                                             </div>
                                             <div class="edit-row">
                                                 <label>"Type"</label>
-                                                <select
+                                                <select data-testid="endpoint-edit-type"
                                                     on:change=move |ev| set_edit_type.set(event_target_value(&ev))
                                                 >
                                                     <option value="YT_RTMP" selected=move || edit_type.get() == "YT_RTMP">"YouTube RTMP"</option>
@@ -308,7 +308,7 @@ pub fn EndpointsView() -> impl IntoView {
                                                         prop:value=move || edit_key.get()
                                                         on:input=move |ev| set_edit_key.set(event_target_value(&ev))
                                                     />
-                                                    <button
+                                                    <button data-testid="endpoint-edit-key-toggle"
                                                         type="button"
                                                         class="toggle-key-btn"
                                                         on:click=move |_| set_show_edit_key.set(!show_edit_key.get())
@@ -384,7 +384,7 @@ pub fn EndpointsView() -> impl IntoView {
                                             })}
                                             <div class="edit-row checkboxes">
                                                 <label class="checkbox-label">
-                                                    <input
+                                                    <input data-testid="endpoint-edit-enabled"
                                                         type="checkbox"
                                                         prop:checked=move || edit_enabled.get()
                                                         on:change=move |ev| set_edit_enabled.set(event_target_checked(&ev))
@@ -392,7 +392,7 @@ pub fn EndpointsView() -> impl IntoView {
                                                     "Enabled"
                                                 </label>
                                                 <label class="checkbox-label">
-                                                    <input
+                                                    <input data-testid="endpoint-edit-fast"
                                                         type="checkbox"
                                                         prop:checked=move || edit_fast.get()
                                                         on:change=move |ev| set_edit_fast.set(event_target_checked(&ev))
@@ -401,14 +401,14 @@ pub fn EndpointsView() -> impl IntoView {
                                                 </label>
                                             </div>
                                             <div class="edit-actions">
-                                                <button
+                                                <button data-testid="endpoint-edit-save"
                                                     class="save"
                                                     on:click=save_edit
                                                     disabled=move || saving.get()
                                                 >
                                                     {move || if saving.get() { "Saving..." } else { "Save" }}
                                                 </button>
-                                                <button on:click=cancel_edit disabled=move || saving.get()>"Cancel"</button>
+                                                <button data-testid="endpoint-edit-cancel" on:click=cancel_edit disabled=move || saving.get()>"Cancel"</button>
                                             </div>
                                         </div>
                                     }.into_any()
@@ -425,8 +425,8 @@ pub fn EndpointsView() -> impl IntoView {
                                                 {if is_fast { Some(view! { <span class="badge fast">"Fast"</span> }) } else { None }}
                                             </div>
                                             <div class="endpoint-actions">
-                                                <button on:click=move |_| start_edit(&ep_clone)>"Edit"</button>
-                                                <button class="danger" on:click=move |_| {
+                                                <button data-testid="endpoint-edit" on:click=move |_| start_edit(&ep_clone)>"Edit"</button>
+                                                <button data-testid="endpoint-delete" class="danger" on:click=move |_| {
                                                     leptos::task::spawn_local(async move {
                                                         let _ = api::delete_endpoint(id).await;
                                                         if let Ok(eps) = api::list_endpoints().await {

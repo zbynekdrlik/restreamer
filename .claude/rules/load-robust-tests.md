@@ -14,12 +14,17 @@ counts work inside a fixed wall-clock window (`claim for 4 s, then require
 
 - **Stop on a COUNT, not a clock.** Run the workers until a known amount of
   work is done (all seeded rows claimed), then assert on correctness.
-- **Bound it with a liveness cap that scales to the runner.** Time a serial
-  baseline phase on the same runner (the seeding loop) and use
-  `max(floor, k x baseline)`. A fixed cap just moves the flake. The cap trips
-  only on a hang or a real crawl, and its message must differ from the other
-  failures and carry their counters (BUSY hits, missing ids).
-- **Wrap the whole phase in ONE `tokio::time::timeout`**, and abort the tasks
+- **Bound it with a PROGRESS watchdog, not a total-duration cap.** Trip only
+  when the stop-condition counter has not moved for a stall limit (30 s), or
+  the phase has not finished that long after the last step
+  (`uploader_busy_stress.rs` `ProgressWatch`). A total cap, even one scaled
+  to a serial baseline, still fired with all 800 rows claimed and zero errors
+  (dev run 48857541373): a contended drain is not predicted by an
+  uncontended baseline. The message must differ from the other failures,
+  name when the last step happened, and carry their counters (BUSY hits,
+  missing ids).
+- **Watch the whole phase as ONE future** (`tokio::pin!` + a `select!` against
+  a tick), and abort the tasks
   through `abort_handle()`s collected before the handles move. A per-loop
   deadline check never fires when a single await hangs.
 - **Count the stop condition on the right set.** Background writers that

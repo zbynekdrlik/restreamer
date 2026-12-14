@@ -6,6 +6,7 @@ mod api;
 mod app;
 mod components;
 mod store;
+mod usage;
 mod utils;
 mod ws;
 

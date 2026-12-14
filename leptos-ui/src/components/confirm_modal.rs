@@ -43,18 +43,24 @@ pub fn ConfirmModal(
         <Show when=move || show.get() fallback=|| ()>
             <div
                 class="modal-overlay"
+                data-testid="confirm-modal-overlay"
+                data-usage="control"
                 on:click=on_overlay_click
                 on:keydown=on_keydown
                 tabindex="-1"
             >
-                <div class="confirm-modal" on:click=move |ev| ev.stop_propagation()>
+                <div
+                    class="confirm-modal"
+                    data-usage="stop"
+                    on:click=move |ev| ev.stop_propagation()
+                >
                     <h3 class="confirm-modal-title">{title}</h3>
                     <p class="confirm-modal-message">{move || message.get()}</p>
                     <div class="modal-actions">
-                        <button class="confirm-btn-danger" on:click=on_confirm_click>
+                        <button data-testid="confirm-modal-confirm" class="confirm-btn-danger" on:click=on_confirm_click>
                             {confirm_label}
                         </button>
-                        <button class="modal-cancel-btn" on:click=on_cancel>
+                        <button data-testid="confirm-modal-cancel" class="modal-cancel-btn" on:click=on_cancel>
                             "Cancel"
                         </button>
                     </div>

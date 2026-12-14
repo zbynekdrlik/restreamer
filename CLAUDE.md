@@ -23,6 +23,7 @@ auto-load on their `paths:` — you do not invoke those.
 - installer `scripts/install.ps1` (firewall dual-path, ErrorAction=Stop, script-shape tests) → `.claude/rules/installer-script.md` (auto)
 - rs-rtmp-push in-process RTMP test servers / rejection-path harness → `.claude/rules/rtmp-test-harness.md` (auto)
 - YouTube backup ingest mirror (one pusher factory, close vs shutdown), failed-chunk re-send, fast first reconnect, RTMP ping/ack (#368) → `.claude/rules/youtube-backup-ingest.md` (auto)
+- dashboard usage log: every control needs its own `data-testid`, `data-usage` markers, summary endpoint (#457) → `.claude/rules/ui-usage-log.md` (auto)
 - Leptos UI gotchas (controlled `<select>` → `prop:selected`; a control shown by a closure over a busy Memo → derive a bool Memo) → `.claude/rules/leptos-ui.md` (auto)
 - running the frontend Playwright suite locally (trunk dist, mock, `--no-save` Playwright version matching /opt/ms-playwright) → `.claude/rules/e2e-local-run.md` (auto)
 - Streaming boxes reference (IPs, subnets, soak recipe, fast endpoints) → `.claude/skills/streaming-boxes`

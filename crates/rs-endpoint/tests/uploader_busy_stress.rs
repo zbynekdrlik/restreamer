@@ -32,10 +32,11 @@
 //! tolerated up to SLOW_BUSY_CAP per run.
 //!
 //! The run is COUNT-based, not time-boxed (#382): the workers drain until every
-//! seeded chunk is claimed, however long a loaded runner takes. A liveness cap
-//! of max(60 s, 10x the measured seed time) bounds it; it trips on a hang, a
-//! deadlock, or a drain more than 10x slower than serial seeding on the same
-//! runner, never on plain runner slowness. The old shape (claim for 4 s, then require >= 100 claims) failed on a
+//! seeded chunk is claimed, however long a loaded runner takes. A progress
+//! watchdog bounds it: it trips when no new seeded chunk is claimed for
+//! STALL_LIMIT (or the phase does not finish STALL_LIMIT after the last claim),
+//! never on plain runner slowness. A 60 s total cap fired with all 800 chunks
+//! claimed and zero errors (dev run 48857541373). The old shape (claim for 4 s, then require >= 100 claims) failed on a
 //! starved Windows runner with no logic fault (PR run 37558129876: 19 claims).
 
 use std::collections::{HashMap, HashSet};
@@ -107,23 +108,83 @@ fn note_busy(
     }
 }
 
-/// Floor of the liveness cap on the whole claim phase. It is NOT a throughput
-/// target: a correct picker drains 800 chunks in about 0.5 s on a normal host.
-const LIVENESS_CAP_FLOOR: Duration = Duration::from_secs(60);
+/// How long the claim phase may go without a new seeded claim (or, once every
+/// seeded chunk is claimed, without finishing) before it counts as hung.
+const STALL_LIMIT: Duration = Duration::from_secs(30);
 
-/// How many seed-phase durations the claim phase may take before the cap
-/// trips. Seeding is 800 serial INSERTs; draining is at least 2 serialised
-/// writes per seeded chunk (the claim UPDATE + `record_upload_success`) plus
-/// the committer writes, so a correct picker needs about 2-3x the seed time.
-const LIVENESS_CAP_SEED_FACTOR: u32 = 10;
+/// Progress-based liveness watchdog for the claim phase (#382). It trips only
+/// when the seeded-claim count stops moving for STALL_LIMIT, so a slow but
+/// progressing drain on a starved runner never fails, while a pick or a
+/// committer that never returns still does.
+struct ProgressWatch {
+    last: usize,
+    since: Duration,
+}
 
-/// The liveness cap, scaled to THIS runner's measured write speed. A starved
-/// CI runner (#382: a Windows job whose seeding alone took ~80 s) gets a
-/// proportionally longer cap, so only a real hang (a pick that never returns,
-/// a pool deadlock) or a drain more than 10x slower than serial seeding on the
-/// same runner trips it, never plain runner slowness.
-fn liveness_cap(seed_elapsed: Duration) -> Duration {
-    LIVENESS_CAP_FLOOR.max(seed_elapsed * LIVENESS_CAP_SEED_FACTOR)
+impl ProgressWatch {
+    fn new() -> Self {
+        Self {
+            last: 0,
+            since: Duration::ZERO,
+        }
+    }
+
+    /// `progress` = seeded chunks claimed so far, `now` = time since the claim
+    /// phase started. Returns true when the phase counts as hung.
+    fn hung(&mut self, progress: usize, now: Duration) -> bool {
+        if progress != self.last {
+            self.last = progress;
+            self.since = now;
+            return false;
+        }
+        now.saturating_sub(self.since) >= STALL_LIMIT
+    }
+}
+
+/// What each claim-phase task is doing right now, so a stall trip names the
+/// call that never returned instead of only "nothing for 30 s" (#382: Windows
+/// runs 48857541373 and 49337767730 claimed all 800 chunks in under a second,
+/// then the phase did not end; the cause never reproduced on Linux).
+/// The call a task is in and when it entered it; `None` = between calls.
+type Op = Option<(&'static str, Instant)>;
+
+#[derive(Clone)]
+struct OpSlots(Arc<std::sync::Mutex<Vec<Op>>>);
+
+impl OpSlots {
+    fn new(n: usize) -> Self {
+        Self(Arc::new(std::sync::Mutex::new(vec![None; n])))
+    }
+
+    fn set(&self, slot: usize, op: &'static str) {
+        self.0.lock().unwrap()[slot] = Some((op, Instant::now()));
+    }
+
+    fn clear(&self, slot: usize) {
+        self.0.lock().unwrap()[slot] = None;
+    }
+
+    /// One entry per task: `w3 pick 29.8s`, `c1 exited 30.1s`, `w0 idle`.
+    fn report(&self) -> String {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let name = if i < 8 {
+                    format!("w{i}")
+                } else {
+                    format!("c{}", i - 8)
+                };
+                match s {
+                    Some((op, t)) => format!("{name} {op} {:.1?}", t.elapsed()),
+                    None => format!("{name} idle"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -158,7 +219,6 @@ async fn picker_no_busy_storm_under_production_write_mix() {
         seeded_ids.insert(id);
     }
     let seed_elapsed = seed_started.elapsed();
-    let cap = liveness_cap(seed_elapsed);
     assert_eq!(seeded_ids.len(), SEED, "seeding produced duplicate ids");
     let seeded_ids = Arc::new(seeded_ids);
 
@@ -197,6 +257,9 @@ async fn picker_no_busy_storm_under_production_write_mix() {
     // contended for the whole claim phase and no longer.
     let workers_done = Arc::new(AtomicBool::new(false));
 
+    // Slots 0..8 = claimer workers, 8..10 = committers.
+    let ops = OpSlots::new(10);
+
     // Elapsed covers the whole claim phase, from the first spawn.
     let started = Instant::now();
 
@@ -205,7 +268,8 @@ async fn picker_no_busy_storm_under_production_write_mix() {
     // sent (mirrors record_upload_success after the slow S3 PUT) so the queue
     // keeps draining, then loops immediately to maximise contention.
     let mut workers = Vec::new();
-    for _ in 0..8 {
+    for wi in 0..8 {
+        let ops = ops.clone();
         let pool = pool.clone();
         let busy_hits = Arc::clone(&busy_hits);
         let slow_writer_busy = Arc::clone(&slow_writer_busy);
@@ -218,7 +282,10 @@ async fn picker_no_busy_storm_under_production_write_mix() {
             while seeded_claimed.load(Ordering::SeqCst) < SEED {
                 let now_ms = chrono::Utc::now().timestamp_millis();
                 let pick_started = Instant::now();
-                match db::pick_next_uploadable_chunk(&pool, now_ms).await {
+                ops.set(wi, "pick");
+                let picked = db::pick_next_uploadable_chunk(&pool, now_ms).await;
+                ops.clear(wi);
+                match picked {
                     Ok(Some(chunk)) => {
                         // Count this claim. A correct picker claims each id
                         // exactly once across all workers.
@@ -234,14 +301,16 @@ async fn picker_no_busy_storm_under_production_write_mix() {
                         // BUSY here is ALSO part of the storm the fix must
                         // eliminate — count it into busy_hits, don't swallow it.
                         let mark_started = Instant::now();
-                        if let Err(e) = db::record_upload_success(
+                        ops.set(wi, "mark");
+                        let marked = db::record_upload_success(
                             &pool,
                             chunk.id,
                             chrono::Utc::now().timestamp_millis(),
                             1,
                         )
-                        .await
-                        {
+                        .await;
+                        ops.clear(wi);
+                        if let Err(e) = marked {
                             if is_sqlite_busy(&e) {
                                 let storm = is_storm_busy(mark_started.elapsed());
                                 let counter = if storm { &busy_hits } else { &slow_writer_busy };
@@ -267,6 +336,7 @@ async fn picker_no_busy_storm_under_production_write_mix() {
                     }
                 }
             }
+            ops.set(wi, "exited");
         }));
     }
 
@@ -277,6 +347,8 @@ async fn picker_no_busy_storm_under_production_write_mix() {
     // read->write picker into SQLITE_BUSY_SNAPSHOT.
     let mut committers = Vec::new();
     for w in 0..2 {
+        let ops = ops.clone();
+        let slot = 8 + w;
         let pool = pool.clone();
         let ws_tx = ws_tx.clone();
         let workers_done = Arc::clone(&workers_done);
@@ -285,6 +357,7 @@ async fn picker_no_busy_storm_under_production_write_mix() {
             let mut n = 0i64;
             while !workers_done.load(Ordering::SeqCst) {
                 // 1) chunk INSERT — same statement the inpoint chunker runs.
+                ops.set(slot, "insert_chunk");
                 let inserted = db::insert_chunk(
                     &pool,
                     event_id,
@@ -306,10 +379,13 @@ async fn picker_no_busy_storm_under_production_write_mix() {
                     detail: serde_json::json!({"w": w, "n": n}),
                     ts_override: None,
                 }];
+                ops.set(slot, "audit_batch");
                 let audited = db::audit::insert_batch(&pool, &rows, &ws_tx).await;
 
                 // 3) received-bytes bump — UPDATE on streaming_events.
+                ops.set(slot, "received_bytes");
                 let bumped = db::update_received_bytes(&pool, event_id, 1024).await;
+                ops.clear(slot);
 
                 n += 1;
                 if inserted.is_ok() && audited.is_ok() && bumped.is_ok() {
@@ -317,19 +393,20 @@ async fn picker_no_busy_storm_under_production_write_mix() {
                 }
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+            ops.set(slot, "exited");
         }));
     }
 
-    // The liveness cap wraps the WHOLE claim phase in one timeout, so it also
-    // trips when a single pick (or commit) never returns, not only when the
-    // worker loop is slow. On a trip, abort every task so the test fails fast
+    // The progress watch covers the WHOLE claim phase, so it also trips when a
+    // single pick (or commit) never returns, not only when the worker loop
+    // stops claiming. On a trip, abort every task so the test fails fast
     // instead of leaving them running against the pool.
     let abort_handles: Vec<_> = workers
         .iter()
         .chain(committers.iter())
         .map(|h| h.abort_handle())
         .collect();
-    let phase = tokio::time::timeout(cap, async {
+    let phase = async {
         for h in workers {
             h.await.expect("claimer worker panicked");
         }
@@ -337,10 +414,30 @@ async fn picker_no_busy_storm_under_production_write_mix() {
         for h in committers {
             h.await.expect("committer task panicked");
         }
-    })
-    .await;
+    };
+    tokio::pin!(phase);
+    let mut watch = ProgressWatch::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    // The longest gap between two watchdog ticks. Ticks are due every 250 ms,
+    // so a gap of many seconds means the whole process did not run (a frozen
+    // runner), not that one task hung while the others ran.
+    let mut last_tick = Instant::now();
+    let mut max_tick_gap = Duration::ZERO;
+    let cap_hit = loop {
+        tokio::select! {
+            _ = &mut phase => break false,
+            _ = tick.tick() => {
+                max_tick_gap = max_tick_gap.max(last_tick.elapsed());
+                last_tick = Instant::now();
+                if watch.hung(seeded_claimed.load(Ordering::SeqCst), started.elapsed()) {
+                    break true;
+                }
+            }
+        }
+    };
     let elapsed = started.elapsed();
-    let cap_hit = phase.is_err();
+    let last_claim_at = watch.since;
+    let ops_report = ops.report();
     if cap_hit {
         for h in &abort_handles {
             h.abort();
@@ -365,7 +462,8 @@ async fn picker_no_busy_storm_under_production_write_mix() {
          {total_claims} claims in total (incl. committer-inserted), \
          {busy} storm BUSY, {slow_busy} BUSY after a full busy_timeout (slow writer), \
          {other} other claim/mark errors, {rounds} committer rounds ok, \
-         elapsed {elapsed:?} (seed {seed_elapsed:?}, cap {cap:?})"
+         elapsed {elapsed:?} (seed {seed_elapsed:?}, last seeded claim at {last_claim_at:?}), \
+         longest watchdog tick gap {max_tick_gap:?}, tasks at the end: {ops_report}"
     );
 
     // Liveness: a distinct message, so a hang is never mistaken for the BUSY
@@ -373,12 +471,13 @@ async fn picker_no_busy_storm_under_production_write_mix() {
     // seeded row or a BUSY storm can also keep the workers from finishing.
     assert!(
         !cap_hit,
-        "liveness cap hit: only {seeded_done}/{SEED} seeded chunks claimed after \
-         {cap:?} (seeding took {seed_elapsed:?}) — the picker or a committer hung \
-         or deadlocked, or the drain ran more than 10x slower than serial \
-         seeding. {busy} storm BUSY, {slow_busy} slow-writer BUSY, {other} other \
+        "claim phase stalled: {seeded_done}/{SEED} seeded chunks claimed, the last \
+         at {last_claim_at:?}, then nothing for {STALL_LIMIT:?} (phase ran \
+         {elapsed:?}, seeding took {seed_elapsed:?}) — the picker or a committer \
+         hung or deadlocked. {busy} storm BUSY, {slow_busy} slow-writer BUSY, {other} other \
          claim/mark errors, {} seeded ids \
-         never claimed (first: {:?})",
+         never claimed (first: {:?}). Longest watchdog tick gap {max_tick_gap:?} \
+         (seconds = the whole process stood still). Tasks at the trip: {ops_report}",
         missing.len(),
         &missing[..missing.len().min(10)]
     );
@@ -449,4 +548,49 @@ fn only_an_immediate_busy_is_the_storm() {
     assert!(is_storm_busy(Duration::from_millis(4499)));
     assert!(!is_storm_busy(Duration::from_millis(4500)));
     assert!(!is_storm_busy(Duration::from_millis(5426)));
+}
+
+#[test]
+fn a_drain_that_keeps_progressing_past_a_minute_is_not_hung() {
+    // Dev run 48857541373: all 800 claimed, 0 errors, yet a 60 s total cap
+    // fired. A slow drain that keeps claiming must never count as a hang.
+    let mut w = ProgressWatch::new();
+    for step in 1..=24usize {
+        let now = Duration::from_secs(5 * step as u64);
+        assert!(!w.hung(step, now), "progressing drain flagged at {now:?}");
+    }
+}
+
+#[test]
+fn no_new_claim_for_the_stall_limit_is_hung() {
+    let mut w = ProgressWatch::new();
+    assert!(!w.hung(5, Duration::from_secs(1)));
+    assert!(!w.hung(5, Duration::from_millis(30_999)));
+    assert!(
+        w.hung(5, Duration::from_secs(31)),
+        "exactly STALL_LIMIT quiet"
+    );
+}
+
+#[test]
+fn a_phase_that_never_finishes_after_the_last_claim_is_hung() {
+    // Every seeded chunk claimed at 2 s, then a worker or committer never
+    // returns: the count stops moving, so the watch trips 30 s later.
+    let mut w = ProgressWatch::new();
+    assert!(!w.hung(800, Duration::from_secs(2)));
+    assert!(!w.hung(800, Duration::from_secs(20)));
+    assert!(w.hung(800, Duration::from_secs(32)));
+}
+
+#[test]
+fn the_stall_report_names_each_tasks_current_call() {
+    let ops = OpSlots::new(10);
+    ops.set(3, "pick");
+    ops.set(9, "exited");
+    let report = ops.report();
+    assert!(report.starts_with("w0 idle, "), "{report}");
+    assert!(report.contains("w3 pick "), "{report}");
+    assert!(report.contains("c1 exited "), "{report}");
+    ops.clear(3);
+    assert!(ops.report().contains("w3 idle"));
 }

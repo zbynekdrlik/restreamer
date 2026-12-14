@@ -94,6 +94,9 @@ def check_obs_stream(root: Path) -> list[str]:
     return errs
 
 
+SAMPLER_DEFAULT = "http://strih-snv.lan:8891/program-audio.json"
+
+
 def check_guard_file(root: Path) -> list[str]:
     path = root / GUARD
     if not path.is_file():
@@ -107,6 +110,14 @@ def check_guard_file(root: Path) -> list[str]:
     for raw in sorted(set(re.findall(r"Invoke-(?:WebRequest|RestMethod)\b", code, re.I))):
         errs.append(f"{GUARD}: {raw} has no hard time bound (PS 5.1 -TimeoutSec skips the body read); "
                     "use Invoke-ProgramAudioHttp")
+    # camera-box#1584: strih-snv renumbers (10.77.9.202 -> 10.77.9.22) and the router moves
+    # its DNS name with it. A typed-in IP default loses the sampler on the move; the name
+    # follows it (Get-ProgramAudioFetchUrl resolves it once and drops the pin when unreachable).
+    m = re.search(r"(?ms)^function Get-ProgramAudioUrl\b.*?^\}", code)
+    defaults = re.findall(r'return "(http://[^"]+)"', m.group(0)) if m else []
+    if defaults != [SAMPLER_DEFAULT]:
+        errs.append(f"{GUARD}: Get-ProgramAudioUrl must default to {SAMPLER_DEFAULT} (the router name "
+                    f"follows a strih-snv renumbering, camera-box#1584), found {defaults}")
     return errs
 
 
@@ -417,6 +428,8 @@ GUARD_MUTATIONS: list[tuple[str, str, str, str]] = [
      "sets $script:ProgramAudioOrphaned before it"),
     ("the watchdog exits as an orphan while its job lives", '      Write-ProgramAudioLog "ok"',
      '      Write-ProgramAudioLog "ok"\n      Invoke-ProgramAudioOrphanExit "x"', "must sit right under"),
+    ("the sampler default goes back to a typed-in IP", 'return "http://strih-snv.lan:8891/program-audio.json"',
+     'return "http://10.77.9.22:8891/program-audio.json"', "must default to"),
     ("a non-CI event is added to the CI list", '$script:ProgramAudioCiEvents = @("E2E-Test", "E2E-FB-Test")',
      '$script:ProgramAudioCiEvents = @("E2E-Test", "E2E-FB-Test", "Nedelna bohosluzba")', "must equal the OBS-streaming"),
 ]

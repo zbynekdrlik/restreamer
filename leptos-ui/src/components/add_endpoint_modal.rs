@@ -62,8 +62,17 @@ pub fn AddEndpointModal(show: RwSignal<bool>) -> impl IntoView {
 
     view! {
         <Show when=move || show.get() fallback=|| ()>
-            <div class="modal-overlay" on:click=on_overlay_click>
-                <div class="add-endpoint-modal" on:click=move |ev| ev.stop_propagation()>
+            <div
+                class="modal-overlay"
+                data-testid="add-endpoint-overlay"
+                data-usage="control"
+                on:click=on_overlay_click
+            >
+                <div
+                    class="add-endpoint-modal"
+                    data-usage="stop"
+                    on:click=move |ev| ev.stop_propagation()
+                >
                     <h3>"Add Endpoint"</h3>
                     <div class="modal-endpoint-list">
                         {move || {
@@ -75,6 +84,8 @@ pub fn AddEndpointModal(show: RwSignal<bool>) -> impl IntoView {
                                 view! {
                                     <div
                                         class="modal-endpoint-row"
+                                        data-testid="add-endpoint-pick"
+                                        data-usage="control"
                                         class:selected=is_selected
                                         on:click=move |_| selected_ep_id.set(Some(ep_id))
                                     >
@@ -87,7 +98,7 @@ pub fn AddEndpointModal(show: RwSignal<bool>) -> impl IntoView {
                     </div>
                     <div class="modal-position">
                         <label>"Start position:"</label>
-                        <select
+                        <select data-testid="add-endpoint-start-position"
                             class="start-position-select"
                             on:change=move |ev| start_position.set(event_target_value(&ev))
                         >
@@ -96,14 +107,14 @@ pub fn AddEndpointModal(show: RwSignal<bool>) -> impl IntoView {
                         </select>
                     </div>
                     <div class="modal-actions">
-                        <button
+                        <button data-testid="add-endpoint-confirm"
                             class="modal-add-btn btn-small"
                             on:click=on_add
                             disabled=move || selected_ep_id.get().is_none()
                         >
                             "Add"
                         </button>
-                        <button class="modal-cancel-btn" on:click=on_cancel>
+                        <button data-testid="add-endpoint-cancel" class="modal-cancel-btn" on:click=on_cancel>
                             "Cancel"
                         </button>
                     </div>

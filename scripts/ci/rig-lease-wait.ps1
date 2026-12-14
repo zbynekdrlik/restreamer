@@ -3,7 +3,7 @@
 # #349 / camera-box #830 + #1277 -- the RESTREAMER half of the shared cross-repo
 # rig lease. camera-box's full-path-e2e gate (on dev1 Linux) and restreamer's
 # OBS-driving E2E jobs (on the Windows stream box, 10.77.9.204) drive the SAME
-# physical rig (strih 10.77.9.202 / stream 10.77.9.204 OBS) from DIFFERENT
+# physical rig (strih strih-snv.lan / stream 10.77.9.204 OBS) from DIFFERENT
 # machines, so there is no shared local filesystem. camera-box exposes its
 # `/var/tmp/rig-lease/` lockdir READ-ONLY over HTTP; restreamer polls it BEFORE
 # starting OBS streaming and waits out an active camera-box hold.
