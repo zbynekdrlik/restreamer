@@ -20,7 +20,6 @@ use rs_endpoint::metrics::UploadMetrics;
 use rs_endpoint::s3::S3Client;
 use rs_endpoint::uploader::ChunkUploader;
 use rs_inpoint::flv_chunker::FlvChunkSink;
-use rs_inpoint::rtmp_server::RtmpServer;
 
 use crate::inpoint_service::{InpointParams, InpointService};
 use crate::shutdown::ShutdownCoordinator;
@@ -324,7 +323,21 @@ impl ServiceCore {
         // operators can distinguish a host-ISP flake from a VPS code regression
         // when both s3_upload_failed and vps_unreachable fire simultaneously.
         // Issue #176.
-        rs_api::internet_probe::spawn_internet_probe(audit_tx.clone());
+        // #463: rig-service on/off. Load the stored state BEFORE anything
+        // follows the switch (the probe below, the OBS client on its next
+        // connect, the ingest loop), so a box stored `off` never binds the
+        // ingest after a restart.
+        let rig = Arc::clone(&api_state.rig);
+        match db::rig_state::get_rig_state(&pool).await {
+            Ok(state) => {
+                info!("rig state at start: {}", state.as_str());
+                rig.set(state);
+            }
+            Err(e) => {
+                tracing::error!("rig state unreadable, starting on: {e}");
+            }
+        }
+        rs_api::internet_probe::spawn_internet_probe(audit_tx.clone(), Arc::clone(&rig));
 
         // Share the AppState's audit_tx with downstream components so they
         // feed into the same audit pipeline. The sender now flows to the
@@ -417,12 +430,17 @@ impl ServiceCore {
             let orphan_count = std::sync::Arc::clone(&boot_orphan_count);
             let orphan_interval_secs = self.config.delivery.orphan_sweep_interval_secs.max(60);
             let (mut orphan_shutdown_rx, orphan_ws) = (shutdown.subscribe(), ws_tx.clone());
+            let orphan_rig = Arc::clone(&rig);
             tokio::spawn(async move {
-                // Boot sweep (+ #446: failed instances with no health).
-                orphan_orch.reconcile_orphan_vps(&orphan_count).await;
-                orphan_orch
-                    .reap_failed_delivery_instances(Some(&orphan_ws))
-                    .await;
+                // Boot sweep (+ #446: failed instances with no health). #463:
+                // no Hetzner call while switched off (an off is refused while
+                // anything delivers, so nothing of ours can be billing).
+                if orphan_rig.is_on() {
+                    orphan_orch.reconcile_orphan_vps(&orphan_count).await;
+                    orphan_orch
+                        .reap_failed_delivery_instances(Some(&orphan_ws))
+                        .await;
+                }
                 let mut tick =
                     tokio::time::interval(std::time::Duration::from_secs(orphan_interval_secs));
                 // A slow sweep (many deletes / Hetzner latency) must NOT be chased
@@ -432,7 +450,7 @@ impl ServiceCore {
                 tick.tick().await; // consume the immediate first tick
                 loop {
                     tokio::select! {
-                        _ = tick.tick() => {
+                        _ = tick.tick(), if orphan_rig.is_on() => {
                             orphan_orch.reconcile_orphan_vps(&orphan_count).await;
                             orphan_orch.reap_failed_delivery_instances(Some(&orphan_ws)).await;
                         }
@@ -543,6 +561,7 @@ impl ServiceCore {
             ws_tx: ws_tx.clone(),
             restart_rx: inpoint_restart_rx,
             shutdown_rx: shutdown.subscribe(),
+            rig: Arc::clone(&rig),
         });
         // #368: a second stall detector probes the ingest runtime
         // (`logs/stall-ingest.log`, rows labelled runtime=ingest).
@@ -694,164 +713,6 @@ impl ServiceCore {
 
         info!("Service stopped");
         Ok(())
-    }
-}
-
-/// Run the RTMP inpoint server with restart support.
-///
-/// Each iteration first PROBES the RTMP port (#106): if it cannot bind, the
-/// failure is recorded on `inpoint_state` (red dashboard banner + `/status`),
-/// broadcast, audited once, and retried on a 2s→30s bind backoff — the app
-/// keeps serving and the banner auto-clears when the port frees. Once bindable,
-/// it runs xiu and auto-restarts on crash with exponential backoff (2s, 4s, 8s,
-/// 16s, max 30s). Crash counter resets when a publisher connects. Gives up after
-/// 10 consecutive crashes without any successful connection.
-///
-/// The loop itself runs on the caller's runtime; the RTMP server it
-/// supervises (xiu sessions, hub, receiver, chunker) runs on `server_runtime`
-/// (#368).
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_inpoint_loop(
-    bind: String,
-    port: u16,
-    flv_chunk_sink: Arc<FlvChunkSink>,
-    inpoint_state: InpointState,
-    ws_tx: broadcast::Sender<WsEvent>,
-    mut restart_rx: mpsc::Receiver<()>,
-    mut shutdown_rx: broadcast::Receiver<()>,
-    server_runtime: tokio::runtime::Handle,
-) {
-    let mut consecutive_crashes: u32 = 0;
-    let mut last_connected = false;
-    let mut bind_backoff_secs = crate::rtmp_bind::INITIAL_BIND_BACKOFF_SECS;
-    const MAX_CONSECUTIVE_CRASHES: u32 = 10;
-
-    loop {
-        // #106: probe the RTMP port BEFORE starting xiu. A bind conflict used
-        // to be swallowed into a clean stop, leaving the dashboard blind. Now
-        // the failure is recorded on `inpoint_state` (surfaced on `/status` +
-        // a red banner) and broadcast, and we retry on a capped backoff instead
-        // of giving up — the API + dashboard keep serving, and the banner
-        // auto-clears the moment the port frees. The probe binds a socket and,
-        // on failure, may spawn blocking diagnostics child processes
-        // (netstat/tasklist/ss), so it runs on the blocking pool to avoid
-        // stalling an async worker.
-        let bindable = {
-            let probe_bind = bind.clone();
-            let probe_state = inpoint_state.clone();
-            let probe_ws = ws_tx.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::rtmp_bind::probe_and_record_bind(&probe_bind, port, &probe_state, &probe_ws)
-            })
-            .await
-            .unwrap_or(false)
-        };
-        if !bindable {
-            let backoff = bind_backoff_secs.min(crate::rtmp_bind::MAX_BIND_BACKOFF_SECS);
-            warn!(
-                port,
-                backoff_secs = backoff,
-                "RTMP port unavailable, retrying bind in {backoff}s"
-            );
-            let (bind_wait, was_restart) = tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_secs(backoff)) => (true, false),
-                _ = shutdown_rx.recv() => {
-                    info!("Inpoint shutting down while waiting for RTMP port");
-                    (false, false)
-                }
-                msg = restart_rx.recv() => (msg.is_some(), msg.is_some()),
-            };
-            if !bind_wait {
-                break;
-            }
-            bind_backoff_secs = crate::rtmp_bind::next_bind_backoff(bind_backoff_secs, was_restart);
-            continue;
-        }
-        // Port is free — reset the bind backoff for the next conflict.
-        bind_backoff_secs = crate::rtmp_bind::INITIAL_BIND_BACKOFF_SECS;
-
-        let server = RtmpServer::new(&bind, port);
-        let rtmp_shutdown = server.shutdown_handle();
-        let flv_sink = Arc::clone(&flv_chunk_sink);
-        let state = inpoint_state.clone();
-        let mut handle = server_runtime.spawn(async move { server.run(flv_sink, state).await });
-
-        info!("Inpoint RTMP server started on {bind}:{port}");
-
-        let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(60));
-        heartbeat.tick().await; // consume the immediate first tick
-
-        let restart = loop {
-            tokio::select! {
-                result = &mut handle => {
-                    match result {
-                        Ok(Ok(())) => {
-                            info!("RTMP server stopped cleanly");
-                            break false; // Clean stop, don't restart
-                        }
-                        Ok(Err(e)) => {
-                            tracing::error!("RTMP server error: {e}");
-                            consecutive_crashes += 1;
-                        }
-                        Err(e) => {
-                            tracing::error!("RTMP task panicked: {e}");
-                            consecutive_crashes += 1;
-                        }
-                    }
-                    if consecutive_crashes >= MAX_CONSECUTIVE_CRASHES {
-                        tracing::error!(
-                            crashes = consecutive_crashes,
-                            "RTMP server exceeded max consecutive crashes, giving up"
-                        );
-                        break false;
-                    }
-                    let backoff = (1u64 << consecutive_crashes.min(4)).min(30);
-                    tracing::warn!(
-                        crashes = consecutive_crashes,
-                        backoff_secs = backoff,
-                        "RTMP server crashed, auto-restarting in {backoff}s"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
-                    break true; // Restart
-                }
-                msg = restart_rx.recv() => {
-                    if msg.is_some() {
-                        info!("Inpoint restart requested");
-                        let _ = rtmp_shutdown.send(());
-                        let _ = handle.await;
-                        break true;
-                    } else {
-                        break false; // channel closed
-                    }
-                }
-                _ = shutdown_rx.recv() => {
-                    info!("Inpoint shutting down");
-                    let _ = rtmp_shutdown.send(());
-                    let _ = handle.await;
-                    break false;
-                }
-                _ = heartbeat.tick() => {
-                    let connected = inpoint_state.is_connected();
-                    if connected && !last_connected {
-                        consecutive_crashes = 0;
-                        info!("RTMP publisher connected, crash counter reset");
-                    }
-                    last_connected = connected;
-                    info!(
-                        rtmp_connected = connected,
-                        "Inpoint heartbeat: RTMP server alive"
-                    );
-                }
-            }
-        };
-
-        flv_chunk_sink.flush().await;
-
-        if !restart {
-            break;
-        }
-
-        info!("Restarting inpoint RTMP server...");
     }
 }
 

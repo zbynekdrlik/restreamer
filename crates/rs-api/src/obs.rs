@@ -7,13 +7,14 @@ use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
-use tokio::sync::{RwLock, broadcast, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tracing::{debug, error, info, warn};
 
 use rs_core::config::ObsConfig;
 use rs_core::models::WsEvent;
+use rs_core::rig::RigState;
 
 /// OBS WebSocket v5 opcodes.
 mod op {
@@ -130,13 +131,18 @@ pub struct ObsClient {
 impl ObsClient {
     /// Spawn the OBS WebSocket client background task.
     /// Returns the client handle for API interactions.
-    pub fn spawn(config: ObsConfig, ws_tx: broadcast::Sender<WsEvent>) -> Self {
+    /// While `rig` reads off (#463) it holds no connection to OBS.
+    pub fn spawn(
+        config: ObsConfig,
+        ws_tx: broadcast::Sender<WsEvent>,
+        rig: watch::Receiver<RigState>,
+    ) -> Self {
         let state = Arc::new(RwLock::new(ObsState::default()));
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
 
         let state_clone = Arc::clone(&state);
         tokio::spawn(async move {
-            obs_connection_loop(config, state_clone, ws_tx, cmd_rx).await;
+            obs_connection_loop(config, state_clone, ws_tx, cmd_rx, rig).await;
         });
 
         Self { state, cmd_tx }
@@ -181,22 +187,40 @@ async fn obs_connection_loop(
     state: Arc<RwLock<ObsState>>,
     ws_tx: broadcast::Sender<WsEvent>,
     mut cmd_rx: mpsc::Receiver<ObsCommand>,
+    mut rig: watch::Receiver<RigState>,
 ) {
     let mut backoff = Duration::from_secs(1);
     let max_backoff = Duration::from_secs(30);
 
     loop {
+        // #463: switched off = no connection to OBS until switched on.
+        if *rig.borrow() == RigState::Off {
+            info!("OBS WebSocket: service switched off, not connecting until it is on");
+            if !crate::obs_rig_gate::wait_until_on(&mut rig, &mut cmd_rx).await {
+                info!("OBS WebSocket: client stopped while off, exiting connection loop");
+                break;
+            }
+            info!("OBS WebSocket: service switched on");
+            backoff = Duration::from_secs(1);
+        }
         info!("OBS WebSocket: connecting to {}", config.ws_url);
 
-        match connect_and_run(&config, &state, &ws_tx, &mut cmd_rx).await {
-            Ok(()) => {
+        let mut off_rx = rig.clone();
+        let result = tokio::select! {
+            r = connect_and_run(&config, &state, &ws_tx, &mut cmd_rx) => Some(r),
+            () = rs_core::rig::switched_off(&mut off_rx) => None,
+        };
+        let switched_off = result.is_none();
+        match result {
+            Some(Ok(())) => {
                 // cmd channel closed = client dropped = stop reconnecting
                 info!("OBS WebSocket: client stopped, exiting connection loop");
                 break;
             }
-            Err(e) => {
+            Some(Err(e)) => {
                 warn!("OBS WebSocket: connection error: {e}");
             }
+            None => info!("OBS WebSocket: service switched off, connection closed"),
         }
 
         // Mark disconnected
@@ -204,6 +228,9 @@ async fn obs_connection_loop(
             let mut s = state.write().await;
             s.mark_disconnected();
             let _ = ws_tx.send(s.to_ws_event());
+        }
+        if switched_off {
+            continue;
         }
 
         info!("OBS WebSocket: reconnecting in {:?}", backoff);

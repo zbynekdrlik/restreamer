@@ -29,6 +29,12 @@ pub async fn start_stream(
     axum::extract::Path(id): axum::extract::Path<i64>,
     Query(query): Query<StartStreamQuery>,
 ) -> Result<StatusCode, StatusCode> {
+    // #463: switched off = nothing starts (no event flags, no VPS). Held for
+    // the whole handler, so an off cannot land between the flags and the VPS.
+    let _start_guard = state.rig.begin_delivery_start().map_err(|_| {
+        tracing::warn!("start stream for event {id} refused: the service is off");
+        StatusCode::CONFLICT
+    })?;
     // Verify event exists
     let event = db::get_streaming_event_by_id(&state.pool, id)
         .await

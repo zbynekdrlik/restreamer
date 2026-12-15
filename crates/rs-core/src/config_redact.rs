@@ -578,6 +578,8 @@ mod tests {
         ("obs.enabled", false),
         ("obs.ws_password", true),
         ("obs.ws_url", false),
+        // #463: the rig machine's name + addresses (contract §2), not a credential.
+        ("rig.machine", false),
         ("s3.access_key_id", true),
         ("s3.bucket", false),
         ("s3.endpoint", false),

@@ -155,6 +155,10 @@ pub enum Action {
     /// {identity, method, path} — `identity` is the Access `email` claim, so
     /// remote control is attributed to a person for free (#273).
     RemoteControlAction,
+    /// Rig-service contract v2 (#463): the service was switched on or off
+    /// through `PUT /api/state`. Severity::Info. Detail JSON: {before, after,
+    /// remote_addr, user_agent}.
+    RigStateChanged,
     S3UploadFailed,
     S3FetchFailed,
     /// Delivery VPS switched an endpoint to the rescue video because the

@@ -30,6 +30,7 @@ fn params(port: u16) -> (InpointParams, broadcast::Sender<()>, mpsc::Sender<()>)
         ws_tx,
         restart_rx,
         shutdown_rx,
+        rig: crate::inpoint_loop::always_on(),
     };
     (p, shutdown_tx, restart_tx)
 }

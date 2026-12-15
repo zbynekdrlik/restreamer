@@ -303,8 +303,15 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
         ])
         .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
 
+    // dcontroller's rig-service contract v2 (#463): its paths are fixed by the
+    // contract, so they live beside `/api/v1`, not under it.
+    let contract = Router::new()
+        .route("/api/status", get(crate::rig_contract::get_status))
+        .route("/api/state", put(crate::rig_contract::put_state));
+
     let mut router = Router::new()
         .nest("/api/v1", api)
+        .merge(contract)
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone());
 

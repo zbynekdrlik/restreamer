@@ -38,10 +38,15 @@ pub mod drift;
 pub mod metrics;
 
 pub mod ui_usage;
+
+pub mod rig_state;
 pub use ui_usage::{insert_ui_usage_batch, prune_ui_usage, ui_usage_summary_rows};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod rig_state_tests;
 
 #[cfg(test)]
 mod rescue_video_ref_tests;

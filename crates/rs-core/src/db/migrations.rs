@@ -22,7 +22,7 @@ use migration_sql::*;
 
 /// Maximum schema version. Must equal the highest version in the migration list.
 /// Tests assert that `run_migrations` reaches this exact value.
-pub const MAX_SCHEMA_VERSION: i32 = 33;
+pub const MAX_SCHEMA_VERSION: i32 = 34;
 
 /// Returns true if the column exists on the table, false otherwise.
 ///
@@ -400,6 +400,7 @@ pub(crate) async fn run_migrations_up_to(pool: &SqlitePool, target: i32) -> Resu
             31 => migrate_v31(&mut tx).await?,
             32 => migrate_v32(&mut tx).await?,
             33 => execute_sql_statements(&mut tx, MIGRATION_V33_SQL).await?,
+            34 => execute_sql_statements(&mut tx, MIGRATION_V34_SQL).await?,
             _ => unreachable!("unhandled migration version {version}"),
         }
         sqlx::query("INSERT OR REPLACE INTO schema_version (version) VALUES (?1)")

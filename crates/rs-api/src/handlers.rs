@@ -29,6 +29,12 @@ pub async fn health() -> StatusCode {
 }
 
 pub async fn get_status(State(state): State<AppState>) -> Result<Json<ServiceStatus>, StatusCode> {
+    service_status(&state).await.map(Json)
+}
+
+/// The `/api/v1/status` body. Also the input of the rig-service contract's
+/// `GET /api/status` health (#463, `rig_contract`).
+pub(crate) async fn service_status(state: &AppState) -> Result<ServiceStatus, StatusCode> {
     let event = db::get_streaming_event(&state.pool).await.map_err(|e| {
         error!("Failed to get streaming event: {e}");
         StatusCode::INTERNAL_SERVER_ERROR
@@ -105,7 +111,7 @@ pub async fn get_status(State(state): State<AppState>) -> Result<Json<ServiceSta
     )
     .await;
 
-    Ok(Json(ServiceStatus {
+    Ok(ServiceStatus {
         inpoint,
         endpoint,
         delivery,
@@ -117,7 +123,7 @@ pub async fn get_status(State(state): State<AppState>) -> Result<Json<ServiceSta
             .load(std::sync::atomic::Ordering::Relaxed),
         long_stream_warning,
         tls: state.tls.snapshot(),
-    }))
+    })
 }
 
 pub async fn get_streaming_event(

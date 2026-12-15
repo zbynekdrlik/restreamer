@@ -15,6 +15,8 @@
 //! Issue #176 follow-up.
 
 use rs_core::audit::{Action, AuditRow, Severity, Source, record};
+use rs_core::rig::RigSwitch;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::interval;
@@ -24,11 +26,15 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const FAIL_STREAK_TO_DECLARE_DOWN: u32 = 3;
 
-pub fn spawn_internet_probe(audit_tx: mpsc::Sender<AuditRow>) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move { run_probe_loop(audit_tx).await })
+/// While the service is switched off (#463, `rig`), no probe is sent.
+pub fn spawn_internet_probe(
+    audit_tx: mpsc::Sender<AuditRow>,
+    rig: Arc<RigSwitch>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move { run_probe_loop(audit_tx, rig).await })
 }
 
-async fn run_probe_loop(audit_tx: mpsc::Sender<AuditRow>) {
+async fn run_probe_loop(audit_tx: mpsc::Sender<AuditRow>, rig: Arc<RigSwitch>) {
     let client = match reqwest::Client::builder().timeout(PROBE_TIMEOUT).build() {
         Ok(c) => c,
         Err(e) => {
@@ -43,6 +49,10 @@ async fn run_probe_loop(audit_tx: mpsc::Sender<AuditRow>) {
     let mut declared_down = false;
     loop {
         tick.tick().await;
+        if !rig.is_on() {
+            tracing::debug!("internet_probe: service switched off, no probe");
+            continue;
+        }
         let ok = probe_once(&client).await;
         if ok {
             if declared_down {

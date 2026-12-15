@@ -67,10 +67,12 @@ pub mod oauth_stream_keys;
 #[cfg(test)]
 mod oauth_stream_keys_tests;
 pub mod obs;
+mod obs_rig_gate;
 #[cfg(test)]
 mod on_vps_ready_tests;
 pub mod rescue_video_cleanup;
 pub mod rescue_video_handlers;
+pub mod rig_contract;
 pub mod router;
 #[cfg(test)]
 mod router_ingest_skew_gate_tests;
@@ -206,8 +208,9 @@ pub async fn serve(
         let config = state.config.clone();
         let audit_tx = state.audit_tx.clone();
         let stop_orch = Arc::clone(&orch);
+        let rig = Arc::clone(&state.rig);
         tokio::spawn(async move {
-            delivery_broadcast_loop(orch, pool, ws_tx, cached, config, audit_tx).await;
+            delivery_broadcast_loop(orch, pool, ws_tx, cached, config, audit_tx, rig).await;
         });
         // #408: a deliberate OBS stop ends the destinations, not rescue.
         tokio::spawn(
@@ -344,6 +347,7 @@ async fn delivery_broadcast_loop(
     cached: std::sync::Arc<std::sync::RwLock<state::CachedDeliveryStatus>>,
     config: std::sync::Arc<rs_core::config::Config>,
     audit_tx: tokio::sync::mpsc::Sender<rs_core::audit::AuditRow>,
+    rig: Arc<rs_core::rig::RigSwitch>,
 ) {
     // Track previous endpoint alive state for ActivityFeed transitions
     let mut prev_alive: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
@@ -360,6 +364,11 @@ async fn delivery_broadcast_loop(
 
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        // #463: switched off = nothing delivers; this poll idles (an off is
+        // refused while an event delivers, so the cache already reads none).
+        if !rig.is_on() {
+            continue;
+        }
 
         // Find the active streaming event with delivering_activated
         let event = match db::get_streaming_event(&pool).await {

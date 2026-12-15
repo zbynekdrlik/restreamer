@@ -7,6 +7,7 @@
 pub mod daily_log;
 pub mod ingest_priority;
 pub mod ingest_runtime;
+mod inpoint_loop;
 mod inpoint_service;
 mod log_capture;
 mod orchestrator;

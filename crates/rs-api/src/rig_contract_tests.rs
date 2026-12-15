@@ -1,0 +1,448 @@
+use axum::body::Body;
+use axum::http::Request;
+use rs_core::audit::{Action, AuditRow};
+use rs_core::config::Config;
+use rs_core::models::{ComponentStatus, TlsStatus, WsEvent};
+use tokio::sync::{broadcast, mpsc};
+use tower::ServiceExt;
+
+use super::*;
+use crate::access_tests::req;
+use crate::router::build_router;
+
+const LAN: &str = "10.77.9.42:54000";
+
+/// A state with a live audit channel (its receiver returned) and the machine
+/// file pointed into `dir`.
+async fn state_in(dir: &std::path::Path, config: Config) -> (AppState, mpsc::Receiver<AuditRow>) {
+    let pool = rs_core::db::create_memory_pool().await.unwrap();
+    rs_core::db::run_migrations(&pool).await.unwrap();
+    let (ws_tx, _) = broadcast::channel::<WsEvent>(16);
+    let (audit_tx, audit_rx) = mpsc::channel(64);
+    let mut state = AppState::new(pool, config, ws_tx, audit_tx);
+    state.machine_file = dir.join("machine.json");
+    (state, audit_rx)
+}
+
+fn put(body: &str, peer: &str, ua: &str) -> Request<Body> {
+    let mut r = req("PUT", "/api/state", peer, &[("user-agent", ua)]);
+    *r.body_mut() = Body::from(body.to_string());
+    r
+}
+
+async fn send(state: &AppState, request: Request<Body>) -> (StatusCode, serde_json::Value) {
+    let resp = build_router(state.clone()).oneshot(request).await.unwrap();
+    let code = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (code, json)
+}
+
+async fn get_status(state: &AppState) -> (StatusCode, serde_json::Value) {
+    send(state, req("GET", "/api/status", LAN, &[])).await
+}
+
+async fn add_event(state: &AppState, name: &str, receiving: bool, delivering: bool) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO streaming_events (name, receiving_activated, delivering_activated)
+         VALUES (?1, ?2, ?3) RETURNING id",
+    )
+    .bind(name)
+    .bind(receiving)
+    .bind(delivering)
+    .fetch_one(&state.pool)
+    .await
+    .unwrap()
+}
+
+fn drain(rx: &mut mpsc::Receiver<AuditRow>) -> Vec<AuditRow> {
+    let mut rows = Vec::new();
+    while let Ok(row) = rx.try_recv() {
+        if row.action == Action::RigStateChanged {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+// --- judge ---------------------------------------------------------------
+
+fn quiet() -> ServiceStatus {
+    ServiceStatus {
+        inpoint: ComponentStatus {
+            state: "disconnected".into(),
+            details: serde_json::json!({ "rtmp_bind_error": null }),
+        },
+        disk_pressure: "ok".into(),
+        ..ServiceStatus::default()
+    }
+}
+
+#[test]
+fn nothing_wrong_is_ok_with_no_problems() {
+    assert_eq!(judge(&quiet(), &[]), (Health::Ok, vec![]));
+}
+
+#[test]
+fn each_signal_maps_to_its_health() {
+    let mut s = quiet();
+    s.inpoint.details["rtmp_bind_error"] = "port 1234 held by obs64".into();
+    let (h, p) = judge(&s, &[]);
+    assert_eq!(h, Health::Bad);
+    assert_eq!(
+        p,
+        vec!["RTMP ingest cannot listen: port 1234 held by obs64"]
+    );
+
+    for (disk, want) in [("critical", Health::Bad), ("warn", Health::Warn)] {
+        let mut s = quiet();
+        s.disk_pressure = disk.into();
+        assert_eq!(judge(&s, &[]).0, want, "disk {disk}");
+    }
+    for (ep, want) in [
+        ("attention", Health::Bad),
+        ("recovering", Health::Warn),
+        ("degraded", Health::Warn),
+        ("live", Health::Ok),
+        ("ended", Health::Ok),
+    ] {
+        let mut s = quiet();
+        s.endpoint.state = ep.into();
+        assert_eq!(judge(&s, &[]).0, want, "endpoint {ep}");
+    }
+
+    let mut s = quiet();
+    s.vps_orphan_count = 2;
+    assert_eq!(
+        judge(&s, &[]),
+        (
+            Health::Warn,
+            vec!["2 orphaned delivery VPS still billing".to_string()]
+        )
+    );
+
+    let mut s = quiet();
+    s.tls = Some(TlsStatus {
+        problem: Some("no certificate yet".into()),
+        ..TlsStatus::default()
+    });
+    assert_eq!(
+        judge(&s, &[]),
+        (Health::Warn, vec!["HTTPS: no certificate yet".to_string()])
+    );
+    s.tls = Some(TlsStatus::default());
+    assert_eq!(
+        judge(&s, &[]).0,
+        Health::Ok,
+        "TLS without a problem is fine"
+    );
+
+    assert_eq!(
+        judge(&quiet(), &["machine file bad".to_string()]),
+        (Health::Warn, vec!["machine file bad".to_string()])
+    );
+}
+
+#[test]
+fn the_worst_problem_decides_and_every_problem_is_listed() {
+    let mut s = quiet();
+    s.disk_pressure = "warn".into();
+    s.endpoint.state = "attention".into();
+    let (h, p) = judge(&s, &[]);
+    assert_eq!(h, Health::Bad);
+    assert_eq!(p.len(), 2);
+    assert!(Health::Bad > Health::Warn && Health::Warn > Health::Ok);
+}
+
+#[test]
+fn the_body_must_name_on_or_off() {
+    assert_eq!(parse_state(br#"{"state":"on"}"#), Ok(RigState::On));
+    assert_eq!(parse_state(br#"{"state":"off"}"#), Ok(RigState::Off));
+    assert!(
+        parse_state(br#"{"state":"idle"}"#)
+            .unwrap_err()
+            .contains("\"idle\"")
+    );
+    assert!(parse_state(b"off").is_err());
+    assert!(parse_state(b"{}").is_err());
+}
+
+// --- GET /api/status ------------------------------------------------------
+
+#[tokio::test]
+async fn the_status_speaks_contract_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    let (code, body) = get_status(&state).await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["app"], "restreamer");
+    assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(body["run_id"], state.run_id.as_str());
+    assert!(!state.run_id.is_empty());
+    assert_eq!(body["contract"], 2);
+    assert_eq!(body["state"], "on");
+    assert_eq!(body["switchable"], true);
+    assert_eq!(body["health"], "ok");
+    assert_eq!(body["problems"], serde_json::json!([]));
+    assert!(
+        body.get("machine").is_none(),
+        "no source = no machine: {body}"
+    );
+    assert!(
+        body.get("ingest_listening").is_none(),
+        "no ingest loop in this test"
+    );
+}
+
+#[tokio::test]
+async fn the_machine_comes_from_the_file_then_the_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::for_testing();
+    config.rig.machine = Some(RigMachine {
+        name: "stream-snv".into(),
+        addresses: vec!["10.77.9.204".into(), "10.77.7.116".into()],
+    });
+    let (state, _audit) = state_in(dir.path(), config).await;
+    let (_, body) = get_status(&state).await;
+    assert_eq!(
+        body["machine"],
+        serde_json::json!({"name": "stream-snv", "addresses": ["10.77.9.204", "10.77.7.116"]})
+    );
+
+    std::fs::write(
+        dir.path().join("machine.json"),
+        r#"{"name":"mediabox-snv","venue":"snv","addresses":["10.77.9.60"]}"#,
+    )
+    .unwrap();
+    let (_, body) = get_status(&state).await;
+    assert_eq!(
+        body["machine"],
+        serde_json::json!({"name": "mediabox-snv", "addresses": ["10.77.9.60"]})
+    );
+    assert_eq!(body["health"], "ok");
+
+    std::fs::write(dir.path().join("machine.json"), "garbage").unwrap();
+    let (_, body) = get_status(&state).await;
+    assert_eq!(
+        body["machine"]["name"], "stream-snv",
+        "falls back to the config"
+    );
+    assert_eq!(body["health"], "warn");
+    assert!(
+        body["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("machine.json")
+    );
+}
+
+#[tokio::test]
+async fn health_reads_the_existing_signals() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    state
+        .inpoint_state
+        .set_bind_error("port 1234 is held".into());
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "bad");
+    assert_eq!(
+        body["problems"],
+        serde_json::json!(["RTMP ingest cannot listen: port 1234 is held"])
+    );
+}
+
+// --- PUT /api/state -------------------------------------------------------
+
+#[tokio::test]
+async fn off_then_on_is_applied_persisted_and_logged_with_its_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut audit) = state_in(dir.path(), Config::for_testing()).await;
+
+    let (code, body) = send(&state, put(r#"{"state":"off"}"#, LAN, "dcontroller/0.1")).await;
+    assert_eq!(code, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(
+        body["state"], "off",
+        "the status read back after the change"
+    );
+    assert_eq!(body["contract"], 2);
+    assert_eq!(state.rig.state(), RigState::Off);
+    assert_eq!(
+        rig_state::get_rig_state(&state.pool).await.unwrap(),
+        RigState::Off,
+        "off is stored, so it survives a restart"
+    );
+    let rows = drain(&mut audit);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].detail,
+        serde_json::json!({
+            "before": "on", "after": "off",
+            "remote_addr": LAN, "user_agent": "dcontroller/0.1",
+        })
+    );
+
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["state"], "off");
+    assert_eq!(body["health"], "ok", "an off service that is fine is ok");
+
+    let (code, body) = send(&state, put(r#"{"state":"on"}"#, LAN, "dcontroller/0.1")).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(body["state"], "on");
+    assert_eq!(
+        rig_state::get_rig_state(&state.pool).await.unwrap(),
+        RigState::On
+    );
+    let rows = drain(&mut audit);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].detail["before"], "off");
+    assert_eq!(rows[0].detail["after"], "on");
+}
+
+#[tokio::test]
+async fn a_repeated_state_is_accepted_but_not_logged_as_a_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut audit) = state_in(dir.path(), Config::for_testing()).await;
+    let (code, body) = send(&state, put(r#"{"state":"on"}"#, LAN, "x")).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(body["state"], "on");
+    assert!(drain(&mut audit).is_empty());
+}
+
+#[tokio::test]
+async fn off_is_refused_while_an_event_receives_or_delivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut audit) = state_in(dir.path(), Config::for_testing()).await;
+    let id = add_event(&state, "Nedela 10:00", true, false).await;
+    let follower = state.rig.subscribe();
+
+    let (code, body) = send(&state, put(r#"{"state":"off"}"#, LAN, "x")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    let err = body["error"].as_str().unwrap();
+    assert!(err.contains("\"Nedela 10:00\" is receiving"), "{err}");
+    assert_eq!(state.rig.state(), RigState::On);
+    assert!(
+        !follower.has_changed().unwrap(),
+        "the ingest never saw an off it had to undo"
+    );
+    assert_eq!(
+        rig_state::get_rig_state(&state.pool).await.unwrap(),
+        RigState::On
+    );
+    assert!(drain(&mut audit).is_empty());
+
+    sqlx::query("UPDATE streaming_events SET receiving_activated = 0, delivering_activated = 1 WHERE id = ?1")
+        .bind(id)
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (code, body) = send(&state, put(r#"{"state":"off"}"#, LAN, "x")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("is delivering"));
+    assert!(
+        state.rig.begin_delivery_start().is_ok(),
+        "a refused off leaves delivery starts allowed"
+    );
+}
+
+#[tokio::test]
+async fn off_is_refused_while_a_delivery_start_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    let start = state.rig.begin_delivery_start().unwrap();
+    let (code, body) = send(&state, put(r#"{"state":"off"}"#, LAN, "x")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("delivery is starting")
+    );
+    assert_eq!(state.rig.state(), RigState::On);
+    drop(start);
+}
+
+#[tokio::test]
+async fn a_second_change_while_one_runs_is_409() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    let running = state.rig.try_begin_change().unwrap();
+    let (code, body) = send(&state, put(r#"{"state":"off"}"#, LAN, "x")).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "another state change is running");
+    assert_eq!(state.rig.state(), RigState::On, "nothing queued");
+    drop(running);
+    let (code, _) = send(&state, put(r#"{"state":"off"}"#, LAN, "x")).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn a_malformed_body_is_400_with_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    for body in [r#"{"state":"standby"}"#, "", "off"] {
+        let (code, json) = send(&state, put(body, LAN, "x")).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "body {body:?}");
+        assert!(json["error"].is_string(), "body {body:?}: {json}");
+    }
+    assert_eq!(state.rig.state(), RigState::On);
+}
+
+#[tokio::test]
+async fn both_routes_refuse_a_tunneled_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    let tunnel = [("cf-connecting-ip", "203.0.113.7")];
+    let mut r = req("PUT", "/api/state", "127.0.0.1:54321", &tunnel);
+    *r.body_mut() = Body::from(r#"{"state":"off"}"#);
+    let (code, _) = send(&state, r).await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+    assert_eq!(state.rig.state(), RigState::On);
+    let (code, _) = send(
+        &state,
+        req("GET", "/api/status", "127.0.0.1:54321", &tunnel),
+    )
+    .await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn while_off_no_delivery_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    let id = add_event(&state, "Test", false, false).await;
+    let (code, _) = send(&state, put(r#"{"state":"off"}"#, LAN, "x")).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+
+    let mut r = req(
+        "POST",
+        "/api/v1/delivery/start",
+        LAN,
+        &[("content-type", "application/json")],
+    );
+    *r.body_mut() = Body::from(format!(r#"{{"event_id":{id}}}"#));
+    let (code, body) = send(&state, r).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "service_off");
+
+    let (code, _) = send(
+        &state,
+        req(
+            "POST",
+            &format!("/api/v1/events/{id}/start-stream"),
+            LAN,
+            &[],
+        ),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    let ev = rs_core::db::get_streaming_event_by_id(&state.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !ev.receiving_activated && !ev.delivering_activated,
+        "a refused start sets no event flag"
+    );
+}
