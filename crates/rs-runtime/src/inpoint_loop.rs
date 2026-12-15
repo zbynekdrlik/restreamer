@@ -55,7 +55,8 @@ pub(crate) async fn run_inpoint_loop(p: InpointParams, server_runtime: tokio::ru
             }
             info!("Inpoint: service switched on, binding the RTMP ingest");
             bind_backoff_secs = crate::rtmp_bind::INITIAL_BIND_BACKOFF_SECS;
-            continue;
+            // Straight on to the bind (no re-check): an off that lands
+            // meanwhile is the running server's `switched_off` branch.
         }
         // #106: probe the RTMP port BEFORE starting xiu. A bind conflict used
         // to be swallowed into a clean stop, leaving the dashboard blind. Now

@@ -147,7 +147,10 @@ async fn starting_off_binds_nothing() {
         rig.ingest_listening() == Some(false)
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !rig.wait_ingest(true, Duration::from_millis(500)).await,
+        "off at start never opens the listener"
+    );
     assert!(!listens(port).await, "off at start binds nothing");
     assert!(!l.task.is_finished());
     l.shut_down().await;

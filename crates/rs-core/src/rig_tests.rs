@@ -96,6 +96,11 @@ fn switching_publishes_the_state_to_followers() {
 fn a_delivery_start_is_refused_while_off() {
     let switch = Arc::new(RigSwitch::new(RigState::Off));
     assert_eq!(switch.begin_delivery_start().unwrap_err(), ServiceOff);
+    // The text callers log and answer with names the way back on.
+    assert_eq!(
+        ServiceOff.to_string(),
+        "the service is switched off (PUT /api/state on)"
+    );
     assert_eq!(switch.starts_in_flight(), 0);
 }
 
