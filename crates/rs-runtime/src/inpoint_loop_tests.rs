@@ -92,7 +92,13 @@ async fn inpoint_loop_waits_out_a_port_conflict_then_serves_rtmp() {
     })
     .await;
     assert!(!l.task.is_finished(), "a port conflict never ends the loop");
-    assert_eq!(rig.ingest_listening(), Some(false));
+    // The bind error is recorded inside the probe, before the loop reports
+    // the listener down: wait for the report, never read it right away.
+    // (`wait_ingest` would return at once on the unreported `None`.)
+    eventually("the loop reports the listener closed", async || {
+        rig.ingest_listening() == Some(false)
+    })
+    .await;
 
     drop(hog);
     l.restart_tx.send(()).await.unwrap();
@@ -101,7 +107,11 @@ async fn inpoint_loop_waits_out_a_port_conflict_then_serves_rtmp() {
     })
     .await;
     assert_eq!(l.inpoint_state.bind_error(), None, "the recovery clears it");
-    assert_eq!(rig.ingest_listening(), Some(true));
+    // The server can accept before the loop reports it: wait for the report.
+    eventually("the loop reports the listener open", async || {
+        rig.ingest_listening() == Some(true)
+    })
+    .await;
 
     l.shut_down().await;
 }
@@ -131,7 +141,11 @@ async fn off_closes_the_ingest_listener_and_on_binds_it_again() {
 
     rig.switch_on();
     eventually("the ingest listens again", async || listens(port).await).await;
-    assert_eq!(rig.ingest_listening(), Some(true));
+    // The server can accept before the loop reports it: wait for the report.
+    eventually("the loop reports the listener open", async || {
+        rig.ingest_listening() == Some(true)
+    })
+    .await;
 
     l.shut_down().await;
 }
