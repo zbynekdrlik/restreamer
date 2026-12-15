@@ -190,6 +190,7 @@ pub async fn activate_event(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> Result<StatusCode, StatusCode> {
+    let _live = super::live_flag_guard(&state, "activating an event")?;
     // Verify event exists
     db::get_streaming_event_by_id(&state.pool, id)
         .await
@@ -251,6 +252,7 @@ pub async fn start_delivering(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<i64>,
 ) -> Result<StatusCode, StatusCode> {
+    let _live = super::live_flag_guard(&state, "start delivering")?;
     db::get_streaming_event_by_id(&state.pool, id)
         .await
         .map_err(|e| {

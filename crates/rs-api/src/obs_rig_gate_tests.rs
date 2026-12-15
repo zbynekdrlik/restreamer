@@ -42,3 +42,51 @@ async fn already_on_returns_at_once() {
             .unwrap()
     );
 }
+
+/// #463 end to end on the real client: stored off, it never dials OBS; on
+/// dials; off drops the connection it holds (here a handshake that never
+/// completes, so only the off can end it).
+#[tokio::test]
+async fn the_client_dials_only_while_on_and_hangs_up_on_off() {
+    use tokio::io::AsyncReadExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (rig_tx, rig) = watch::channel(RigState::Off);
+    let (ws_tx, _) = tokio::sync::broadcast::channel(16);
+    let config = rs_core::config::ObsConfig {
+        enabled: true,
+        ws_url: format!("ws://127.0.0.1:{port}"),
+        ws_password: String::new(),
+    };
+    let _client = crate::obs::ObsClient::spawn(config, ws_tx, rig);
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "no dial while off"
+    );
+    rig_tx.send_replace(RigState::On);
+    let (mut sock, _) = tokio::time::timeout(BOUND, listener.accept())
+        .await
+        .expect("on dials OBS")
+        .unwrap();
+    rig_tx.send_replace(RigState::Off);
+    let mut buf = [0u8; 4096];
+    let closed = tokio::time::timeout(BOUND, async {
+        loop {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {} // the HTTP upgrade request
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "off hangs up the connection");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), listener.accept())
+            .await
+            .is_err(),
+        "no redial while off"
+    );
+}

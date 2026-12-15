@@ -31,10 +31,18 @@ pub fn spawn_internet_probe(
     audit_tx: mpsc::Sender<AuditRow>,
     rig: Arc<RigSwitch>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move { run_probe_loop(audit_tx, rig).await })
+    tokio::spawn(async move {
+        run_probe_loop(audit_tx, rig, PROBE_URL.to_string(), PROBE_INTERVAL).await;
+    })
 }
 
-async fn run_probe_loop(audit_tx: mpsc::Sender<AuditRow>, rig: Arc<RigSwitch>) {
+/// The probe loop: HEAD `url` every `period` while the service is on.
+async fn run_probe_loop(
+    audit_tx: mpsc::Sender<AuditRow>,
+    rig: Arc<RigSwitch>,
+    url: String,
+    period: Duration,
+) {
     let client = match reqwest::Client::builder().timeout(PROBE_TIMEOUT).build() {
         Ok(c) => c,
         Err(e) => {
@@ -42,7 +50,7 @@ async fn run_probe_loop(audit_tx: mpsc::Sender<AuditRow>, rig: Arc<RigSwitch>) {
             return;
         }
     };
-    let mut tick = interval(PROBE_INTERVAL);
+    let mut tick = interval(period);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await; // skip the immediate first tick
     let mut consecutive_failures: u32 = 0;
@@ -53,7 +61,7 @@ async fn run_probe_loop(audit_tx: mpsc::Sender<AuditRow>, rig: Arc<RigSwitch>) {
             tracing::debug!("internet_probe: service switched off, no probe");
             continue;
         }
-        let ok = probe_once(&client).await;
+        let ok = probe_once(&client, &url).await;
         if ok {
             if declared_down {
                 emit_recovered(&audit_tx, consecutive_failures).await;
@@ -75,8 +83,8 @@ async fn run_probe_loop(audit_tx: mpsc::Sender<AuditRow>, rig: Arc<RigSwitch>) {
     }
 }
 
-async fn probe_once(client: &reqwest::Client) -> bool {
-    match client.head(PROBE_URL).send().await {
+async fn probe_once(client: &reqwest::Client, url: &str) -> bool {
+    match client.head(url).send().await {
         // Any HTTP response (even 4xx/5xx) proves DNS + TCP + TLS + routing.
         // Only network-level failures count as unreachable.
         Ok(_resp) => true,
@@ -153,5 +161,64 @@ mod tests {
     fn source_operator_serde() {
         let s = serde_json::to_string(&Source::Operator).unwrap();
         assert_eq!(s, r#""operator""#);
+    }
+
+    const FAST: Duration = Duration::from_millis(20);
+
+    /// #463: switched off, the loop sends nothing; switched on, it probes, and
+    /// a reachable URL is never declared down.
+    #[tokio::test]
+    async fn off_sends_no_probe_and_on_probes() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("HEAD"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let rig = Arc::new(RigSwitch::new(rs_core::rig::RigState::Off));
+        let (tx, mut rx) = mpsc::channel(16);
+        let task = tokio::spawn(run_probe_loop(tx, Arc::clone(&rig), server.uri(), FAST));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let seen = server.received_requests().await.unwrap().len();
+        assert_eq!(seen, 0, "no probe while off");
+
+        rig.switch_on();
+        let mut probes = 0;
+        for _ in 0..500 {
+            probes = server.received_requests().await.unwrap().len();
+            if probes >= 4 {
+                break;
+            }
+            tokio::time::sleep(FAST).await;
+        }
+        assert!(probes >= 4, "on probes again, saw {probes}");
+        task.abort();
+        assert!(
+            rx.try_recv().is_err(),
+            "a reachable URL is never declared down"
+        );
+    }
+
+    /// Network failures in a row are declared unreachable.
+    #[tokio::test]
+    async fn a_dead_url_is_declared_unreachable() {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let rig = Arc::new(RigSwitch::new(rs_core::rig::RigState::On));
+        let (tx, mut rx) = mpsc::channel(16);
+        let task = tokio::spawn(run_probe_loop(
+            tx,
+            rig,
+            format!("http://127.0.0.1:{port}/"),
+            FAST,
+        ));
+        let row = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("declared down within 10 s")
+            .expect("a row");
+        task.abort();
+        assert_eq!(row.action, Action::HostInternetUnreachable);
     }
 }

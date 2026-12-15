@@ -88,9 +88,8 @@ fn switching_publishes_the_state_to_followers() {
     assert_eq!(switch.switch_on(), RigState::Off);
     assert_eq!(*rx.borrow(), RigState::On);
     assert!(switch.is_on());
-    switch.set(RigState::Off);
-    assert_eq!(*rx.borrow(), RigState::Off);
-    assert_eq!(switch.state(), RigState::Off);
+    assert_eq!(switch.state(), RigState::On);
+    assert_eq!(RigSwitch::new(RigState::Off).state(), RigState::Off);
 }
 
 #[test]

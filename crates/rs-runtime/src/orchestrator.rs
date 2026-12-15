@@ -246,11 +246,26 @@ impl ServiceCore {
             );
         }
 
-        let mut api_state = AppState::new(
+        // #463: the rig state stored before this start. The switch is BUILT
+        // in it, so nothing that follows it (the OBS client spawned by
+        // `AppState`, the probe, the ingest loop) acts on a stale on: a box
+        // stored off never binds the ingest or dials OBS after a restart.
+        let rig_state = match db::rig_state::get_rig_state(&pool).await {
+            Ok(state) => {
+                info!("rig state at start: {}", state.as_str());
+                state
+            }
+            Err(e) => {
+                tracing::error!("rig state unreadable, starting on: {e}");
+                rs_core::rig::RigState::On
+            }
+        };
+        let mut api_state = AppState::new_with_rig_state(
             pool.clone(),
             self.config.clone(),
             ws_tx.clone(),
             audit_tx.clone(),
+            rig_state,
         )
         .with_config_path(self.config_path)
         .with_log_buffer(self.log_buffer)
@@ -323,20 +338,7 @@ impl ServiceCore {
         // operators can distinguish a host-ISP flake from a VPS code regression
         // when both s3_upload_failed and vps_unreachable fire simultaneously.
         // Issue #176.
-        // #463: rig-service on/off. Load the stored state BEFORE anything
-        // follows the switch (the probe below, the OBS client on its next
-        // connect, the ingest loop), so a box stored `off` never binds the
-        // ingest after a restart.
         let rig = Arc::clone(&api_state.rig);
-        match db::rig_state::get_rig_state(&pool).await {
-            Ok(state) => {
-                info!("rig state at start: {}", state.as_str());
-                rig.set(state);
-            }
-            Err(e) => {
-                tracing::error!("rig state unreadable, starting on: {e}");
-            }
-        }
         rs_api::internet_probe::spawn_internet_probe(audit_tx.clone(), Arc::clone(&rig));
 
         // Share the AppState's audit_tx with downstream components so they
@@ -430,17 +432,15 @@ impl ServiceCore {
             let orphan_count = std::sync::Arc::clone(&boot_orphan_count);
             let orphan_interval_secs = self.config.delivery.orphan_sweep_interval_secs.max(60);
             let (mut orphan_shutdown_rx, orphan_ws) = (shutdown.subscribe(), ws_tx.clone());
-            let orphan_rig = Arc::clone(&rig);
             tokio::spawn(async move {
                 // Boot sweep (+ #446: failed instances with no health). #463:
-                // no Hetzner call while switched off (an off is refused while
-                // anything delivers, so nothing of ours can be billing).
-                if orphan_rig.is_on() {
-                    orphan_orch.reconcile_orphan_vps(&orphan_count).await;
-                    orphan_orch
-                        .reap_failed_delivery_instances(Some(&orphan_ws))
-                        .await;
-                }
+                // it runs while switched off too: Hetzner cost safety is not
+                // rig traffic, and a teardown that failed before the off must
+                // still be reaped.
+                orphan_orch.reconcile_orphan_vps(&orphan_count).await;
+                orphan_orch
+                    .reap_failed_delivery_instances(Some(&orphan_ws))
+                    .await;
                 let mut tick =
                     tokio::time::interval(std::time::Duration::from_secs(orphan_interval_secs));
                 // A slow sweep (many deletes / Hetzner latency) must NOT be chased
@@ -450,7 +450,7 @@ impl ServiceCore {
                 tick.tick().await; // consume the immediate first tick
                 loop {
                     tokio::select! {
-                        _ = tick.tick(), if orphan_rig.is_on() => {
+                        _ = tick.tick() => {
                             orphan_orch.reconcile_orphan_vps(&orphan_count).await;
                             orphan_orch.reap_failed_delivery_instances(Some(&orphan_ws)).await;
                         }

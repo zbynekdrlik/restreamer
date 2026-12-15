@@ -128,6 +128,19 @@ impl AppState {
         ws_tx: broadcast::Sender<WsEvent>,
         audit_tx: mpsc::Sender<AuditRow>,
     ) -> Self {
+        Self::new_with_rig_state(pool, config, ws_tx, audit_tx, rs_core::rig::RigState::On)
+    }
+
+    /// [`AppState::new`] with the rig switch (#463) built in `rig_state`, the
+    /// state stored before a restart. The OBS client spawned here follows the
+    /// switch from its first poll, so a box stored off never dials OBS.
+    pub fn new_with_rig_state(
+        pool: SqlitePool,
+        config: Config,
+        ws_tx: broadcast::Sender<WsEvent>,
+        audit_tx: mpsc::Sender<AuditRow>,
+        rig_state: rs_core::rig::RigState,
+    ) -> Self {
         // Shared local-disk-critical flag. Forward the SAME Arc to the
         // delivery orchestrator (the reader in `poll_delivery_metrics`) and
         // store it in the field so the runtime can hand it to the
@@ -138,7 +151,7 @@ impl AppState {
             o.with_audit_tx(audit_tx.clone())
                 .with_disk_critical(Arc::clone(&disk_critical))
         });
-        let rig = Arc::new(rs_core::rig::RigSwitch::new(rs_core::rig::RigState::On));
+        let rig = Arc::new(rs_core::rig::RigSwitch::new(rig_state));
         let obs_client = if config.obs.enabled {
             Some(Arc::new(ObsClient::spawn(
                 config.obs.clone(),

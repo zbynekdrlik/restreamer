@@ -64,9 +64,6 @@ exclude_re = [
     "DeliveryOrchestrator::poll_and_init",
     "DeliveryOrchestrator::poll_delivery_metrics",
     "delivery_broadcast_loop",
-    # #463: the 30 s HEAD loop to a fixed internet URL; its off gate is the
-    # tested `RigSwitch::is_on`.
-    "run_probe_loop",
     "run_worker",
     "ChunkUploader::run",
     "handle_rust_push",

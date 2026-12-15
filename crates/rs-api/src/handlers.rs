@@ -234,6 +234,19 @@ pub async fn action_restart_endpoint(
     }
 }
 
+/// #463: a flag that makes an event live (receiving or delivering) is
+/// refused while the service is switched off, and an off is refused while
+/// the returned guard is held: hold it until the flag is written.
+pub(crate) fn live_flag_guard(
+    state: &AppState,
+    what: &str,
+) -> Result<rs_core::rig::StartGuard, StatusCode> {
+    state.rig.begin_delivery_start().map_err(|_| {
+        tracing::warn!("{what} refused: the service is switched off");
+        StatusCode::CONFLICT
+    })
+}
+
 pub async fn action_toggle_receiving(
     State(state): State<AppState>,
 ) -> Result<StatusCode, StatusCode> {
@@ -245,6 +258,11 @@ pub async fn action_toggle_receiving(
     let event = event.ok_or(StatusCode::NOT_FOUND)?;
 
     let new_receiving = !event.receiving_activated;
+    let _live = if new_receiving {
+        Some(live_flag_guard(&state, "toggle receiving on")?)
+    } else {
+        None
+    };
     db::set_receiving_activated(&state.pool, event.id, new_receiving)
         .await
         .map_err(|e| {
@@ -275,6 +293,11 @@ pub async fn action_toggle_delivering(
     let event = event.ok_or(StatusCode::NOT_FOUND)?;
 
     let new_delivering = !event.delivering_activated;
+    let _live = if new_delivering {
+        Some(live_flag_guard(&state, "toggle delivering on")?)
+    } else {
+        None
+    };
     db::set_delivering_activated(&state.pool, event.id, new_delivering)
         .await
         .map_err(|e| {

@@ -9,6 +9,9 @@ use tower::ServiceExt;
 use super::*;
 use crate::access_tests::req;
 use crate::router::build_router;
+use std::sync::Arc;
+
+use super::get_status as get_status_handler;
 
 const LAN: &str = "10.77.9.42:54000";
 
@@ -445,4 +448,97 @@ async fn while_off_no_delivery_starts() {
         !ev.receiving_activated && !ev.delivering_activated,
         "a refused start sets no event flag"
     );
+}
+
+/// The orchestrator follows the switch it was given: no VPS start while off.
+#[tokio::test]
+async fn the_orchestrator_refuses_a_start_while_off() {
+    let pool = rs_core::db::create_memory_pool().await.unwrap();
+    rs_core::db::run_migrations(&pool).await.unwrap();
+    let mut config = Config::for_testing();
+    config.hetzner.api_token = "not-used".into();
+    let orch = crate::delivery::DeliveryOrchestrator::new(pool, config).unwrap();
+    orch.set_rig(Arc::new(rs_core::rig::RigSwitch::new(RigState::Off)));
+    let err = orch.start_delivery(1).await.unwrap_err();
+    assert!(err.is::<rs_core::rig::ServiceOff>(), "{err:#}");
+}
+
+/// Every flag that makes an event live is refused while off, and none is
+/// written.
+#[tokio::test]
+async fn while_off_no_event_goes_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    let id = add_event(&state, "Test", false, false).await;
+    let (code, _) = send(&state, put(r#"{"state":"off"}"#, LAN, "x")).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    for path in [
+        format!("/api/v1/events/{id}/activate"),
+        format!("/api/v1/events/{id}/start-delivering"),
+        "/api/v1/actions/toggle-receiving".to_string(),
+        "/api/v1/actions/toggle-delivering".to_string(),
+    ] {
+        let (code, _) = send(&state, req("POST", &path, LAN, &[])).await;
+        assert_eq!(code, StatusCode::CONFLICT, "{path}");
+    }
+    let ev = rs_core::db::get_streaming_event_by_id(&state.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!ev.receiving_activated && !ev.delivering_activated);
+
+    // Back on, the same calls go through (the refusal was the switch).
+    let (code, _) = send(&state, put(r#"{"state":"on"}"#, LAN, "x")).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    let (code, _) = send(
+        &state,
+        req("POST", &format!("/api/v1/events/{id}/activate"), LAN, &[]),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+/// A toggle that switches a flag OFF is never refused: off is about not
+/// going live, never about stopping.
+#[tokio::test]
+async fn while_off_a_toggle_that_ends_receiving_still_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    let id = add_event(&state, "Test", true, false).await;
+    // Off is refused while receiving, so stage the off directly.
+    state.rig.begin_off().unwrap().commit();
+    let (code, _) = send(
+        &state,
+        req("POST", "/api/v1/actions/toggle-receiving", LAN, &[]),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    let ev = rs_core::db::get_streaming_event_by_id(&state.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!ev.receiving_activated);
+}
+
+/// LAN-only on top of the access gate: a tunneled request is refused even
+/// when it reached the handler (a valid Access assertion passes the gate).
+#[tokio::test]
+async fn a_tunneled_request_that_passed_the_gate_is_still_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    let tunnel = [("cf-connecting-ip", "203.0.113.7")];
+    let mut r = req("PUT", "/api/state", "127.0.0.1:54321", &tunnel);
+    *r.body_mut() = Body::from(r#"{"state":"off"}"#);
+    let resp = put_state(State(state.clone()), r).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(state.rig.state(), RigState::On);
+    let resp = get_status_handler(
+        State(state.clone()),
+        req("GET", "/api/status", "127.0.0.1:54321", &tunnel),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    // The same handlers answer a LAN caller.
+    let resp = get_status_handler(State(state), req("GET", "/api/status", LAN, &[])).await;
+    assert_eq!(resp.status(), StatusCode::OK);
 }

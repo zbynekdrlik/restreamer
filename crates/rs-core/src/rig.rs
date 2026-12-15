@@ -5,14 +5,17 @@
 //!
 //! [`RigSwitch`] is the one source of truth for the state, one per process
 //! (it lives in the API's `AppState`). Off means: the RTMP ingest listener is
-//! closed, no delivery VPS starts, and the background pollers that talk to
-//! the network or to OBS stay idle. The API and the dashboard stay up.
+//! closed, no delivery VPS starts, no event is activated, and the background
+//! pollers that talk to the network or to OBS stay idle. The API and the
+//! dashboard stay up. The orphan-VPS reaper keeps running: it is Hetzner cost
+//! safety, not rig traffic, and a teardown that failed before the off must
+//! still be reaped.
 //!
 //! - The ingest loop (rs-runtime) and the pollers follow the state through a
 //!   `tokio::sync::watch` ([`RigSwitch::subscribe`]).
-//! - A delivery start holds a [`StartGuard`] for its whole run
-//!   ([`RigSwitch::begin_delivery_start`], refused while off), and switching
-//!   off is refused while one is held. Switching off is two-phase
+//! - A delivery start or an event activation holds a [`StartGuard`] for its
+//!   whole run ([`RigSwitch::begin_delivery_start`], refused while off), and
+//!   switching off is refused while one is held. Switching off is two-phase
 //!   ([`RigSwitch::begin_off`] then [`OffPending::commit`]): the pending off
 //!   already refuses new starts but is not published yet, so the caller can
 //!   check that no event is live and drop it (nothing changed, the ingest
@@ -25,7 +28,8 @@
 //!   change is applied before it reads the status back.
 //!
 //! The state survives a restart: the API persists it (`db::rig_state`) and
-//! the runtime loads it before the ingest starts.
+//! the runtime loads it before it builds the switch, so nothing that follows
+//! the switch (the OBS client, the ingest) ever acts on a stale on.
 //!
 //! # The machine
 //!
@@ -199,14 +203,6 @@ impl RigSwitch {
     /// Follow the state (the ingest loop, the pollers).
     pub fn subscribe(&self) -> watch::Receiver<RigState> {
         self.state_tx.subscribe()
-    }
-
-    /// Set the state with no checks: the boot load from the DB, and the
-    /// revert of a refused off.
-    pub fn set(&self, state: RigState) {
-        let mut inner = self.lock();
-        inner.state = state;
-        self.state_tx.send_replace(state);
     }
 
     /// Start switching off, unless a delivery start is running. Until the

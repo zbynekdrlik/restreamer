@@ -9,7 +9,9 @@
 //!
 //! The switch itself is `rs_core::rig::RigSwitch`; what off means is
 //! documented there. Both routes sit behind the access gate like every other
-//! route (a tunneled request with no Access JWT is refused).
+//! route, and on top of it are LAN-only: a tunneled request is refused (403
+//! `lan_only`) even with a valid Cloudflare Access assertion. dcontroller
+//! sits on the rig LAN.
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -139,8 +141,15 @@ pub(crate) async fn contract_status(state: &AppState) -> Result<ContractStatus, 
 }
 
 /// `GET /api/status`.
-pub async fn get_status(State(state): State<AppState>) -> Result<Json<ContractStatus>, StatusCode> {
-    contract_status(&state).await.map(Json)
+pub async fn get_status(State(state): State<AppState>, req: Request) -> Response {
+    let caller = Caller::of(&req);
+    if !caller.lan {
+        return lan_only(&caller);
+    }
+    match contract_status(&state).await {
+        Ok(s) => Json(s).into_response(),
+        Err(code) => error(code, "status unavailable"),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,15 +162,21 @@ struct StateRequest {
 struct Caller {
     remote_addr: String,
     user_agent: String,
+    /// The access gate's origin class is `Local` (the box or the LAN, never
+    /// through the tunnel).
+    lan: bool,
 }
 
 impl Caller {
     fn of(req: &Request) -> Self {
+        let peer = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0);
         Self {
-            remote_addr: req
-                .extensions()
-                .get::<ConnectInfo<SocketAddr>>()
-                .map_or_else(|| "unknown".to_string(), |ci| ci.0.to_string()),
+            remote_addr: peer.map_or_else(|| "unknown".to_string(), |p| p.to_string()),
+            lan: crate::access::classify(peer.as_ref(), req.headers())
+                == crate::access::Origin::Local,
             user_agent: req
                 .headers()
                 .get(header::USER_AGENT)
@@ -170,6 +185,16 @@ impl Caller {
                 .to_string(),
         }
     }
+}
+
+/// The refusal of a request from outside the LAN.
+fn lan_only(caller: &Caller) -> Response {
+    tracing::warn!(
+        "rig contract: refused a request from outside the LAN ({}, {})",
+        caller.remote_addr,
+        caller.user_agent
+    );
+    error(StatusCode::FORBIDDEN, "lan_only")
 }
 
 fn error(code: StatusCode, msg: impl Into<String>) -> Response {
@@ -187,6 +212,9 @@ fn parse_state(body: &[u8]) -> Result<RigState, String> {
 /// `PUT /api/state`.
 pub async fn put_state(State(state): State<AppState>, req: Request) -> Response {
     let caller = Caller::of(&req);
+    if !caller.lan {
+        return lan_only(&caller);
+    }
     let body = match axum::body::to_bytes(req.into_body(), MAX_BODY).await {
         Ok(b) => b,
         Err(e) => return error(StatusCode::BAD_REQUEST, format!("body unreadable: {e}")),
@@ -202,7 +230,7 @@ pub async fn put_state(State(state): State<AppState>, req: Request) -> Response 
             return error(StatusCode::BAD_REQUEST, msg);
         }
     };
-    let Some(_change) = state.rig.try_begin_change() else {
+    let Some(change) = state.rig.try_begin_change() else {
         tracing::warn!(
             "rig state: {} from {} ({}) refused: another change is running",
             want.as_str(),
@@ -211,13 +239,36 @@ pub async fn put_state(State(state): State<AppState>, req: Request) -> Response 
         );
         return error(StatusCode::CONFLICT, "another state change is running");
     };
-    let applied = match want {
-        RigState::Off => switch_off(&state, &caller).await,
-        RigState::On => switch_on(&state).await,
-    };
-    let before = match applied {
-        Ok(before) => before,
-        Err((code, why)) => return error(code, why),
+    // The change runs in its own task, which holds the change slot: a client
+    // that drops the request cannot cancel it between the DB write and the
+    // publish (the next boot would come up in the other state), and no second
+    // change can start while it still runs.
+    let task = tokio::spawn(apply(state.clone(), caller, want, change));
+    match task.await {
+        Ok(Ok(())) => {}
+        Ok(Err((code, why))) => return error(code, why),
+        Err(e) => {
+            tracing::error!("rig state: the change task failed: {e}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "the state change failed");
+        }
+    }
+    match contract_status(&state).await {
+        Ok(s) => (StatusCode::ACCEPTED, Json(s)).into_response(),
+        Err(code) => error(code, "status read-back failed"),
+    }
+}
+
+/// Apply `want`, log and audit it when it changed something, then wait for
+/// the ingest to follow. `_change` is the change slot, held to the end.
+async fn apply(
+    state: AppState,
+    caller: Caller,
+    want: RigState,
+    _change: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<(), Refusal> {
+    let before = match want {
+        RigState::Off => switch_off(&state, &caller).await?,
+        RigState::On => switch_on(&state).await?,
     };
     if before == want {
         tracing::info!(
@@ -229,24 +280,14 @@ pub async fn put_state(State(state): State<AppState>, req: Request) -> Response 
     } else {
         record_change(&state, &caller, before, want);
     }
-    if !state
-        .rig
-        .wait_ingest(want == RigState::On, APPLY_WAIT)
-        .await
-    {
+    let listening = want == RigState::On;
+    if !state.rig.wait_ingest(listening, APPLY_WAIT).await {
         tracing::warn!(
             "rig state: the ingest did not report the listener {} within {APPLY_WAIT:?}",
-            if want == RigState::On {
-                "open"
-            } else {
-                "closed"
-            }
+            if listening { "open" } else { "closed" }
         );
     }
-    match contract_status(&state).await {
-        Ok(s) => (StatusCode::ACCEPTED, Json(s)).into_response(),
-        Err(code) => error(code, "status read-back failed"),
-    }
+    Ok(())
 }
 
 /// A refused change: the status and the `error` text the client gets.
@@ -287,7 +328,7 @@ async fn switch_off(state: &AppState, caller: &Caller) -> Result<RigState, Refus
             tracing::error!("rig state: live-event check failed: {e}");
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("live-event check failed: {e}"),
+                "the live-event check failed".into(),
             ));
         }
     }
@@ -295,7 +336,7 @@ async fn switch_off(state: &AppState, caller: &Caller) -> Result<RigState, Refus
         tracing::error!("rig state: storing off failed: {e}");
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("storing the state failed: {e}"),
+            "storing the state failed".into(),
         ));
     }
     Ok(pending.commit())
@@ -307,7 +348,7 @@ async fn switch_on(state: &AppState) -> Result<RigState, Refusal> {
         tracing::error!("rig state: storing on failed: {e}");
         return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("storing the state failed: {e}"),
+            "storing the state failed".into(),
         ));
     }
     Ok(state.rig.switch_on())

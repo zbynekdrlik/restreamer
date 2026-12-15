@@ -141,6 +141,9 @@ pub(crate) async fn run_inpoint_loop(p: InpointParams, server_runtime: tokio::ru
                         );
                         break false;
                     }
+                    // The server is gone: say so before the backoff, so a
+                    // switch-off waiting on the report is not held by it.
+                    rig.report_ingest_listening(false);
                     let backoff = (1u64 << consecutive_crashes.min(4)).min(30);
                     tracing::warn!(
                         crashes = consecutive_crashes,
