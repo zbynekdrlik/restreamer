@@ -281,13 +281,23 @@ async fn apply(
         record_change(&state, &caller, before, want);
     }
     let listening = want == RigState::On;
-    if !state.rig.wait_ingest(listening, APPLY_WAIT).await {
-        tracing::warn!(
-            "rig state: the ingest did not report the listener {} within {APPLY_WAIT:?}",
-            if listening { "open" } else { "closed" }
-        );
+    let followed = state.rig.wait_ingest(listening, APPLY_WAIT).await;
+    if let Some(w) = not_followed(followed, listening) {
+        tracing::warn!("{w}");
     }
     Ok(())
+}
+
+/// The warning for an ingest that did not report the listener `listening`
+/// within [`APPLY_WAIT`]; `None` when it did (`followed`).
+fn not_followed(followed: bool, listening: bool) -> Option<String> {
+    if followed {
+        return None;
+    }
+    let what = if listening { "open" } else { "closed" };
+    Some(format!(
+        "rig state: the ingest did not report the listener {what} within {APPLY_WAIT:?}"
+    ))
 }
 
 /// A refused change: the status and the `error` text the client gets.

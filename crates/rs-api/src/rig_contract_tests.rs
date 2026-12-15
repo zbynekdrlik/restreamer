@@ -542,3 +542,70 @@ async fn a_tunneled_request_that_passed_the_gate_is_still_refused() {
     let resp = get_status_handler(State(state), req("GET", "/api/status", LAN, &[])).await;
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+#[test]
+fn an_ingest_that_did_not_follow_is_warned_about() {
+    assert_eq!(not_followed(true, true), None);
+    assert_eq!(not_followed(true, false), None);
+    assert!(not_followed(false, true).unwrap().contains("listener open"));
+    assert!(
+        not_followed(false, false)
+            .unwrap()
+            .contains("listener closed")
+    );
+}
+
+/// The read-back comes after the ingest applied the change: the PUT waits
+/// for the listener report it asked for.
+#[tokio::test]
+async fn the_read_back_waits_for_the_ingest_to_follow() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    state.rig.report_ingest_listening(true);
+    // A stand-in for the ingest loop that follows the switch a little late.
+    let rig = Arc::clone(&state.rig);
+    let ingest = tokio::spawn(async move {
+        let mut rx = rig.subscribe();
+        for want in [RigState::Off, RigState::On] {
+            assert!(rs_core::rig::wait_for_state(&mut rx, want).await);
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            rig.report_ingest_listening(want == RigState::On);
+        }
+    });
+    let (code, body) = send(&state, put(r#"{"state":"off"}"#, LAN, "x")).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(body["ingest_listening"], false, "{body}");
+    let (code, body) = send(&state, put(r#"{"state":"on"}"#, LAN, "x")).await;
+    assert_eq!(code, StatusCode::ACCEPTED);
+    assert_eq!(body["ingest_listening"], true, "{body}");
+    ingest.await.unwrap();
+}
+
+/// A config change that restarts the OBS client hands the new client the
+/// switch: stored off it does not dial, on it does.
+#[tokio::test]
+async fn a_restarted_obs_client_follows_the_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    state.rig.begin_off().unwrap().commit();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    state
+        .restart_obs_client(&rs_core::config::ObsConfig {
+            enabled: true,
+            ws_url: format!("ws://127.0.0.1:{port}"),
+            ws_password: String::new(),
+        })
+        .await;
+    assert!(state.obs_client.read().await.is_some());
+    let wait = std::time::Duration::from_millis(300);
+    assert!(
+        tokio::time::timeout(wait, listener.accept()).await.is_err(),
+        "no dial while off"
+    );
+    state.rig.switch_on();
+    tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+        .await
+        .expect("on dials OBS")
+        .unwrap();
+}
