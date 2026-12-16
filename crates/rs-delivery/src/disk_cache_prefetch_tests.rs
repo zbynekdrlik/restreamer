@@ -401,6 +401,15 @@ fn walk_step_skips_cached_and_running_chunks_and_stops_at_the_edge() {
     );
 }
 
+#[test]
+fn below_is_strict_and_false_with_no_known_chunk() {
+    use crate::disk_cache_fetcher::below;
+    assert!(below(9, Some(10)));
+    assert!(!below(10, Some(10)), "the known chunk itself is not below");
+    assert!(!below(11, Some(10)));
+    assert!(!below(9, None), "no known chunk: nothing is below");
+}
+
 /// Waits until no chunk in `ids` has a fetch running.
 async fn wait_idle(cache: &DiskCache, ids: std::ops::RangeInclusive<i64>) {
     wait_until("the started fetches end", || {

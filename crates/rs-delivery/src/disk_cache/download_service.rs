@@ -217,8 +217,11 @@ impl DownloadService {
     /// second GET. Returns the in-flight `Notify` to wait on, or `None` when
     /// the chunk is already on disk.
     pub async fn kick_chunk(self: &Arc<Self>, chunk_id: i64) -> Option<Arc<tokio::sync::Notify>> {
-        // No cap: `Err(NoRoom)` cannot happen (fewer than usize::MAX fetches).
-        self.kick(chunk_id, usize::MAX).await.unwrap_or_default()
+        match self.kick(chunk_id, usize::MAX).await {
+            Ok(notify) => notify,
+            // No cap: fewer than usize::MAX fetches always run.
+            Err(NoRoom) => unreachable!("an uncapped kick never refuses"),
+        }
     }
 
     /// The prefetch walk's kick (#459): like `kick_chunk`, but it starts no
@@ -532,13 +535,29 @@ mod tests {
         );
     }
 
+    /// Every GET waits until the test opens the gate, then answers 404, so
+    /// the test decides when a fetch is in flight and when it ends.
+    struct GatedBackend {
+        gate: tokio::sync::Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl S3Backend for GatedBackend {
+        async fn fetch(&self, _chunk_id: i64) -> Result<Option<FetchedChunk>, String> {
+            self.gate.acquire().await.expect("gate open").forget();
+            Ok(None)
+        }
+    }
+
     /// Review of #459: a waiter holds the Notify of ONE fetch. Once that
-    /// fetch ended, a newer fetch of the same chunk (a prefetch re-kick) must
-    /// not count as its own, or the waiter sleeps on an already-fired Notify.
+    /// fetch ended (404) and a prefetch walk re-kicked the chunk, the NEW
+    /// fetch must not count as the waiter's own, or the waiter sleeps on an
+    /// already-fired Notify until the stall timeout.
     #[tokio::test]
     async fn a_waiter_only_waits_on_the_fetch_it_joined() {
-        let backend = Arc::new(MockBackend::default());
-        backend.set_ok(vec![0u8; 16], 2000);
+        let backend = Arc::new(GatedBackend {
+            gate: tokio::sync::Semaphore::new(0),
+        });
         let tmp = tempfile::tempdir().unwrap();
         let registry = ChunkRegistry::new();
         let svc = DownloadService::new(
@@ -550,24 +569,29 @@ mod tests {
             8,
             None,
         );
-        let first = svc.kick_chunk(7).await.expect("a fetch starts");
-        assert!(svc.is_current_fetch(7, &first).await, "its own fetch");
-        let other = Arc::new(tokio::sync::Notify::new());
-        assert!(
-            !svc.is_current_fetch(7, &other).await,
-            "another Notify is not the running fetch"
-        );
+        let first = svc.kick_chunk(7).await.expect("fetch A starts");
+        assert!(svc.is_current_fetch(7, &first).await, "A is running");
+
+        backend.gate.add_permits(1);
         tokio::time::timeout(Duration::from_secs(10), async {
             while svc.is_current_fetch(7, &first).await {
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("the fetch ends");
+        .expect("fetch A ends");
+        assert_eq!(registry.peek(7), Some(ChunkAvailability::NotFound));
+
+        let second = svc.kick_chunk(7).await.expect("the re-kick starts fetch B");
+        assert!(svc.is_current_fetch(7, &second).await, "B is running");
         assert!(
-            matches!(registry.peek(7), Some(ChunkAvailability::Available { .. })),
-            "the ended fetch cached the chunk"
+            !svc.is_current_fetch(7, &first).await,
+            "a waiter holding A's fired Notify must not wait on B"
         );
+        backend.gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), svc.request_chunk(7))
+            .await
+            .expect("a waiter joining B returns when B ends");
     }
 
     #[tokio::test]

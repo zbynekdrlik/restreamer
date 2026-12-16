@@ -39,9 +39,11 @@ impl StallShape {
 }
 
 /// The prefetch walk starts a fetch only while fewer than this many chunk
-/// fetches run event-wide (#459). Half the GET permits: an output's own fetch
-/// (the live-edge one has no cushion) always finds a free permit instead of
-/// queueing behind a window of prefetch retries during an S3 outage. It also
+/// fetches run event-wide (#459). Half the GET permits: prefetch never holds
+/// more, so at least half stay free for the outputs' own fetches (the
+/// live-edge one has no cushion) during an S3 outage. Demand fetches count
+/// toward the cap too, so while many outputs fetch on demand (catch-up after
+/// an outage) the walk starts nothing; it never refuses a demand fetch. It also
 /// bounds the 404 probes of chunk ids never seen before (the first walk of a
 /// live-edge endpoint).
 pub(crate) const PREFETCH_MAX_IN_FLIGHT: usize = crate::disk_cache::MAX_CONCURRENT_GETS / 2;
@@ -75,6 +77,12 @@ pub(crate) fn walk_step(state: Option<&ChunkAvailability>, below_known_edge: boo
     }
 }
 
+/// Whether chunk `id` lies below `known_edge`, the highest chunk known to be
+/// on S3 (`None`: none known).
+pub(crate) fn below(id: i64, known_edge: Option<i64>) -> bool {
+    known_edge.is_some_and(|edge| id < edge)
+}
+
 /// Start the fetches of the missing chunks in `(from, from + window]`,
 /// without waiting on any of them (#459). Pre-#459 the walk awaited every
 /// chunk in order, so one hung GET held back the rest of the window for every
@@ -92,8 +100,7 @@ pub(crate) async fn prefetch_walk(
     let known_edge = registry.max_available();
     let mut kicks = 0;
     for id in (from + 1)..=(from + window) {
-        let below_known_edge = known_edge.is_some_and(|edge| id < edge);
-        let step = walk_step(registry.peek(id).as_ref(), below_known_edge);
+        let step = walk_step(registry.peek(id).as_ref(), below(id, known_edge));
         if step == WalkStep::Skip {
             continue;
         }

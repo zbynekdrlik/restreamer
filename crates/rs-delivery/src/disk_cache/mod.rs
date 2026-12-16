@@ -30,8 +30,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// Parallel S3 GETs of one event's `DownloadService` (its semaphore). The
-/// prefetch walk may fill only half of it (#459), so an output's own fetch
-/// always finds a free permit.
+/// prefetch walk may fill only half of it (#459): at least half the permits
+/// stay free for the outputs' own fetches.
 pub(crate) const MAX_CONCURRENT_GETS: usize = 8;
 
 /// Configuration for a `DiskCache` instance. One per event.
