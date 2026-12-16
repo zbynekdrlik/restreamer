@@ -292,10 +292,11 @@ impl S3FetchAuditLimiter {
 ///
 /// #459: everything from the ` [peer ` note on is an address (`s3_fetch.rs`
 /// `peer_note` / `no_peer_note`), never the cause, so it is not classified:
-/// an IPv6 group `503` must not turn a timeout into a 503.
+/// an IPv6 group `503` must not turn a timeout into a 503. The chunk ids the
+/// texts carry (`on chunk 1503`, `(chunk 504)`) are not status codes either.
 pub fn classify_s3_fetch_error(msg: &str) -> &'static str {
     let cause = msg.split(" [peer ").next().unwrap_or(msg);
-    let m = cause.to_ascii_lowercase();
+    let m = without_chunk_ids(cause).to_ascii_lowercase();
     if m.contains("504") || m.contains("gateway timeout") {
         "504"
     } else if m.contains("503") || m.contains("service unavailable") {
@@ -307,6 +308,24 @@ pub fn classify_s3_fetch_error(msg: &str) -> &'static str {
     } else {
         "other"
     }
+}
+
+/// `msg` with the digits of every `chunk <id>` replaced by `#` (#459 review).
+fn without_chunk_ids(msg: &str) -> String {
+    const MARK: &str = "chunk ";
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg;
+    while let Some(at) = rest.find(MARK) {
+        let (head, tail) = rest.split_at(at + MARK.len());
+        out.push_str(head);
+        let id_len = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if id_len > 0 {
+            out.push('#');
+        }
+        rest = &tail[id_len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Audit row emitted when the Rust RTMP pusher disconnects. Uses its OWN
@@ -531,6 +550,16 @@ mod tests {
             classify_s3_fetch_error("disk_cache stall on chunk 2504: status 503"),
             "503"
         );
+    }
+
+    #[test]
+    fn without_chunk_ids_masks_only_the_id_after_chunk() {
+        assert_eq!(
+            without_chunk_ids("on chunk 1503: status 503 (chunk 504)"),
+            "on chunk #: status 503 (chunk #)"
+        );
+        assert_eq!(without_chunk_ids("chunk size 503"), "chunk size 503");
+        assert_eq!(without_chunk_ids("no id here"), "no id here");
     }
 
     /// #459: the `[peer ...]` note an S3 error carries names an address. An

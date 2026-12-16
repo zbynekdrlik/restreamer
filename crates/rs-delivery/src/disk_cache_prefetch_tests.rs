@@ -363,35 +363,59 @@ async fn the_walk_stops_at_the_live_edge() {
 }
 
 #[test]
-fn walk_step_skips_cached_and_running_chunks_and_stops_at_a_404() {
+fn walk_step_skips_cached_and_running_chunks_and_stops_at_the_edge() {
     use crate::disk_cache_fetcher::{WalkStep, walk_step};
+    for below in [false, true] {
+        assert_eq!(
+            walk_step(Some(&ChunkAvailability::Available { size_bytes: 1 }), below),
+            WalkStep::Skip
+        );
+        assert_eq!(
+            walk_step(Some(&ChunkAvailability::InFlight), below),
+            WalkStep::Skip
+        );
+        assert_eq!(walk_step(None, below), WalkStep::Kick);
+        assert_eq!(
+            walk_step(
+                Some(&ChunkAvailability::Failed {
+                    error: "503".into()
+                }),
+                below
+            ),
+            WalkStep::Kick
+        );
+        assert_eq!(
+            walk_step(Some(&ChunkAvailability::Evicted), below),
+            WalkStep::Kick
+        );
+    }
     assert_eq!(
-        walk_step(Some(&ChunkAvailability::Available { size_bytes: 1 })),
-        WalkStep::Skip
+        walk_step(Some(&ChunkAvailability::NotFound), false),
+        WalkStep::KickAndStop,
+        "a 404 with no higher chunk known is the live edge"
     );
     assert_eq!(
-        walk_step(Some(&ChunkAvailability::InFlight)),
-        WalkStep::Skip
-    );
-    assert_eq!(walk_step(None), WalkStep::Kick);
-    assert_eq!(
-        walk_step(Some(&ChunkAvailability::Failed {
-            error: "503".into()
-        })),
-        WalkStep::Kick
-    );
-    assert_eq!(walk_step(Some(&ChunkAvailability::Evicted)), WalkStep::Kick);
-    assert_eq!(
-        walk_step(Some(&ChunkAvailability::NotFound)),
-        WalkStep::KickAndStop
+        walk_step(Some(&ChunkAvailability::NotFound), true),
+        WalkStep::Kick,
+        "a 404 below a known chunk is a hole"
     );
 }
 
-/// One walk starts exactly `PREFETCH_KICKS_PER_WALK` fetches when the whole
-/// window is unknown, and exactly the chunks up to the first known 404.
+/// Waits until no chunk in `ids` has a fetch running.
+async fn wait_idle(cache: &DiskCache, ids: std::ops::RangeInclusive<i64>) {
+    wait_until("the started fetches end", || {
+        ids.clone()
+            .all(|id| cache.registry.peek(id) != Some(ChunkAvailability::InFlight))
+    })
+    .await;
+}
+
+/// One walk starts at most `PREFETCH_MAX_IN_FLIGHT` fetches, stops at a
+/// 404 above every known chunk, and walks on past a 404 hole below one.
 #[tokio::test]
-async fn one_walk_starts_a_capped_batch_and_ends_at_the_first_404() {
-    use crate::disk_cache_fetcher::{PREFETCH_KICKS_PER_WALK, prefetch_walk};
+async fn one_walk_is_capped_stops_at_the_edge_and_passes_a_hole() {
+    use crate::disk_cache_fetcher::{PREFETCH_MAX_IN_FLIGHT, prefetch_walk};
+    assert_eq!(PREFETCH_MAX_IN_FLIGHT, 4, "half of the 8 GET permits");
 
     let tmp = tempfile::tempdir().unwrap();
     let backend = Arc::new(HungChunkBackend {
@@ -403,28 +427,77 @@ async fn one_walk_starts_a_capped_batch_and_ends_at_the_first_404() {
 
     // An unknown window: the cap ends the walk.
     let kicks = prefetch_walk(svc, &cache.registry, 100, 30).await;
-    assert_eq!(kicks, PREFETCH_KICKS_PER_WALK);
+    assert_eq!(kicks, PREFETCH_MAX_IN_FLIGHT);
     wait_until("the capped batch is fetched", || {
-        (101..=108).all(|id| is_available(&cache, id))
+        (101..=104).all(|id| is_available(&cache, id))
     })
     .await;
     assert_eq!(
-        backend.gets.from(109),
+        backend.gets.from(105),
         0,
         "nothing past the capped batch is asked for"
     );
 
-    // A known 404 three chunks in: the walk starts 2 missing ones + the probe.
+    // Cached chunks are skipped: the next walk starts the next batch.
+    let kicks = prefetch_walk(svc, &cache.registry, 100, 30).await;
+    assert_eq!(kicks, PREFETCH_MAX_IN_FLIGHT, "105..=108");
+    wait_idle(&cache, 105..=108).await;
+    assert_eq!(backend.gets.of(105), 1);
+    assert_eq!(backend.gets.from(109), 0);
+
+    // A 404 above every known chunk (108) is the edge: 2 missing + the probe.
     cache.registry.mark_not_found(203);
     let kicks = prefetch_walk(svc, &cache.registry, 200, 30).await;
     assert_eq!(kicks, 3, "201, 202, and the 404 probe of 203");
-    wait_until("201..=203 fetched", || {
-        (201..=203).all(|id| backend.gets.of(id) == 1)
+    wait_idle(&cache, 201..=203).await;
+    assert_eq!(backend.gets.of(203), 1, "the edge is probed again");
+    assert_eq!(backend.gets.from(204), 0, "the walk ends at the edge");
+
+    // A 404 below a known chunk (310) is a hole: the walk goes on past it.
+    for id in [301, 302, 303, 310] {
+        cache.registry.mark_available(id, 64);
+    }
+    cache.registry.mark_not_found(304);
+    let kicks = prefetch_walk(svc, &cache.registry, 300, 9).await;
+    assert_eq!(kicks, 4, "the hole 304, then 305..=307 up to the cap");
+    wait_idle(&cache, 304..=309).await;
+    assert_eq!(backend.gets.of(304), 1, "the hole is fetched again");
+    assert_eq!(backend.gets.of(307), 1, "the walk passed the hole");
+    assert_eq!(backend.gets.of(308), 0, "the cap ended the walk");
+}
+
+/// The cap counts every running fetch event-wide; a chunk already running
+/// is never refused, and an output's own (uncapped) kick always starts.
+#[tokio::test]
+async fn the_prefetch_kick_is_refused_only_when_the_cap_is_full() {
+    const DEMAND: i64 = 50;
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = Arc::new(OutageBackend {
+        demand: DEMAND,
+        gets: GetCounts::default(),
+    });
+    let cache = cache(backend.clone(), &tmp, 20).await;
+    let svc = &cache.download_service;
+
+    for id in 2..=4 {
+        assert!(svc.kick_chunk_if_room(id, 4).await, "room for chunk {id}");
+    }
+    assert!(svc.kick_chunk_if_room(5, 4).await, "the 4th fetch fits");
+    assert!(
+        !svc.kick_chunk_if_room(6, 4).await,
+        "a 5th fetch is refused while 4 run"
+    );
+    assert!(
+        svc.kick_chunk_if_room(2, 4).await,
+        "a chunk already running is never refused"
+    );
+    assert!(
+        svc.kick_chunk(DEMAND).await.is_some(),
+        "an uncapped kick starts"
+    );
+    wait_until("the demanded chunk is cached", || {
+        is_available(&cache, DEMAND)
     })
     .await;
-    assert_eq!(backend.gets.from(204), 0, "the walk ends at the 404");
-
-    // Chunks already cached are skipped and do not count toward the cap.
-    let kicks = prefetch_walk(svc, &cache.registry, 100, 9).await;
-    assert_eq!(kicks, 1, "101..=108 are cached, only 109 is started");
+    assert_eq!(backend.gets.of(6), 0, "the refused chunk was not fetched");
 }

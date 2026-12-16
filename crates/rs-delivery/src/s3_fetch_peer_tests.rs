@@ -142,7 +142,8 @@ fn peer_notes_name_the_address_and_family() {
     );
     assert_eq!(
         no_peer_note(false, Ok(vec![])),
-        " [peer none: no response; dns no addresses]"
+        " [peer unknown: no response; dns no addresses]",
+        "a send or header timeout may have had a connection"
     );
     assert_eq!(
         no_peer_note(true, Err("nxdomain".into())),
@@ -172,4 +173,45 @@ fn unique_addrs_keeps_the_first_of_each_in_order() {
     let a: SocketAddr = "10.0.0.1:443".parse().unwrap();
     let b: SocketAddr = "[2a01::1]:443".parse().unwrap();
     assert_eq!(unique_addrs([a, b, a, b]), vec![a, b]);
+}
+
+#[test]
+fn a_dns_note_is_reused_until_its_ttl() {
+    assert!(dns_note_is_fresh(Duration::ZERO));
+    assert!(dns_note_is_fresh(DNS_NOTE_TTL - Duration::from_millis(1)));
+    assert!(!dns_note_is_fresh(DNS_NOTE_TTL), "at the TTL it is stale");
+}
+
+/// Review of #459: the lookup runs while the failed fetch holds its GET
+/// permit, so an answer younger than the TTL is reused; an older one is
+/// looked up again.
+#[tokio::test]
+async fn the_dns_answer_is_cached_for_the_notes() {
+    let fetcher = S3Fetcher::new_with_timeout(
+        &config_for("http://127.0.0.1:9".to_string()),
+        "evt",
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let local: SocketAddr = "127.0.0.1:9".parse().unwrap();
+
+    assert_eq!(fetcher.resolve_endpoint().await, Ok(vec![local]));
+
+    *fetcher.dns_note.lock().unwrap() =
+        Some((std::time::Instant::now(), Err("cached".to_string())));
+    assert_eq!(
+        fetcher.resolve_endpoint().await,
+        Err("cached".to_string()),
+        "a fresh answer is reused"
+    );
+
+    let old = std::time::Instant::now()
+        .checked_sub(DNS_NOTE_TTL + Duration::from_secs(1))
+        .expect("the clock is past the TTL");
+    *fetcher.dns_note.lock().unwrap() = Some((old, Err("stale".to_string())));
+    assert_eq!(
+        fetcher.resolve_endpoint().await,
+        Ok(vec![local]),
+        "a stale answer is looked up again"
+    );
 }

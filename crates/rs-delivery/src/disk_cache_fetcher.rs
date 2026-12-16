@@ -38,30 +38,36 @@ impl StallShape {
     }
 }
 
-/// The most fetches one prefetch walk starts (#459). Equal to the
-/// `DownloadService` GET concurrency: more would only queue on its semaphore,
-/// and it bounds the 404 probes of chunk ids never seen before (the first
-/// walk of a live-edge endpoint).
-pub(crate) const PREFETCH_KICKS_PER_WALK: usize = 8;
+/// The prefetch walk starts a fetch only while fewer than this many chunk
+/// fetches run event-wide (#459). Half the GET permits: an output's own fetch
+/// (the live-edge one has no cushion) always finds a free permit instead of
+/// queueing behind a window of prefetch retries during an S3 outage. It also
+/// bounds the 404 probes of chunk ids never seen before (the first walk of a
+/// live-edge endpoint).
+pub(crate) const PREFETCH_MAX_IN_FLIGHT: usize = crate::disk_cache::MAX_CONCURRENT_GETS / 2;
 
 /// What the prefetch walk does with one chunk of the window (#459).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WalkStep {
     /// On disk, or its GET is already running: nothing to start.
     Skip,
-    /// Missing (never asked, failed, evicted): start its fetch, go on.
+    /// Missing (never asked, failed, evicted, or a 404 hole below a chunk
+    /// known to exist): start its fetch, go on.
     Kick,
-    /// S3 answered 404: this is the live edge. Probe it again, but the
-    /// chunks after it are not uploaded yet, so the walk ends here.
+    /// S3 answered 404 and no higher chunk is known: this is the live edge.
+    /// Probe it again, but the chunks after it are not uploaded yet.
     KickAndStop,
 }
 
 /// The walk's decision for a chunk in `state` (`None` = no registry slot).
-pub(crate) fn walk_step(state: Option<&ChunkAvailability>) -> WalkStep {
+/// `below_known_edge`: a higher chunk is known to be on S3, so a 404 here is
+/// a hole (an upload still retrying, or lost), not the live edge.
+pub(crate) fn walk_step(state: Option<&ChunkAvailability>, below_known_edge: bool) -> WalkStep {
     match state {
         Some(ChunkAvailability::Available { .. }) | Some(ChunkAvailability::InFlight) => {
             WalkStep::Skip
         }
+        Some(ChunkAvailability::NotFound) if below_known_edge => WalkStep::Kick,
         Some(ChunkAvailability::NotFound) => WalkStep::KickAndStop,
         None | Some(ChunkAvailability::Failed { .. }) | Some(ChunkAvailability::Evicted) => {
             WalkStep::Kick
@@ -73,24 +79,29 @@ pub(crate) fn walk_step(state: Option<&ChunkAvailability>) -> WalkStep {
 /// without waiting on any of them (#459). Pre-#459 the walk awaited every
 /// chunk in order, so one hung GET held back the rest of the window for every
 /// endpoint, and a live-edge endpoint GOT each not-yet-uploaded chunk of its
-/// window (up to 59 404s) on every read. Now it stops at the first known 404
-/// and starts at most `PREFETCH_KICKS_PER_WALK` fetches. Returns how many
-/// fetches it started.
+/// window (up to 59 404s) on every read. Now it stops at the live edge (the
+/// first 404 above every chunk known to exist) and while
+/// `PREFETCH_MAX_IN_FLIGHT` fetches run. Returns how many chunks it asked
+/// for (`DownloadService` dedups, so not every one is a new GET).
 pub(crate) async fn prefetch_walk(
     svc: &Arc<DownloadService>,
     registry: &ChunkRegistry,
     from: i64,
     window: i64,
 ) -> usize {
+    let known_edge = registry.max_available();
     let mut kicks = 0;
     for id in (from + 1)..=(from + window) {
-        let step = walk_step(registry.peek(id).as_ref());
+        let below_known_edge = known_edge.is_some_and(|edge| id < edge);
+        let step = walk_step(registry.peek(id).as_ref(), below_known_edge);
         if step == WalkStep::Skip {
             continue;
         }
-        svc.kick_chunk(id).await;
+        if !svc.kick_chunk_if_room(id, PREFETCH_MAX_IN_FLIGHT).await {
+            break;
+        }
         kicks += 1;
-        if step == WalkStep::KickAndStop || kicks >= PREFETCH_KICKS_PER_WALK {
+        if step == WalkStep::KickAndStop {
             break;
         }
     }

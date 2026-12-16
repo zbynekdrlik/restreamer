@@ -81,6 +81,19 @@ fn absent_or_fetch_error<T>(e: S3Error) -> Result<Option<T>, S3FetchError> {
 /// fetch has already failed; this only bounds how long its error is delayed.
 const DNS_NOTE_TIMEOUT_SECS: u64 = 2;
 
+/// How long one DNS answer is reused for the notes (#459). The lookup runs
+/// while the failed fetch still holds its GET permit, so an outage pays it
+/// at most once per this period, not on every failed attempt.
+const DNS_NOTE_TTL: Duration = Duration::from_secs(30);
+
+/// The DNS answer for the notes.
+type DnsAnswer = Result<Vec<SocketAddr>, String>;
+
+/// Whether a DNS answer of this age may still be reused.
+fn dns_note_is_fresh(age: Duration) -> bool {
+    age < DNS_NOTE_TTL
+}
+
 /// `ipv4` or `ipv6` (#459: pins a family that black-holes object storage).
 fn family(addr: &SocketAddr) -> &'static str {
     if addr.is_ipv4() { "ipv4" } else { "ipv6" }
@@ -95,12 +108,14 @@ fn peer_note(peer: Option<SocketAddr>) -> String {
 }
 
 /// The note of a GET attempt that got no response: whether the connect
-/// failed, and what the endpoint resolves to now (`dns` = that lookup).
-fn no_peer_note(connect_failed: bool, dns: Result<Vec<SocketAddr>, String>) -> String {
+/// failed, and what the endpoint resolves to (`dns` = that lookup). Without a
+/// connect failure the attempt may well have had a connection (a send or a
+/// header timeout); reqwest does not say which, so the peer is "unknown".
+fn no_peer_note(connect_failed: bool, dns: DnsAnswer) -> String {
     let what = if connect_failed {
-        "connect failed"
+        "none: connect failed"
     } else {
-        "no response"
+        "unknown: no response"
     };
     let answer = match dns {
         Ok(addrs) if addrs.is_empty() => "no addresses".to_string(),
@@ -111,7 +126,7 @@ fn no_peer_note(connect_failed: bool, dns: Result<Vec<SocketAddr>, String>) -> S
             .join(", "),
         Err(e) => format!("error: {e}"),
     };
-    format!(" [peer none: {what}; dns {answer}]")
+    format!(" [peer {what}; dns {answer}]")
 }
 
 /// Host (IPv6 brackets stripped) and port of an S3 endpoint URL.
@@ -176,6 +191,8 @@ pub struct S3Fetcher {
     /// Host + port of the S3 endpoint, resolved again when a GET gets no
     /// response so its error lists the addresses (#459).
     endpoint_host: Option<(String, u16)>,
+    /// The last DNS answer for the notes, reused for `DNS_NOTE_TTL` (#459).
+    dns_note: std::sync::Mutex<Option<(std::time::Instant, DnsAnswer)>>,
     event_identifier: String,
 }
 
@@ -270,6 +287,7 @@ impl S3Fetcher {
             http_fresh,
             hedge_after,
             endpoint_host: endpoint_host(&config.endpoint),
+            dns_note: std::sync::Mutex::new(None),
             event_identifier: event_identifier.to_string(),
         })
     }
@@ -329,9 +347,22 @@ impl S3Fetcher {
         }
     }
 
-    /// The addresses the S3 endpoint resolves to now. For the error of a GET
-    /// that got no response (#459).
-    async fn resolve_endpoint(&self) -> Result<Vec<SocketAddr>, String> {
+    /// The addresses the S3 endpoint resolves to, for the error of a GET that
+    /// got no response (#459). One answer serves every failure for
+    /// `DNS_NOTE_TTL`, so an outage does not pay a lookup per attempt.
+    async fn resolve_endpoint(&self) -> DnsAnswer {
+        if let Some((at, answer)) = self.dns_note.lock().unwrap().as_ref() {
+            if dns_note_is_fresh(at.elapsed()) {
+                return answer.clone();
+            }
+        }
+        let answer = self.lookup_endpoint().await;
+        *self.dns_note.lock().unwrap() = Some((std::time::Instant::now(), answer.clone()));
+        answer
+    }
+
+    /// One bounded lookup of the S3 endpoint host.
+    async fn lookup_endpoint(&self) -> DnsAnswer {
         let Some((host, port)) = &self.endpoint_host else {
             return Err("endpoint has no host".to_string());
         };

@@ -84,6 +84,10 @@ impl S3Backend for crate::s3_fetch::S3Fetcher {
     }
 }
 
+/// A capped kick was refused: the cap of running fetches is reached (#459).
+#[derive(Debug)]
+struct NoRoom;
+
 pub struct DownloadService {
     backend: Arc<dyn S3Backend>,
     registry: Arc<ChunkRegistry>,
@@ -188,22 +192,52 @@ impl DownloadService {
         let notified = notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !self.in_flight.lock().await.contains_key(&chunk_id) {
+        if !self.is_current_fetch(chunk_id, &notify).await {
             // Already done before we registered.
             return;
         }
         notified.await;
     }
 
-    /// Start the fetch of a chunk that is not on disk and return at once
-    /// (#459: the prefetch walk must never wait on one chunk). Deduplicated
-    /// like `request_chunk`: a chunk already in flight gets no second GET.
-    /// Returns the in-flight `Notify` to wait on, or `None` when the chunk
-    /// is already on disk.
+    /// Whether `notify` still belongs to the running fetch of `chunk_id`.
+    /// Not just "some fetch of it runs": if ours ended before the waiter
+    /// registered and a prefetch walk started a NEW fetch (#459 re-kicks
+    /// missing chunks on every read), our Notify has already fired and a
+    /// wait on it would sleep until the stall timeout.
+    async fn is_current_fetch(&self, chunk_id: i64, notify: &Arc<tokio::sync::Notify>) -> bool {
+        self.in_flight
+            .lock()
+            .await
+            .get(&chunk_id)
+            .is_some_and(|n| Arc::ptr_eq(n, notify))
+    }
+
+    /// Start the fetch of a chunk that is not on disk and return at once.
+    /// Deduplicated like `request_chunk`: a chunk already in flight gets no
+    /// second GET. Returns the in-flight `Notify` to wait on, or `None` when
+    /// the chunk is already on disk.
     pub async fn kick_chunk(self: &Arc<Self>, chunk_id: i64) -> Option<Arc<tokio::sync::Notify>> {
+        // No cap: `Err(NoRoom)` cannot happen (fewer than usize::MAX fetches).
+        self.kick(chunk_id, usize::MAX).await.unwrap_or_default()
+    }
+
+    /// The prefetch walk's kick (#459): like `kick_chunk`, but it starts no
+    /// NEW fetch while `max_in_flight` fetches already run event-wide, so
+    /// prefetch never fills the GET permits an output's own fetch needs.
+    /// Returns `false` when it refused for that reason. Check and insert
+    /// happen under one lock, so concurrent walks cannot overshoot the cap.
+    pub async fn kick_chunk_if_room(self: &Arc<Self>, chunk_id: i64, max_in_flight: usize) -> bool {
+        self.kick(chunk_id, max_in_flight).await.is_ok()
+    }
+
+    async fn kick(
+        self: &Arc<Self>,
+        chunk_id: i64,
+        max_in_flight: usize,
+    ) -> Result<Option<Arc<tokio::sync::Notify>>, NoRoom> {
         // Skip if already on disk.
         if self.registry.exists(chunk_id) {
-            return None;
+            return Ok(None);
         }
 
         // Dedup: if another request for this chunk is already in flight,
@@ -212,6 +246,8 @@ impl DownloadService {
             let mut g = self.in_flight.lock().await;
             if let Some(n) = g.get(&chunk_id) {
                 Arc::clone(n)
+            } else if g.len() >= max_in_flight {
+                return Err(NoRoom);
             } else {
                 let n = Arc::new(tokio::sync::Notify::new());
                 g.insert(chunk_id, Arc::clone(&n));
@@ -237,7 +273,7 @@ impl DownloadService {
                 n
             }
         };
-        Some(notify)
+        Ok(Some(notify))
     }
 
     async fn fetch_with_retry(self: &Arc<Self>, chunk_id: i64) {
@@ -493,6 +529,44 @@ mod tests {
         assert!(
             matches!(registry.peek(7), Some(ChunkAvailability::Available { .. })),
             "recovered backend must yield Available on the re-request"
+        );
+    }
+
+    /// Review of #459: a waiter holds the Notify of ONE fetch. Once that
+    /// fetch ended, a newer fetch of the same chunk (a prefetch re-kick) must
+    /// not count as its own, or the waiter sleeps on an already-fired Notify.
+    #[tokio::test]
+    async fn a_waiter_only_waits_on_the_fetch_it_joined() {
+        let backend = Arc::new(MockBackend::default());
+        backend.set_ok(vec![0u8; 16], 2000);
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = ChunkRegistry::new();
+        let svc = DownloadService::new(
+            backend.clone(),
+            registry.clone(),
+            tmp.path().to_path_buf(),
+            "evt".into(),
+            10_000,
+            8,
+            None,
+        );
+        let first = svc.kick_chunk(7).await.expect("a fetch starts");
+        assert!(svc.is_current_fetch(7, &first).await, "its own fetch");
+        let other = Arc::new(tokio::sync::Notify::new());
+        assert!(
+            !svc.is_current_fetch(7, &other).await,
+            "another Notify is not the running fetch"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while svc.is_current_fetch(7, &first).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the fetch ends");
+        assert!(
+            matches!(registry.peek(7), Some(ChunkAvailability::Available { .. })),
+            "the ended fetch cached the chunk"
         );
     }
 

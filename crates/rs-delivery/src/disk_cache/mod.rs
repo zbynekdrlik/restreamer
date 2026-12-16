@@ -29,6 +29,11 @@ pub use registry::{ChunkAvailability, ChunkRegistry};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Parallel S3 GETs of one event's `DownloadService` (its semaphore). The
+/// prefetch walk may fill only half of it (#459), so an output's own fetch
+/// always finds a free permit.
+pub(crate) const MAX_CONCURRENT_GETS: usize = 8;
+
 /// Configuration for a `DiskCache` instance. One per event.
 #[derive(Debug, Clone)]
 pub struct DiskCacheConfig {
@@ -95,7 +100,7 @@ impl DiskCache {
             cfg.cache_dir.clone(),
             event_id.clone(),
             cfg.s3_ingress_cap_mbit,
-            8,
+            MAX_CONCURRENT_GETS,
             audit_ring.clone(),
         );
         let eviction_handle = EvictionTask::spawn(
