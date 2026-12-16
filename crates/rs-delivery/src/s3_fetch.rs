@@ -738,3 +738,7 @@ mod tests {
         assert_eq!(cd.s3_upload_complete_ts, Some(1715380800120));
     }
 }
+
+#[cfg(test)]
+#[path = "s3_fetch_peer_tests.rs"]
+mod peer_tests;

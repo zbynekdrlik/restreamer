@@ -504,6 +504,27 @@ mod tests {
         assert_eq!(classify_s3_fetch_error("connect TIMEOUT"), "timeout");
     }
 
+    /// #459: the `[peer ...]` note an S3 error carries names an address. An
+    /// IPv6 group such as `503` or `504` in it must not re-bucket the cause.
+    #[test]
+    fn classify_s3_ignores_the_peer_note() {
+        assert_eq!(
+            classify_s3_fetch_error(
+                "reqwest: error sending request: operation timed out \
+                 [peer none: connect failed; dns 2a01:503::1 ipv6]"
+            ),
+            "timeout"
+        );
+        assert_eq!(
+            classify_s3_fetch_error("reqwest: connection reset [peer [2a01:504:b001::1]:443 ipv6]"),
+            "conn"
+        );
+        assert_eq!(
+            classify_s3_fetch_error("status 503 [peer 88.198.120.64:443 ipv4]"),
+            "503"
+        );
+    }
+
     #[test]
     fn classify_s3_connection() {
         assert_eq!(classify_s3_fetch_error("connection refused"), "conn");
