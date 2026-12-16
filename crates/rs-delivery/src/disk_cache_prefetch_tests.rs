@@ -134,6 +134,29 @@ async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
     }
 }
 
+/// Reads `id` (each read starts a prefetch walk) until `cond` holds; panics
+/// with `what` after `LIVENESS`. The chunk must exist.
+async fn read_until(
+    fetcher: &DiskCacheFetcher,
+    id: i64,
+    what: &str,
+    mut cond: impl FnMut() -> bool,
+) {
+    let deadline = tokio::time::Instant::now() + LIVENESS;
+    loop {
+        let got = fetcher.fetch_chunk_with_meta(id).await.expect("read");
+        assert!(got.is_some(), "chunk {id} exists");
+        if cond() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: not reached within the {LIVENESS:?} liveness bound"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn a_hung_chunk_does_not_hold_back_the_prefetch_of_later_chunks() {
     let tmp = tempfile::tempdir().unwrap();
@@ -144,17 +167,16 @@ async fn a_hung_chunk_does_not_hold_back_the_prefetch_of_later_chunks() {
     let cache = cache(backend.clone(), &tmp, 6).await;
     let fetcher = DiskCacheFetcher::new(Arc::clone(&cache), "buffered".into(), 1, 6, 60, None);
 
-    let first = fetcher
-        .fetch_chunk_with_meta(1)
-        .await
-        .expect("chunk 1 reads");
-    assert!(first.is_some(), "chunk 1 exists");
-
-    // The walk from chunk 1 covers 2..=7. Chunk 3 never arrives; the chunks
-    // after it must be cached anyway.
-    wait_until("chunks 4..=7 cached past the hung chunk 3", || {
-        (4..=7).all(|id| is_available(&cache, id))
-    })
+    // Every read starts a walk over 2..=7 (as an output re-reading its
+    // position would). Chunk 3 never arrives; the chunks after it must be
+    // cached anyway. A walk may start only a capped batch of fetches, so the
+    // window can take more than one read.
+    read_until(
+        &fetcher,
+        1,
+        "chunks 4..=7 cached past the hung chunk 3",
+        || (4..=7).all(|id| is_available(&cache, id)),
+    )
     .await;
     assert!(
         is_available(&cache, 2),
@@ -170,6 +192,114 @@ async fn a_hung_chunk_does_not_hold_back_the_prefetch_of_later_chunks() {
         1,
         "one GET for the hung chunk, no pile-up"
     );
+}
+
+/// Chunks `<= edge` exist except `hole`, which is a clean 404 (an upload
+/// still retrying, or lost); everything after the live edge is a 404 too.
+struct HoleBackend {
+    edge: i64,
+    hole: i64,
+    gets: GetCounts,
+}
+
+#[async_trait::async_trait]
+impl S3Backend for HoleBackend {
+    async fn fetch(&self, chunk_id: i64) -> Result<Option<FetchedChunk>, String> {
+        self.gets.hit(chunk_id);
+        if chunk_id <= self.edge && chunk_id != self.hole {
+            Ok(Some(chunk()))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// Review of #459: a 404 BELOW a chunk known to be on S3 is a hole, not the
+/// live edge. The walk must prefetch the chunks after it, or a buffered
+/// output keeps no cushion past the hole until it reads past it.
+#[tokio::test]
+async fn a_404_hole_below_the_known_edge_does_not_stop_the_prefetch() {
+    const EDGE: i64 = 10;
+    const HOLE: i64 = 5;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = Arc::new(HoleBackend {
+        edge: EDGE,
+        hole: HOLE,
+        gets: GetCounts::default(),
+    });
+    let cache = cache(backend.clone(), &tmp, 10).await;
+    // The live-edge output has read chunk 10, so it is known to exist.
+    let live = DiskCacheFetcher::new(Arc::clone(&cache), "fast".into(), EDGE, 10, 60, None);
+    let got = live.fetch_chunk_with_meta(EDGE).await.expect("edge read");
+    assert!(got.is_some(), "the live-edge chunk exists");
+    // An earlier probe already found the hole missing.
+    cache.registry.mark_not_found(HOLE);
+
+    let buffered = DiskCacheFetcher::new(Arc::clone(&cache), "buffered".into(), 1, 10, 60, None);
+    read_until(&buffered, 1, "chunks 6..=9 cached past the hole", || {
+        (HOLE + 1..EDGE).all(|id| is_available(&cache, id))
+    })
+    .await;
+    assert!(
+        (2..HOLE).all(|id| is_available(&cache, id)),
+        "the chunks before the hole are cached too"
+    );
+}
+
+/// Chunk `1` and `demand` exist; every other GET never ends (an S3 outage).
+struct OutageBackend {
+    demand: i64,
+    gets: GetCounts,
+}
+
+#[async_trait::async_trait]
+impl S3Backend for OutageBackend {
+    async fn fetch(&self, chunk_id: i64) -> Result<Option<FetchedChunk>, String> {
+        self.gets.hit(chunk_id);
+        if chunk_id != 1 && chunk_id != self.demand {
+            std::future::pending::<()>().await;
+        }
+        Ok(Some(chunk()))
+    }
+}
+
+/// Review of #459: in an S3 outage the prefetch walks of buffered outputs
+/// must not take every GET permit. The live-edge output has no cushion; its
+/// own fetch must start at once, not queue behind a window of stuck
+/// prefetch GETs.
+#[tokio::test]
+async fn prefetch_in_an_outage_leaves_get_permits_for_an_outputs_own_fetch() {
+    const DEMAND: i64 = 50;
+    // Half of the event's 8 GET permits (`disk_cache::MAX_CONCURRENT_GETS`).
+    const PREFETCH_SHARE: usize = 4;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = Arc::new(OutageBackend {
+        demand: DEMAND,
+        gets: GetCounts::default(),
+    });
+    let cache = cache(backend.clone(), &tmp, 20).await;
+    let buffered = DiskCacheFetcher::new(Arc::clone(&cache), "buffered".into(), 1, 20, 60, None);
+
+    // A buffered output keeps reading its cached chunk; every read walks
+    // the window 2..=21, whose GETs all hang.
+    for _ in 0..10 {
+        let got = buffered.fetch_chunk_with_meta(1).await.expect("read");
+        assert!(got.is_some(), "chunk 1 is cached");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let stuck = (2..=21).filter(|id| backend.gets.of(*id) > 0).count();
+    assert!(
+        stuck <= PREFETCH_SHARE,
+        "prefetch started {stuck} GETs that hang; at most {PREFETCH_SHARE} may run"
+    );
+
+    // The live-edge output's own fetch must get a permit and finish.
+    tokio::time::timeout(LIVENESS, cache.download_service.request_chunk(DEMAND))
+        .await
+        .expect("an output's own fetch must not wait behind stuck prefetch GETs");
+    assert!(is_available(&cache, DEMAND), "the demanded chunk is cached");
 }
 
 #[tokio::test]

@@ -509,6 +509,30 @@ mod tests {
         assert_eq!(classify_s3_fetch_error("connect TIMEOUT"), "timeout");
     }
 
+    /// Review of #459: the error texts name the chunk (`on chunk 1503`,
+    /// `(chunk 504)`). A chunk id is not a status code.
+    #[test]
+    fn classify_s3_ignores_the_chunk_id() {
+        assert_eq!(
+            classify_s3_fetch_error(
+                "disk_cache bounded attempts exhausted on chunk 1503: S3 fetch error: \
+                 reqwest: error sending request: operation timed out"
+            ),
+            "timeout"
+        );
+        assert_eq!(
+            classify_s3_fetch_error(
+                "S3 fetch error: reqwest: error decoding response body: \
+                 connection reset (chunk 504)"
+            ),
+            "conn"
+        );
+        assert_eq!(
+            classify_s3_fetch_error("disk_cache stall on chunk 2504: status 503"),
+            "503"
+        );
+    }
+
     /// #459: the `[peer ...]` note an S3 error carries names an address. An
     /// IPv6 group such as `503` or `504` in it must not re-bucket the cause.
     #[test]
