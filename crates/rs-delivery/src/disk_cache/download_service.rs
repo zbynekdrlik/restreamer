@@ -487,6 +487,15 @@ mod tests {
         }
     }
 
+    /// `wait_for_chunk` with a liveness bound: a fetch that never starts
+    /// (a cargo-mutants mutant of `kick_chunk`) fails the test instead of
+    /// hanging it into a TIMEOUT.
+    async fn bounded_wait(registry: &Arc<ChunkRegistry>, chunk_id: i64) -> ChunkAvailability {
+        tokio::time::timeout(Duration::from_secs(10), registry.wait_for_chunk(chunk_id))
+            .await
+            .unwrap_or_else(|_| panic!("chunk {chunk_id} reached no terminal state"))
+    }
+
     #[tokio::test(start_paused = true)]
     async fn bounded_attempts_mark_failed_and_wake_waiters() {
         // #284: a persistently-erroring backend must NOT wedge
@@ -661,7 +670,7 @@ mod tests {
             None,
         );
         svc.request_chunk(404).await;
-        let state = registry.wait_for_chunk(404).await;
+        let state = bounded_wait(&registry, 404).await;
         assert!(matches!(state, ChunkAvailability::NotFound));
         let path = tmp.path().join("evt").join("404.bin");
         assert!(!path.exists());
@@ -701,7 +710,7 @@ mod tests {
             None,
         );
         svc.request_chunk(99).await;
-        let state = registry.wait_for_chunk(99).await;
+        let state = bounded_wait(&registry, 99).await;
         assert!(matches!(state, ChunkAvailability::Available { .. }));
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
@@ -771,7 +780,7 @@ mod tests {
             result.is_ok(),
             "request_chunk hung after backend panic; catch_unwind missing"
         );
-        let state = registry.wait_for_chunk(7).await;
+        let state = bounded_wait(&registry, 7).await;
         assert!(matches!(state, ChunkAvailability::NotFound));
     }
 
