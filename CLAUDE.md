@@ -51,6 +51,7 @@ auto-load on their `paths:` — you do not invoke those.
 - deliberate OBS stop = end of program, not outage (obs-websocket outputState, `/api/source`, `ended` mode, #408) → `.claude/rules/deliberate-obs-stop.md` (auto)
 - camera-box release gate (main run waits for the YouTube verdict, red-run evidence, token check) → `.claude/rules/camera-box-release-gate.md` (auto)
 - dashboard HTTPS on :443 (ACME DNS-01 via Cloudflare, rustls provider panic, sysctl not setcap, #448) → `.claude/rules/dashboard-https.md` (auto)
+- rig-service contract v2 on/off (`/api/status`, `PUT /api/state`, what must idle while off, LAN-only, #463) → `.claude/rules/rig-contract.md` (auto)
 - stress/concurrency tests on starved CI runners (count-based stop, runner-scaled liveness cap, injection proofs) → `.claude/rules/load-robust-tests.md` (auto)
 
 ## Project Structure

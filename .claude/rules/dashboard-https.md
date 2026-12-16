@@ -46,3 +46,25 @@ design and the Architektúra are on #448.
 - **`cargo` inside a lane worktree** (`.claude/worktrees/<id>/`) resolves `src-tauri` to the
   MAIN checkout's workspace and refuses. Update `src-tauri/Cargo.lock` / `cargo check` it
   from a copy of the tree outside the repo directory.
+
+## Enabling it on a box (done 14./15.12.2026: stream-pp, stream-snv)
+
+- **Token onto the box without it entering the transcript:** the fleet `FileUpload` tool
+  (base64, `permissions_from` an existing 0600 file), driven by a script that reads
+  `.mcp.json`'s fleet URL + header and is run under
+  `airuleset.py secret exec --file ~/.secrets/<name> --env TOKEN_VALUE -- <script>`.
+  `block-vault-store-read.sh` refuses any command line that names a `~/.secrets/` path
+  directly, even as a script argument. Check the copy with `FileHash` against the local
+  sha256; never print either value.
+- Then `api.acme = {enabled: true, hostname: <name>.newlevel.media}` in config.json (back it
+  up first), `systemctl --user restart restreamer`, and after ~40 s read `tls.serving`,
+  `last_result` from `/api/v1/status` plus `openssl s_client -servername <name>` on <IP>:443.
+  The CI deploy rewrites only `hetzner.*` in config.json, and a `.deb` upgrade keeps the
+  setting (stream-pp self-upgraded 0.29.72 -> 0.29.73 with :443 still serving).
+- **The tunnel connector runs on the box itself** as the systemd USER unit
+  `cloudflared-restreamer.service` (`~/.local/bin/cloudflared --no-autoupdate tunnel run
+  --token-file ~/.config/cloudflared/token`, `Restart=always`, `WantedBy=default.target`,
+  user linger on). The ingress (origin `https://127.0.0.1:443`, `originServerName` = the
+  name) is remote-managed by airuleset; restreamer installs and runs the connector.
+  Its log: `journalctl --user -u cloudflared-restreamer` (the system journal shows only
+  `_COMM=cloudflared`).

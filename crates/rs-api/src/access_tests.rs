@@ -457,7 +457,13 @@ pub(crate) fn declared_routes() -> Vec<String> {
                 _ => {}
             }
         }
-        out.push(format!("/api/v1{concrete}"));
+        // Routes under `/api/...` are registered at the top level (the
+        // #463 contract routes); everything else is nested under `/api/v1`.
+        if concrete.starts_with("/api/") {
+            out.push(concrete);
+        } else {
+            out.push(format!("/api/v1{concrete}"));
+        }
     }
     out.sort();
     out.dedup();
@@ -514,6 +520,9 @@ async fn route_inventory_is_not_empty() {
     assert!(routes.contains(&"/api/v1/status".to_string()));
     assert!(routes.contains(&"/api/v1/ws".to_string()));
     assert!(routes.contains(&"/api/v1/_test/s3-block".to_string()));
+    // #463: the top-level contract routes are inventoried as they are served.
+    assert!(routes.contains(&"/api/status".to_string()));
+    assert!(routes.contains(&"/api/state".to_string()));
 }
 
 #[tokio::test]

@@ -235,6 +235,7 @@ fn start_inpoint_with_state(clock: RecordingClock, inpoint_state: InpointState) 
             ws_tx,
             restart_rx,
             shutdown_rx,
+            rig: crate::inpoint_loop::always_on(),
         })
     });
     Harness {

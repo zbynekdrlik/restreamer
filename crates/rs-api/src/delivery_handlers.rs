@@ -65,10 +65,32 @@ fn no_rescue_video_audit_row(
     }
 }
 
+/// 409 `service_off`: the service is switched off (#463).
+fn service_off_error() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "error": "service_off",
+            "message": rs_core::rig::ServiceOff.to_string(),
+        })),
+    )
+}
+
 pub async fn delivery_start(
     State(state): State<AppState>,
     Json(req): Json<DeliveryStartRequest>,
 ) -> Result<Json<DeliveryStartResponse>, (StatusCode, Json<serde_json::Value>)> {
+    // #463: switched off = no delivery start. The guard lives until this
+    // handler has set `delivering_activated`, so an off cannot slip in
+    // between the VPS start and the flag its live-event check reads.
+    let _start_guard = state.rig.begin_delivery_start().map_err(|_| {
+        tracing::warn!(
+            "delivery start for event {} refused: the service is off",
+            req.event_id
+        );
+        service_off_error()
+    })?;
+
     // RTMP-stable gate: refuse to spin up a VPS until the ingest has been
     // publishing for at least RTMP_STABLE_REQUIRED_SECS. The MediaReceiver
     // sets and clears the cell through the wired `InpointState`.
@@ -142,6 +164,9 @@ pub async fn delivery_start(
 
     let event_id = req.event_id;
     let result = orch.start_delivery(event_id).await.map_err(|e| {
+        if e.is::<rs_core::rig::ServiceOff>() {
+            return service_off_error();
+        }
         error!("Failed to start delivery: {e}");
         (
             StatusCode::INTERNAL_SERVER_ERROR,

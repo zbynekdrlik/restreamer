@@ -25,6 +25,8 @@ pub(crate) struct InpointParams {
     pub(crate) ws_tx: broadcast::Sender<WsEvent>,
     pub(crate) restart_rx: mpsc::Receiver<()>,
     pub(crate) shutdown_rx: broadcast::Receiver<()>,
+    /// The rig on/off switch (#463): while off, the loop binds nothing.
+    pub(crate) rig: Arc<rs_core::rig::RigSwitch>,
 }
 
 /// The running inpoint: its supervision loop and its ingest runtime.
@@ -63,16 +65,7 @@ impl InpointService {
             .as_ref()
             .map_or_else(Handle::current, |ingest| ingest.handle().clone());
         let sink = Arc::clone(&p.flv_chunk_sink);
-        let supervisor = tokio::spawn(crate::orchestrator::run_inpoint_loop(
-            p.bind,
-            p.port,
-            p.flv_chunk_sink,
-            p.inpoint_state,
-            p.ws_tx,
-            p.restart_rx,
-            p.shutdown_rx,
-            server_runtime,
-        ));
+        let supervisor = tokio::spawn(crate::inpoint_loop::run_inpoint_loop(p, server_runtime));
         Self {
             supervisor: Some(supervisor),
             ingest,

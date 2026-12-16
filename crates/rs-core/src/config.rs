@@ -27,6 +27,10 @@ pub struct Config {
     pub stall_detector: StallDetectorSettings,
     #[serde(default)]
     pub av_gate: AvGateConfig,
+    /// Rig-service contract v2 (#463): the machine, when mediabox wrote no
+    /// `/etc/mediabox/machine.json`.
+    #[serde(default)]
+    pub rig: crate::rig::RigConfig,
 }
 
 /// YouTube A/V-gate session API (#357, `/api/v1/av-gate/session`).
@@ -922,6 +926,7 @@ impl Config {
             notifications: NotificationsConfig::default(),
             stall_detector: StallDetectorSettings::default(),
             av_gate: AvGateConfig::default(),
+            rig: crate::rig::RigConfig::default(),
         }
     }
 }
@@ -947,6 +952,7 @@ impl Default for Config {
             notifications: NotificationsConfig::default(),
             stall_detector: StallDetectorSettings::default(),
             av_gate: AvGateConfig::default(),
+            rig: crate::rig::RigConfig::default(),
         }
     }
 }

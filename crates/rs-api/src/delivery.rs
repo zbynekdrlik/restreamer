@@ -65,6 +65,9 @@ pub struct DeliveryOrchestrator {
     /// reaper never auto-stop a delivery whose publisher is connected.
     /// `None` until wired (`set_inpoint`; tests without an ingest).
     inpoint: std::sync::RwLock<Option<rs_core::models::InpointState>>,
+    /// The rig on/off switch (#463): a VPS start is refused while off, and
+    /// holds a start guard so the switch cannot go off under it.
+    rig: std::sync::RwLock<Option<Arc<rs_core::rig::RigSwitch>>>,
 }
 
 /// Rate limiter for noisy delivery audit rows (VpsUnreachable). Emits at
@@ -158,6 +161,7 @@ impl DeliveryOrchestrator {
             stops: Default::default(),
             source_end_handoffs: Default::default(),
             inpoint: Default::default(),
+            rig: Default::default(),
         })
     }
 
@@ -176,6 +180,7 @@ impl DeliveryOrchestrator {
             stops: Default::default(),
             source_end_handoffs: Default::default(),
             inpoint: Default::default(),
+            rig: Default::default(),
         }
     }
 
@@ -225,6 +230,12 @@ impl DeliveryOrchestrator {
 
     /// Wire the ingest state (#446 review). `AppState` calls it again
     /// whenever its `inpoint_state` is replaced.
+    /// Wire the rig on/off switch (#463). Without it (tests) starts are never
+    /// refused.
+    pub fn set_rig(&self, rig: Arc<rs_core::rig::RigSwitch>) {
+        *self.rig.write().unwrap_or_else(|e| e.into_inner()) = Some(rig);
+    }
+
     pub fn set_inpoint(&self, inpoint: rs_core::models::InpointState) {
         *self.inpoint.write().unwrap_or_else(|e| e.into_inner()) = Some(inpoint);
     }
@@ -298,6 +309,15 @@ impl DeliveryOrchestrator {
     /// Creates a Hetzner VPS, records it in the DB, polls until running,
     /// then POSTs /api/init to the rs-delivery binary on the VPS.
     pub async fn start_delivery(&self, event_id: i64) -> anyhow::Result<StartDeliveryResult> {
+        // #463: no VPS starts while the service is switched off. The guard
+        // lives until this start returns, so an off cannot land under it.
+        let rig = self.rig.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let _start_guard = match rig {
+            Some(rig) => Some(rig.begin_delivery_start().inspect_err(|_| {
+                tracing::warn!("start_delivery(event {event_id}) refused: the service is off");
+            })?),
+            None => None,
+        };
         // Reuse existing instance only when it's serving traffic or mid-spawn
         // (`is_delivery_or_spawning`). Stale rows (`failed` / `stopped` /
         // `stopping` / unknown) are cleaned up below — see #165.

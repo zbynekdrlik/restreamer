@@ -264,3 +264,13 @@ CREATE TABLE IF NOT EXISTS ui_usage (
 );
 CREATE INDEX IF NOT EXISTS idx_ui_usage_ts ON ui_usage (ts_ms)
 "#;
+
+/// V34 (#463): the rig-service on/off state (contract v2 §3), one row. No row
+/// means `on` (every box before #463). Off survives a restart through it.
+pub(crate) const MIGRATION_V34_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS rig_state (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    state       TEXT    NOT NULL CHECK (state IN ('on', 'off')),
+    changed_at  TEXT    NOT NULL
+);
+"#;

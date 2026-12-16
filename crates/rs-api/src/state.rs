@@ -105,6 +105,15 @@ pub struct AppState {
     /// The dashboard's own HTTPS certificate state (#448): written by the
     /// ACME renewal task, read by `get_status`.
     pub tls: Arc<crate::acme::TlsState>,
+    /// Rig-service contract v2 (#463): this service's on/off. One per
+    /// process; the runtime loads the stored state into it before the ingest
+    /// starts, and hands it to the ingest loop and the pollers.
+    pub rig: Arc<rs_core::rig::RigSwitch>,
+    /// Changes on every start of the process (contract `run_id`).
+    pub run_id: String,
+    /// The machine identity file mediabox writes (contract §2). Tests point
+    /// it at a temp file.
+    pub machine_file: PathBuf,
 }
 
 impl AppState {
@@ -119,6 +128,19 @@ impl AppState {
         ws_tx: broadcast::Sender<WsEvent>,
         audit_tx: mpsc::Sender<AuditRow>,
     ) -> Self {
+        Self::new_with_rig_state(pool, config, ws_tx, audit_tx, rs_core::rig::RigState::On)
+    }
+
+    /// [`AppState::new`] with the rig switch (#463) built in `rig_state`, the
+    /// state stored before a restart. The OBS client spawned here follows the
+    /// switch from its first poll, so a box stored off never dials OBS.
+    pub fn new_with_rig_state(
+        pool: SqlitePool,
+        config: Config,
+        ws_tx: broadcast::Sender<WsEvent>,
+        audit_tx: mpsc::Sender<AuditRow>,
+        rig_state: rs_core::rig::RigState,
+    ) -> Self {
         // Shared local-disk-critical flag. Forward the SAME Arc to the
         // delivery orchestrator (the reader in `poll_delivery_metrics`) and
         // store it in the field so the runtime can hand it to the
@@ -129,10 +151,12 @@ impl AppState {
             o.with_audit_tx(audit_tx.clone())
                 .with_disk_critical(Arc::clone(&disk_critical))
         });
+        let rig = Arc::new(rs_core::rig::RigSwitch::new(rig_state));
         let obs_client = if config.obs.enabled {
             Some(Arc::new(ObsClient::spawn(
                 config.obs.clone(),
                 ws_tx.clone(),
+                rig.subscribe(),
             )))
         } else {
             None
@@ -141,6 +165,7 @@ impl AppState {
         let inpoint_state = InpointState::new();
         if let Some(orch) = &delivery {
             orch.set_inpoint(inpoint_state.clone());
+            orch.set_rig(Arc::clone(&rig));
         }
         Self {
             pool,
@@ -170,6 +195,9 @@ impl AppState {
                 &rs_core::paths::data_dir(),
             )),
             tls: Arc::new(crate::acme::TlsState::default()),
+            rig,
+            run_id: uuid::Uuid::new_v4().to_string(),
+            machine_file: PathBuf::from(rs_core::rig::MACHINE_FILE),
         }
     }
 
@@ -240,6 +268,7 @@ impl AppState {
             *guard = Some(Arc::new(ObsClient::spawn(
                 obs_config.clone(),
                 self.ws_tx.clone(),
+                self.rig.subscribe(),
             )));
         }
     }
