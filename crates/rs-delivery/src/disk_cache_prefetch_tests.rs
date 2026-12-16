@@ -231,3 +231,70 @@ async fn the_walk_stops_at_the_live_edge() {
         "every walk re-probes the live edge"
     );
 }
+
+#[test]
+fn walk_step_skips_cached_and_running_chunks_and_stops_at_a_404() {
+    use crate::disk_cache_fetcher::{WalkStep, walk_step};
+    assert_eq!(
+        walk_step(Some(&ChunkAvailability::Available { size_bytes: 1 })),
+        WalkStep::Skip
+    );
+    assert_eq!(
+        walk_step(Some(&ChunkAvailability::InFlight)),
+        WalkStep::Skip
+    );
+    assert_eq!(walk_step(None), WalkStep::Kick);
+    assert_eq!(
+        walk_step(Some(&ChunkAvailability::Failed {
+            error: "503".into()
+        })),
+        WalkStep::Kick
+    );
+    assert_eq!(walk_step(Some(&ChunkAvailability::Evicted)), WalkStep::Kick);
+    assert_eq!(
+        walk_step(Some(&ChunkAvailability::NotFound)),
+        WalkStep::KickAndStop
+    );
+}
+
+/// One walk starts exactly `PREFETCH_KICKS_PER_WALK` fetches when the whole
+/// window is unknown, and exactly the chunks up to the first known 404.
+#[tokio::test]
+async fn one_walk_starts_a_capped_batch_and_ends_at_the_first_404() {
+    use crate::disk_cache_fetcher::{PREFETCH_KICKS_PER_WALK, prefetch_walk};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let backend = Arc::new(HungChunkBackend {
+        hung: i64::MAX,
+        gets: GetCounts::default(),
+    });
+    let cache = cache(backend.clone(), &tmp, 30).await;
+    let svc = &cache.download_service;
+
+    // An unknown window: the cap ends the walk.
+    let kicks = prefetch_walk(svc, &cache.registry, 100, 30).await;
+    assert_eq!(kicks, PREFETCH_KICKS_PER_WALK);
+    wait_until("the capped batch is fetched", || {
+        (101..=108).all(|id| is_available(&cache, id))
+    })
+    .await;
+    assert_eq!(
+        backend.gets.from(109),
+        0,
+        "nothing past the capped batch is asked for"
+    );
+
+    // A known 404 three chunks in: the walk starts 2 missing ones + the probe.
+    cache.registry.mark_not_found(203);
+    let kicks = prefetch_walk(svc, &cache.registry, 200, 30).await;
+    assert_eq!(kicks, 3, "201, 202, and the 404 probe of 203");
+    wait_until("201..=203 fetched", || {
+        (201..=203).all(|id| backend.gets.of(id) == 1)
+    })
+    .await;
+    assert_eq!(backend.gets.from(204), 0, "the walk ends at the 404");
+
+    // Chunks already cached are skipped and do not count toward the cap.
+    let kicks = prefetch_walk(svc, &cache.registry, 100, 9).await;
+    assert_eq!(kicks, 1, "101..=108 are cached, only 109 is started");
+}

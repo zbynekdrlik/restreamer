@@ -180,13 +180,34 @@ impl DownloadService {
     /// Fetch a chunk if not already cached / in flight. Returns when
     /// the chunk reaches a terminal registry state (Available or NotFound).
     pub async fn request_chunk(self: &Arc<Self>, chunk_id: i64) {
+        let Some(notify) = self.kick_chunk(chunk_id).await else {
+            return;
+        };
+
+        // Race-safe registration: build Notified, enable, re-check, then await.
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.in_flight.lock().await.contains_key(&chunk_id) {
+            // Already done before we registered.
+            return;
+        }
+        notified.await;
+    }
+
+    /// Start the fetch of a chunk that is not on disk and return at once
+    /// (#459: the prefetch walk must never wait on one chunk). Deduplicated
+    /// like `request_chunk`: a chunk already in flight gets no second GET.
+    /// Returns the in-flight `Notify` to wait on, or `None` when the chunk
+    /// is already on disk.
+    pub async fn kick_chunk(self: &Arc<Self>, chunk_id: i64) -> Option<Arc<tokio::sync::Notify>> {
         // Skip if already on disk.
         if self.registry.exists(chunk_id) {
-            return;
+            return None;
         }
 
         // Dedup: if another request for this chunk is already in flight,
-        // wait on its Notify. Otherwise spawn the fetch task.
+        // hand out its Notify. Otherwise spawn the fetch task.
         let notify = {
             let mut g = self.in_flight.lock().await;
             if let Some(n) = g.get(&chunk_id) {
@@ -216,16 +237,7 @@ impl DownloadService {
                 n
             }
         };
-
-        // Race-safe registration: build Notified, enable, re-check, then await.
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.in_flight.lock().await.contains_key(&chunk_id) {
-            // Already done before we registered.
-            return;
-        }
-        notified.await;
+        Some(notify)
     }
 
     async fn fetch_with_retry(self: &Arc<Self>, chunk_id: i64) {

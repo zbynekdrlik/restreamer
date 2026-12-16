@@ -4,6 +4,7 @@ use s3::Bucket;
 use s3::Region;
 use s3::creds::Credentials;
 use s3::error::S3Error;
+use std::net::SocketAddr;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -76,6 +77,64 @@ fn absent_or_fetch_error<T>(e: S3Error) -> Result<Option<T>, S3FetchError> {
     }
 }
 
+/// How long the error path waits for the DNS answer it lists (#459). The
+/// fetch has already failed; this only bounds how long its error is delayed.
+const DNS_NOTE_TIMEOUT_SECS: u64 = 2;
+
+/// `ipv4` or `ipv6` (#459: pins a family that black-holes object storage).
+fn family(addr: &SocketAddr) -> &'static str {
+    if addr.is_ipv4() { "ipv4" } else { "ipv6" }
+}
+
+/// The note of a GET attempt that had a connection: `[peer <ip:port> ipv4]`.
+fn peer_note(peer: Option<SocketAddr>) -> String {
+    match peer {
+        Some(addr) => format!(" [peer {addr} {}]", family(&addr)),
+        None => " [peer unknown]".to_string(),
+    }
+}
+
+/// The note of a GET attempt that got no response: whether the connect
+/// failed, and what the endpoint resolves to now (`dns` = that lookup).
+fn no_peer_note(connect_failed: bool, dns: Result<Vec<SocketAddr>, String>) -> String {
+    let what = if connect_failed {
+        "connect failed"
+    } else {
+        "no response"
+    };
+    let answer = match dns {
+        Ok(addrs) if addrs.is_empty() => "no addresses".to_string(),
+        Ok(addrs) => addrs
+            .iter()
+            .map(|a| format!("{} {}", a.ip(), family(a)))
+            .collect::<Vec<_>>()
+            .join(", "),
+        Err(e) => format!("error: {e}"),
+    };
+    format!(" [peer none: {what}; dns {answer}]")
+}
+
+/// Host (IPv6 brackets stripped) and port of an S3 endpoint URL.
+fn endpoint_host(endpoint: &str) -> Option<(String, u16)> {
+    let url = reqwest::Url::parse(endpoint).ok()?;
+    let host = url
+        .host_str()?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    Some((host.to_string(), url.port_or_known_default()?))
+}
+
+/// Each address once, in the resolver's order (getaddrinfo can repeat one).
+fn unique_addrs(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = Vec::new();
+    for addr in addrs {
+        if !seen.contains(&addr) {
+            seen.push(addr);
+        }
+    }
+    seen
+}
+
 /// Typed errors for S3 fetching operations.
 #[derive(Debug, Error)]
 pub enum S3FetchError {
@@ -114,6 +173,9 @@ pub struct S3Fetcher {
     http_fresh: reqwest::Client,
     /// When an unfinished chunk GET is hedged (#459).
     hedge_after: Duration,
+    /// Host + port of the S3 endpoint, resolved again when a GET gets no
+    /// response so its error lists the addresses (#459).
+    endpoint_host: Option<(String, u16)>,
     event_identifier: String,
 }
 
@@ -207,6 +269,7 @@ impl S3Fetcher {
             http,
             http_fresh,
             hedge_after,
+            endpoint_host: endpoint_host(&config.endpoint),
             event_identifier: event_identifier.to_string(),
         })
     }
@@ -266,6 +329,20 @@ impl S3Fetcher {
         }
     }
 
+    /// The addresses the S3 endpoint resolves to now. For the error of a GET
+    /// that got no response (#459).
+    async fn resolve_endpoint(&self) -> Result<Vec<SocketAddr>, String> {
+        let Some((host, port)) = &self.endpoint_host else {
+            return Err("endpoint has no host".to_string());
+        };
+        let lookup = tokio::net::lookup_host((host.as_str(), *port));
+        match tokio::time::timeout(Duration::from_secs(DNS_NOTE_TIMEOUT_SECS), lookup).await {
+            Ok(Ok(addrs)) => Ok(unique_addrs(addrs)),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(_) => Err(format!("lookup timed out after {DNS_NOTE_TIMEOUT_SECS}s")),
+        }
+    }
+
     /// One GET of a presigned chunk URL on `client`.
     async fn get_once(
         &self,
@@ -273,20 +350,36 @@ impl S3Fetcher {
         url: &str,
         chunk_id: i64,
     ) -> Result<Option<ChunkData>, S3FetchError> {
-        let response = client
+        let response = match client
             .get(url)
             .timeout(Duration::from_secs(S3_GET_MAX_SECS))
             .send()
             .await
-            // Never the URL: it is presigned (access key id + a live signature)
-            // and the message goes into the audit row and the dashboard.
-            .map_err(|e| {
-                S3FetchError::Fetch(format!("reqwest: {}", error_chain(&e.without_url())))
-            })?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                // #459: no response, so no peer. Say whether the connect
+                // itself failed, and what the endpoint resolves to now.
+                let connect_failed = e.is_connect();
+                // Never the URL: it is presigned (access key id + a live
+                // signature) and the message goes into the audit row and the
+                // dashboard.
+                let chain = error_chain(&e.without_url());
+                let note = no_peer_note(connect_failed, self.resolve_endpoint().await);
+                return Err(S3FetchError::Fetch(format!("reqwest: {chain}{note}")));
+            }
+        };
+        // #459: the address this attempt talked to, and its family.
+        let peer = response.remote_addr();
         match response.status().as_u16() {
             200 => {}
             404 => return Ok(None),
-            code => return Err(S3FetchError::Fetch(format!("status {code}"))),
+            code => {
+                return Err(S3FetchError::Fetch(format!(
+                    "status {code}{}",
+                    peer_note(peer)
+                )));
+            }
         }
         let header_i64 = |name: &str| {
             response
@@ -299,10 +392,12 @@ impl S3Fetcher {
         let host_emit_ts = header_i64("x-amz-meta-host-emit-ts");
         let data = response.bytes().await.map_err(|e| {
             S3FetchError::Fetch(format!(
-                "reqwest: {} (chunk {chunk_id})",
-                error_chain(&e.without_url())
+                "reqwest: {} (chunk {chunk_id}){}",
+                error_chain(&e.without_url()),
+                peer_note(peer)
             ))
         })?;
+        tracing::debug!(chunk_id, peer = %peer_note(peer), "S3 chunk GET complete");
         // s3_upload_complete_ts (stage B) cannot be carried via S3 header —
         // unknown at PUT time. Always None here; backfilled from
         // chunk_records DB in LifecycleAwarePusher.

@@ -4,7 +4,7 @@
 //! `fetch_chunk_with_meta` triggers a background fetch into the disk cache
 //! (deduplicated, bandwidth-managed) and waits for the chunk to land on
 //! local SSD before returning the bytes. The bandwidth-managed downloader
-//! also pre-fetches `[id+1, id+window-1]` so the producer keeps reading
+//! also pre-fetches `[id+1, id+window]` so the producer keeps reading
 //! from disk at line speed even when S3 has transient failures.
 //!
 //! Issue #174: this is the integration point that decouples upstream S3
@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::disk_cache::{ChunkAvailability, DiskCache};
+use crate::disk_cache::{ChunkAvailability, ChunkRegistry, DiskCache, DownloadService};
 use crate::endpoint_task::ChunkFetcher;
 
 /// Discriminates the two shapes of a disk-cache stall. Keeps the rate-limiter
@@ -36,6 +36,65 @@ impl StallShape {
             StallShape::StallTimeout => "stall_timeout",
         }
     }
+}
+
+/// The most fetches one prefetch walk starts (#459). Equal to the
+/// `DownloadService` GET concurrency: more would only queue on its semaphore,
+/// and it bounds the 404 probes of chunk ids never seen before (the first
+/// walk of a live-edge endpoint).
+pub(crate) const PREFETCH_KICKS_PER_WALK: usize = 8;
+
+/// What the prefetch walk does with one chunk of the window (#459).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkStep {
+    /// On disk, or its GET is already running: nothing to start.
+    Skip,
+    /// Missing (never asked, failed, evicted): start its fetch, go on.
+    Kick,
+    /// S3 answered 404: this is the live edge. Probe it again, but the
+    /// chunks after it are not uploaded yet, so the walk ends here.
+    KickAndStop,
+}
+
+/// The walk's decision for a chunk in `state` (`None` = no registry slot).
+pub(crate) fn walk_step(state: Option<&ChunkAvailability>) -> WalkStep {
+    match state {
+        Some(ChunkAvailability::Available { .. }) | Some(ChunkAvailability::InFlight) => {
+            WalkStep::Skip
+        }
+        Some(ChunkAvailability::NotFound) => WalkStep::KickAndStop,
+        None | Some(ChunkAvailability::Failed { .. }) | Some(ChunkAvailability::Evicted) => {
+            WalkStep::Kick
+        }
+    }
+}
+
+/// Start the fetches of the missing chunks in `(from, from + window]`,
+/// without waiting on any of them (#459). Pre-#459 the walk awaited every
+/// chunk in order, so one hung GET held back the rest of the window for every
+/// endpoint, and a live-edge endpoint GOT each not-yet-uploaded chunk of its
+/// window (up to 59 404s) on every read. Now it stops at the first known 404
+/// and starts at most `PREFETCH_KICKS_PER_WALK` fetches. Returns how many
+/// fetches it started.
+pub(crate) async fn prefetch_walk(
+    svc: &Arc<DownloadService>,
+    registry: &ChunkRegistry,
+    from: i64,
+    window: i64,
+) -> usize {
+    let mut kicks = 0;
+    for id in (from + 1)..=(from + window) {
+        let step = walk_step(registry.peek(id).as_ref());
+        if step == WalkStep::Skip {
+            continue;
+        }
+        svc.kick_chunk(id).await;
+        kicks += 1;
+        if step == WalkStep::KickAndStop || kicks >= PREFETCH_KICKS_PER_WALK {
+            break;
+        }
+    }
+    kicks
 }
 
 pub struct DiskCacheFetcher {
@@ -197,17 +256,16 @@ impl DiskCacheFetcher {
 
 impl ChunkFetcher for DiskCacheFetcher {
     async fn fetch_chunk_with_meta(&self, chunk_id: i64) -> Result<Option<(Vec<u8>, i64)>, String> {
-        // Prefetch the upcoming window in ONE spawned task that loops
-        // (instead of N spawns per fetch). The DownloadService's own
-        // semaphore + dedup keeps the actual S3 concurrency bounded;
-        // collapsing the spawn ladder cuts ~window-1 spawn calls per
-        // chunk per endpoint (#174 review-of-review #3).
+        // Prefetch the upcoming window in ONE spawned task (instead of N
+        // spawns per fetch, #174 review-of-review #3). It only STARTS the
+        // fetches and never waits on one (#459), see `prefetch_walk`.
         let prefetch_window = self.window_chunks;
         let prefetch_svc = Arc::clone(&self.cache.download_service);
+        let prefetch_registry = Arc::clone(&self.cache.registry);
         tokio::spawn(async move {
-            for ahead in 1..=prefetch_window {
-                prefetch_svc.request_chunk(chunk_id + ahead).await;
-            }
+            let kicks =
+                prefetch_walk(&prefetch_svc, &prefetch_registry, chunk_id, prefetch_window).await;
+            tracing::trace!(chunk_id, kicks, "disk_cache prefetch walk");
         });
 
         // Update position registry so eviction protects this endpoint's window.

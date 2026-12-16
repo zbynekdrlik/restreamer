@@ -127,3 +127,49 @@ async fn a_failed_connect_says_no_peer_and_lists_the_resolved_addresses() {
         "a failed connect must say there was no peer and list the DNS answer: {msg}"
     );
 }
+
+#[test]
+fn peer_notes_name_the_address_and_family() {
+    let v4: SocketAddr = "88.198.120.64:443".parse().unwrap();
+    let v6: SocketAddr = "[2a01:4f8:b001::1]:443".parse().unwrap();
+    assert_eq!(peer_note(Some(v4)), " [peer 88.198.120.64:443 ipv4]");
+    assert_eq!(peer_note(Some(v6)), " [peer [2a01:4f8:b001::1]:443 ipv6]");
+    assert_eq!(peer_note(None), " [peer unknown]");
+
+    assert_eq!(
+        no_peer_note(true, Ok(vec![v4, v6])),
+        " [peer none: connect failed; dns 88.198.120.64 ipv4, 2a01:4f8:b001::1 ipv6]"
+    );
+    assert_eq!(
+        no_peer_note(false, Ok(vec![])),
+        " [peer none: no response; dns no addresses]"
+    );
+    assert_eq!(
+        no_peer_note(true, Err("nxdomain".into())),
+        " [peer none: connect failed; dns error: nxdomain]"
+    );
+}
+
+#[test]
+fn endpoint_host_reads_host_and_port() {
+    assert_eq!(
+        endpoint_host("https://fsn1.your-objectstorage.com"),
+        Some(("fsn1.your-objectstorage.com".to_string(), 443))
+    );
+    assert_eq!(
+        endpoint_host("http://127.0.0.1:9000"),
+        Some(("127.0.0.1".to_string(), 9000))
+    );
+    assert_eq!(
+        endpoint_host("http://[::1]:9000"),
+        Some(("::1".to_string(), 9000))
+    );
+    assert_eq!(endpoint_host("not a url"), None);
+}
+
+#[test]
+fn unique_addrs_keeps_the_first_of_each_in_order() {
+    let a: SocketAddr = "10.0.0.1:443".parse().unwrap();
+    let b: SocketAddr = "[2a01::1]:443".parse().unwrap();
+    assert_eq!(unique_addrs([a, b, a, b]), vec![a, b]);
+}

@@ -289,8 +289,13 @@ impl S3FetchAuditLimiter {
 /// Bucket a free-text S3 fetch error into a small set of stable classes
 /// for the audit row's rate-limiter key + dashboard categorization.
 /// Mirrors the pattern in `crates/rs-endpoint/src/uploader.rs::classify_upload_error`.
+///
+/// #459: everything from the ` [peer ` note on is an address (`s3_fetch.rs`
+/// `peer_note` / `no_peer_note`), never the cause, so it is not classified:
+/// an IPv6 group `503` must not turn a timeout into a 503.
 pub fn classify_s3_fetch_error(msg: &str) -> &'static str {
-    let m = msg.to_ascii_lowercase();
+    let cause = msg.split(" [peer ").next().unwrap_or(msg);
+    let m = cause.to_ascii_lowercase();
     if m.contains("504") || m.contains("gateway timeout") {
         "504"
     } else if m.contains("503") || m.contains("service unavailable") {
