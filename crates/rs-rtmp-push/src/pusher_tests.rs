@@ -512,3 +512,18 @@ async fn pace_tag_sleeps_until_the_tag_is_due() {
         "a corrupt far-future ts sleeps the cap only"
     );
 }
+
+/// #467: the getter reports the config the pusher was built with.
+#[test]
+fn keeps_mapping_on_reconnect_reports_the_config() {
+    let url = "rtmp://127.0.0.1:1/live/x".to_string();
+    let twin = RtmpPusher::new(
+        url.clone(),
+        PusherConfig {
+            keep_mapping_on_reconnect: true,
+            ..PusherConfig::default()
+        },
+    );
+    assert!(twin.keeps_mapping_on_reconnect());
+    assert!(!RtmpPusher::new(url, PusherConfig::default()).keeps_mapping_on_reconnect());
+}

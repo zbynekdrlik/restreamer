@@ -57,6 +57,15 @@ async fn the_tee_asks_its_backup_whether_it_carries_the_chunk() {
 }
 
 #[test]
+fn a_plain_pusher_carries_nothing() {
+    let pusher = RtmpPusher::new(
+        "rtmp://127.0.0.1:1/live/x".to_string(),
+        PusherConfig::default(),
+    );
+    assert!(!Pushable::mirror_carries(&pusher, 42));
+}
+
+#[test]
 fn a_tee_without_a_backup_carries_nothing() {
     let tee = TeePusher::new(Mock::default(), None);
     assert!(!tee.mirror_carries(42));
