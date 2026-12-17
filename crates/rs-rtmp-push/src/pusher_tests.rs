@@ -527,3 +527,19 @@ fn keeps_mapping_on_reconnect_reports_the_config() {
     assert!(twin.keeps_mapping_on_reconnect());
     assert!(!RtmpPusher::new(url, PusherConfig::default()).keeps_mapping_on_reconnect());
 }
+
+/// #469: a pusher has no fault hook until one is set, then reports that one.
+#[test]
+fn the_fault_hook_is_the_one_that_was_set() {
+    let mut pusher = RtmpPusher::new(
+        "rtmp://127.0.0.1:1/live/x".to_string(),
+        PusherConfig::default(),
+    );
+    assert!(
+        pusher.fault_hook().is_none(),
+        "production pushers carry no hook"
+    );
+    let hook = crate::FaultHook::new();
+    pusher.set_fault_hook(hook.clone());
+    assert!(pusher.fault_hook().is_some_and(|h| h.same_hook(&hook)));
+}

@@ -38,6 +38,9 @@ pub struct RtmpPusher {
     /// #449: the address of a session connected since the last
     /// `take_connected_peer` call.
     connected_peer: Option<std::net::SocketAddr>,
+    /// #469: every session this pusher connects registers its socket here
+    /// (the CI event only), so a fault-injection request can sever it.
+    fault: Option<crate::FaultHook>,
 }
 
 /// Catch-up factor expressed as percent of real-time. 120 = at most 1.2×
@@ -195,7 +198,19 @@ impl RtmpPusher {
             attempt_wire_span: None,
             peer_addr: None,
             connected_peer: None,
+            fault: None,
         }
+    }
+
+    /// #469: register every later session of this pusher on `hook`
+    /// (fault injection, the CI event only).
+    pub fn set_fault_hook(&mut self, hook: crate::FaultHook) {
+        self.fault = Some(hook);
+    }
+
+    /// #469: the fault hook this pusher's sessions register on, if any.
+    pub fn fault_hook(&self) -> Option<&crate::FaultHook> {
+        self.fault.as_ref()
     }
 
     /// #467: this pusher keeps its wire mapping across a reconnect
@@ -592,8 +607,13 @@ impl RtmpPusher {
         if self.session.is_none() {
             let is_reconnect = self.state.last_output_ts_ms > 0;
             self.peer_addr = None;
-            let connect_result =
-                Session::connect(&self.url, self.config.timeout_ms, &mut self.peer_addr).await;
+            let connect_result = Session::connect(
+                &self.url,
+                self.config.timeout_ms,
+                &mut self.peer_addr,
+                self.fault.as_ref(),
+            )
+            .await;
             if is_reconnect {
                 self.state.reconnect_count = self.state.reconnect_count.saturating_add(1);
             }
