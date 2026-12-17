@@ -107,7 +107,11 @@ async fn a_body_cut_names_the_peer() {
 /// out") has no peer. It says so, and lists what the endpoint resolves to.
 #[tokio::test]
 async fn a_failed_connect_says_no_peer_and_lists_the_resolved_addresses() {
-    // Bind, read the port, close: the connect is then refused at once.
+    // Bind, read the port, close: the connect is then refused. Linux refuses
+    // at once; Windows retries a refused SYN and reports it after ~2 s
+    // (windows-latest, dev run 50179886769). The connect bound is therefore
+    // 10 s: under it the refusal arrives as a connect failure on both, while
+    // a 1 s bound turned the Windows refusal into a plain timeout.
     let addr = TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap()
@@ -116,7 +120,7 @@ async fn a_failed_connect_says_no_peer_and_lists_the_resolved_addresses() {
     let fetcher = S3Fetcher::new_with_timeout(
         &config_for(format!("http://{addr}")),
         "evt",
-        Duration::from_secs(1),
+        Duration::from_secs(10),
     )
     .unwrap();
 
