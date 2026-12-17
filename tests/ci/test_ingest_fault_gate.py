@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""#469: scripts/ci/ingest_fault_gate.py, the ingest fault gate of the sustained YT gate.
+
+The log fixtures are built from the EXACT line formats rs-delivery writes (each one
+is copied from the Rust test that pins it, named next to it) and served newest
+first, as the VPS `/api/logs` does. The audit fixtures have the host
+`/api/v1/audit` shape. Every case runs the real CLI (exit code + stdout JSON) and
+checks the reason it gives. Stdlib only, no network. Exit 0 when every case passes.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "ci" / "ingest_fault_gate.py"
+
+sys.path.insert(0, str(SCRIPT.parent))
+sys.dont_write_bytecode = True
+import ingest_fault_gate as gate  # noqa: E402
+
+ALIAS = "e2e rtmp"
+FAILS: list[str] = []
+
+
+def check(name: str, cond: bool, detail: object = "") -> None:
+    print(f"{'ok  ' if cond else 'FAIL'} {name}{'' if cond else f': {detail}'}")
+    if not cond:
+        FAILS.append(name)
+
+
+# --- the rs-delivery line formats ----------------------------------------------
+
+def push(ingest: str, cid: int, first_ts: int, alias: str = ALIAS) -> tuple[str, str]:
+    """chunk_push_log.rs `chunk_push_line`, pinned by
+    `a_primary_chunk_line_carries_id_wire_span_and_wall_times`."""
+    return ("chunk_push", f"chunk_push alias={alias} ingest={ingest} chunk_id={cid} "
+            f"first_ts={first_ts} last_ts={first_ts + 1980} start_unix_ms=1793139500000 "
+            f"end_unix_ms=1793139500990")
+
+
+def fault(ingest: str, last: int, alias: str = ALIAS) -> tuple[str, str]:
+    """ingest_fault.rs `fault_injected_line`, pinned by ingest_fault_tests.rs."""
+    return ("rs_delivery::api_fault", f"fault_injected alias={alias} ingest={ingest} "
+            f"last_pushed_chunk_id={last} unix_ms=1793139512345 (#469)")
+
+
+def carries(cid: int, alias: str = ALIAS) -> tuple[str, str]:
+    """chunk_push_log.rs `backup_carries_line`, pinned by
+    `the_resend_decision_lines_end_with_alias_and_chunk_id`."""
+    return ("rs_delivery::endpoint_consumer_helpers",
+            "rtmp_push: the backup ingest carries the failed chunk at the same wire timestamps: "
+            "no re-send, the primary resumes with the next chunk on its unchanged mapping "
+            f"(#467): alias={alias} chunk_id={cid}")
+
+
+def resend(cid: int, alias: str = ALIAS) -> tuple[str, str]:
+    """chunk_push_log.rs `resend_line`, same Rust test."""
+    return ("rs_delivery::endpoint_consumer_helpers",
+            f"rtmp_push: re-sending the failed chunk on the fresh session (#368): "
+            f"alias={alias} chunk_id={cid}")
+
+
+GAP = ("log_buffer::gap", "1234 log entries between the session start and the newest ones were evicted")
+
+
+def ts(cid: int) -> int:
+    return 1 + cid * 2000
+
+
+def both(cids, shift: int = 0, backup_shift: int = 0) -> list[tuple[str, str]]:
+    out = []
+    for cid in cids:
+        out.append(push("backup", cid, ts(cid) + backup_shift))  # the backup runs one ahead
+        out.append(push("primary", cid, ts(cid) + shift))
+    return out
+
+
+def good_log() -> list[tuple[str, str]]:
+    """Chronological: steady 1..8, primary sever mid-9 (backup carries 9), steady
+    10..16, backup sever mid-17 (the backup re-sends 17 on its kept mapping),
+    steady 18..24. An unrelated endpoint dies and re-sends meanwhile."""
+    lines = both(range(1, 9))
+    lines += [push("backup", 9, ts(9)), fault("primary", 8), carries(9)]
+    lines += [resend(40, alias="e2e fast"), push("primary", 40, 999, alias="e2e fast")]
+    lines += both(range(10, 17))
+    lines += [fault("backup", 16), push("primary", 17, ts(17)), push("backup", 17, ts(17))]
+    lines += both(range(18, 25))
+    return lines
+
+
+def as_api(lines: list[tuple[str, str]]) -> dict:
+    """The VPS /api/logs answer: newest first."""
+    return {"entries": [{"level": "INFO", "target": t, "message": m} for t, m in reversed(lines)]}
+
+
+def run(tmp: Path, *args: str, **docs: object) -> tuple[int, dict | None, str]:
+    argv = [sys.executable, str(SCRIPT), *args]
+    for name, doc in docs.items():
+        path = tmp / f"{name}.json"
+        path.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+        argv += [f"--{name.replace('_', '-')}", str(path)]
+    p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    try:
+        out = json.loads(p.stdout) if p.stdout.strip() else None
+    except ValueError:
+        out = None
+    return p.returncode, out, p.stderr
+
+
+def run_log(tmp: Path, lines, *extra: str):
+    return run(tmp, "log", "--alias", ALIAS, *extra, log=as_api(lines))
+
+
+def log_cases(tmp: Path) -> None:
+    code, out, err = run_log(tmp, good_log())
+    check("log: both severs, aligned, backup carries -> pass", code == 0, (code, err))
+    check("log: summary counts the windows", out is not None
+          and out["misaligned"] == 0 and out["carried_after_primary"] == [9]
+          and out["resent_after_primary"] == [] and out["common_after_primary"] >= 5
+          and out["common_after_backup"] >= 5, out)
+
+    lines = good_log()
+    i = lines.index(fault("primary", 8))
+    # shift the primary's first_ts after its sever (the 17.12. reconnect shape)
+    shifted = lines[:i]
+    for t, m in lines[i:]:
+        if m.startswith(f"chunk_push alias={ALIAS} ingest=primary"):
+            first = int(m.split("first_ts=")[1].split(" ")[0])
+            m = m.replace(f"first_ts={first} ", f"first_ts={first + 1400} ")
+        shifted.append((t, m))
+    code, out, err = run_log(tmp, shifted)
+    check("log: the primary reconnected 1.4 s off the backup -> fail", code == 1
+          and "different wire timestamps" in err and "chunk 10:" in err, (code, err))
+
+    code, _, err = run_log(tmp, good_log() + [resend(9)])
+    check("log: a re-send after the primary sever -> fail", code == 1
+          and "re-sent chunk(s) [9]" in err, (code, err))
+
+    code, _, err = run_log(tmp, [resend(3)] + good_log())
+    check("log: a re-send BEFORE the severs is not the injected one -> pass", code == 0, (code, err))
+
+    code, _, err = run_log(tmp, [x for x in good_log() if x != carries(9)])
+    check("log: no carries line after the primary sever -> fail", code == 1
+          and "the backup ingest carries the failed chunk" in err, (code, err))
+
+    code, _, err = run_log(tmp, [carries(9)] + [x for x in good_log() if x != carries(9)])
+    check("log: a carries line only BEFORE the primary sever -> fail", code == 1
+          and "the #467 decision never ran" in err, (code, err))
+
+    code, _, err = run_log(tmp, [x for x in good_log() if x != fault("backup", 16)])
+    check("log: no backup fault line -> fail", code == 1
+          and f"fault_injected alias={ALIAS} ingest=backup" in err, (code, err))
+
+    code, _, err = run_log(tmp, [x for x in good_log() if x != fault("primary", 8)])
+    check("log: no primary fault line -> fail", code == 1
+          and f"fault_injected alias={ALIAS} ingest=primary" in err, (code, err))
+
+    code, _, err = run_log(tmp, good_log() + [fault("primary", 24)])
+    check("log: a second primary sever -> fail", code == 1
+          and "more than one" in err, (code, err))
+
+    swapped = [fault("backup", 8) if x == fault("primary", 8) else
+               fault("primary", 16) if x == fault("backup", 16) else x for x in good_log()]
+    code, _, err = run_log(tmp, swapped)
+    check("log: the backup severed first -> fail", code == 1
+          and "the backup was severed before the primary" in err, (code, err))
+
+    code, out, err = run_log(tmp, good_log()[:good_log().index(fault("backup", 16)) + 5])
+    check("log: the log ends right after the backup sever -> fail", code == 1
+          and "after the backup sever" in err and out["common_after_backup"] < 5, (code, err, out))
+
+    code, _, err = run_log(tmp, good_log(), "--min-common", "9")
+    check("log: --min-common is honoured", code == 1 and "need >= 9" in err, (code, err))
+
+    lines = good_log()
+    j = lines.index(fault("primary", 8)) + 1
+    code, _, err = run_log(tmp, lines[:j] + [GAP] + lines[j:])
+    check("log: an eviction gap after a sever -> fail", code == 1
+          and "eviction gap" in err, (code, err))
+
+    code, _, err = run_log(tmp, [push("primary", 0, 5), GAP] + good_log())
+    check("log: an eviction gap before both severs -> pass", code == 0, (code, err))
+
+    code, _, err = run_log(tmp, good_log() + [push("backup", 5, ts(5) + 40)])
+    check("log: a chunk pushed twice on one ingest at another ts -> fail", code == 1
+          and "chunk 5:" in err, (code, err))
+
+    code, _, err = run_log(tmp, good_log() + [push("backup", 5, ts(5))])
+    check("log: a chunk pushed twice at the same ts -> pass", code == 0, (code, err))
+
+    other = good_log() + [push("primary", 3, 77, alias="e2e rtmp 2"),
+                          push("backup", 3, 88, alias="e2e rtmp 2")]
+    code, _, err = run_log(tmp, other)
+    check("log: another endpoint's misalignment is not judged here", code == 0, (code, err))
+
+    clips = good_log() + [("chunk_push", f"chunk_push alias={ALIAS} ingest=primary chunk_id=- "
+                           "first_ts=5 last_ts=6 start_unix_ms=1 end_unix_ms=2")]
+    code, _, err = run_log(tmp, clips)
+    check("log: a clip segment (chunk_id=-) is never compared", code == 0, (code, err))
+
+    code, _, err = run(tmp, "log", "--alias", ALIAS, log="{not json")
+    check("log: unreadable log -> exit 2", code == 2 and "unreadable input" in err, (code, err))
+    code, _, err = run(tmp, "log", "--alias", ALIAS, log={"rows": []})
+    check("log: wrong shape -> exit 2", code == 2, (code, err))
+
+
+# --- deaths ---------------------------------------------------------------------
+
+T0 = "2026-12-18T01:30:00.000Z"
+
+
+def at(seconds: float) -> str:
+    base = gate.parse_ts(T0)
+    return (base + gate.timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+
+
+def row(action: str, sec: float, endpoint: str = ALIAS, ingest: str | None = None) -> dict:
+    detail = {"ingest": ingest} if ingest else {"backend": "rust_rtmp_push"}
+    return {"id": 1, "ts": at(sec), "severity": "warn", "source": "vps", "event_id": 9278,
+            "instance_id": None, "endpoint": endpoint, "action": action, "detail": detail}
+
+
+def fault_row(ingest: str, sec: float, endpoint: str = ALIAS) -> dict:
+    return row("fault_injected", sec, endpoint, ingest)
+
+
+def pdeath(sec: float, endpoint: str = ALIAS) -> dict:
+    return row("endpoint_rtmp_push_died", sec, endpoint)
+
+
+def bdeath(sec: float, endpoint: str = ALIAS) -> dict:
+    return row("endpoint_backup_push_died", sec, endpoint, "youtube_backup")
+
+
+def run_deaths(tmp: Path, faults, deaths, backups, *extra: str):
+    return run(tmp, "deaths", *extra, faults={"rows": faults}, deaths={"rows": deaths},
+               backup_deaths={"rows": backups})
+
+
+def deaths_cases(tmp: Path) -> None:
+    faults = [fault_row("primary", 0), fault_row("backup", 60)]
+    real = [pdeath(-300), pdeath(-120), pdeath(1.2, "e2e fast")]
+    code, out, err = run_deaths(tmp, faults, real + [pdeath(1.5)], [bdeath(60.4)])
+    check("deaths: each sever matched its death -> pass, one excused", code == 0
+          and out == {"excused": {ALIAS: 1}}, (code, out, err))
+
+    code, _, err = run_deaths(tmp, faults, real + [pdeath(31)], [bdeath(60.4)])
+    check("deaths: the primary death outside the 30 s window -> fail", code == 1
+          and "wrote no endpoint_rtmp_push_died row within 30 s" in err, (code, err))
+
+    code, out, err = run_deaths(tmp, faults, [pdeath(31)], [bdeath(60.4)], "--window-s", "40")
+    check("deaths: --window-s is honoured", code == 0 and out == {"excused": {ALIAS: 1}},
+          (code, out, err))
+
+    code, out, err = run_deaths(tmp, faults, [pdeath(-3)], [bdeath(60.4)])
+    check("deaths: a death logged 3 s before the fault row (race) matches", code == 0
+          and out == {"excused": {ALIAS: 1}}, (code, out, err))
+
+    code, _, err = run_deaths(tmp, faults, [pdeath(-6)], [bdeath(60.4)])
+    check("deaths: a death 6 s before the sever is a real one -> fail", code == 1, (code, err))
+
+    code, _, err = run_deaths(tmp, faults, [pdeath(1, "e2e fast")], [bdeath(60.4)])
+    check("deaths: another endpoint's death never excuses -> fail", code == 1
+          and "the primary sever of 'e2e rtmp'" in err, (code, err))
+
+    code, _, err = run_deaths(tmp, faults, [pdeath(1)], [])
+    check("deaths: the backup sever wrote no backup death -> fail", code == 1
+          and "endpoint_backup_push_died" in err, (code, err))
+
+    code, _, err = run_deaths(tmp, [fault_row("primary", 0)], [pdeath(1)], [bdeath(60)])
+    check("deaths: no backup fault row -> fail", code == 1
+          and "no backup `fault_injected` audit row" in err, (code, err))
+
+    code, _, err = run_deaths(tmp, [fault_row("backup", 60)], [pdeath(1)], [bdeath(60)])
+    check("deaths: no primary fault row -> fail", code == 1
+          and "no primary `fault_injected` audit row" in err, (code, err))
+
+    two = [fault_row("primary", 0), fault_row("primary", 5), fault_row("backup", 60)]
+    code, out, err = run_deaths(tmp, two, [pdeath(1)], [bdeath(60.4)])
+    check("deaths: one death excuses at most one fault -> fail", code == 1
+          and err.count("wrote no endpoint_rtmp_push_died") == 1, (code, err))
+
+    code, out, err = run_deaths(tmp, two, [pdeath(1), pdeath(6)], [bdeath(60.4)])
+    check("deaths: two primary faults excuse two deaths", code == 0
+          and out == {"excused": {ALIAS: 2}}, (code, out, err))
+
+    bad = [dict(fault_row("primary", 0), detail={}), fault_row("backup", 60)]
+    code, _, err = run_deaths(tmp, bad + [fault_row("primary", 1)], [pdeath(1.5)], [bdeath(60.4)])
+    check("deaths: a fault row without detail.ingest -> fail", code == 1
+          and "name no ingest" in err, (code, err))
+
+    mixed = {"items": [dict(fault_row("primary", 0), ts="2026-12-18 01:30:00"),
+                       dict(fault_row("backup", 60), ts="2026-12-18T01:31:00.123456789+00:00")]}
+    code, out, err = run(tmp, "deaths", faults=mixed,
+                         deaths={"rows": [dict(pdeath(0), ts="2026-12-18T01:30:01Z")]},
+                         backup_deaths={"rows": [bdeath(60.5)]})
+    check("deaths: `items` shape, naive / 9-digit / no-fraction timestamps", code == 0
+          and out == {"excused": {ALIAS: 1}}, (code, out, err))
+
+    code, _, err = run_deaths(tmp, faults, [pdeath(1), row("rescue_activated", 2)], [bdeath(60.4)])
+    check("deaths: a row of another action in the answer -> exit 2", code == 2
+          and "unreadable input" in err, (code, err))
+
+    code, _, err = run(tmp, "deaths", faults={"rows": faults}, deaths={"rows": [{"ts": "x"}]},
+                       backup_deaths={"rows": []})
+    check("deaths: an unparseable ts -> exit 2", code == 2, (code, err))
+
+    code, _, err = run(tmp, "deaths", faults="[]", deaths={"rows": []}, backup_deaths={"rows": []})
+    check("deaths: wrong shape -> exit 2", code == 2, (code, err))
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        log_cases(tmp)
+        deaths_cases(tmp)
+    print(f"\n{len(FAILS)} failed" if FAILS else "\nall ingest fault gate cases pass")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

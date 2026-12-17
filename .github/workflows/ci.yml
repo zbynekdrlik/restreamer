@@ -1640,10 +1640,47 @@ jobs:
               fail=1
             fi
           done
+          # #469: the same step kills each ingest of 'e2e rtmp' once and judges the
+          # VPS log + the injected deaths with scripts/ci/ingest_fault_gate.py
+          # (tested in obs-scripts-test). Pin the severs, the log check after both,
+          # the exit-code checks and the death excuse that comes ONLY from the script.
+          for needle in \
+            "\$faultAlias = 'e2e rtmp'" \
+            "\$faultPlan = @{ 6 = 'primary'; 8 = 'backup' }" \
+            '$faultLogSample = 11' \
+            'if ($faultPlan.ContainsKey($i)) { Invoke-IngestSever $faultPlan[$i] }' \
+            'if ($i -eq $faultLogSample) { Test-IngestFaultLog }' \
+            '"http://127.0.0.1:8910/api/v1/delivery/fault/sever-ingest"' \
+            'python3 scripts/ci/ingest_fault_gate.py log --log $logFile --alias $faultAlias' \
+            'python3 scripts/ci/ingest_fault_gate.py deaths --faults $faultsFile --deaths $deathsFile --backup-deaths $bkDeathsFile' \
+            'action=fault_injected&since=$startTs' \
+            'action=endpoint_backup_push_died&since=$startTs' \
+            '$audit = Get-Content -Raw -Path $deathsFile | ConvertFrom-Json' \
+            '$excusedByEp[$p.Name] = [int]$p.Value' \
+            '$cnt = $deathsByEp[$k] - $excusedNow'; do
+            if ! grep -qF "$needle" <<<"$STEP"; then
+              echo "ERROR: the sustained YT gate lost its #469 ingest fault check: $needle"
+              fail=1
+            fi
+          done
+          # Each script call is followed at once by its exit-code check.
+          calls=$(grep -cF 'python3 scripts/ci/ingest_fault_gate.py' <<<"$STEP" || true)
+          checked=$(grep -A1 -F 'python3 scripts/ci/ingest_fault_gate.py' <<<"$STEP" | grep -cF 'if ($LASTEXITCODE -ne 0) {' || true)
+          if [ "$calls" -ne 2 ] || [ "$checked" -ne 2 ]; then
+            echo "ERROR (#469): expected 2 ingest_fault_gate.py calls, each followed by its exit-code check (calls=$calls checked=$checked)."
+            fail=1
+          fi
+          # The severs and the log check run first in each sample, before any
+          # `continue` (a tolerated YT blip) could skip them.
+          order=$(awk '/for \(\$i = 1; \$i -le \$samples; \$i\+\+\)/{inloop=1} inloop && /Invoke-IngestSever \$faultPlan/{print "sever"} inloop && /Test-IngestFaultLog }/{print "log"} inloop && /^ *continue$/{print "continue"; exit}' <<<"$STEP" | tr '\n' ' ')
+          if [ "$order" != "sever log continue " ]; then
+            echo "ERROR (#469): the severs and the log check must open each sample, before the first continue (got: $order)."
+            fail=1
+          fi
           if [ "$fail" -ne 0 ]; then
             exit 1
           fi
-          echo "OK: the sustained YT gate asserts the YouTube backup ingest (#368)."
+          echo "OK: the sustained YT gate asserts the YouTube backup ingest (#368) and the ingest fault check (#469)."
 
       - name: "Verify the zero-ignored step prints cargo test output on failure (#367)"
         run: |
@@ -1879,6 +1916,8 @@ jobs:
         run: python tests/ci/test_job_owner.py
       - name: "Run the camera-box release gate on fixtures and a fake gh (#357)"
         run: python tests/ci/test_camera_box_gate.py
+      - name: "Run the ingest fault gate on log + audit fixtures (#469)"
+        run: python tests/ci/test_ingest_fault_gate.py
 
   camera-box-token-check:
     name: Camera-box token check (#357)
@@ -5054,6 +5093,12 @@ jobs:
           # any sample the YT health degrades, configuration_issues populates,
           # an active endpoint exceeds chunk_delay threshold, or FB endpoints
           # accumulate >50 rtmp_push_died audit rows, FAIL.
+          # #469: it also KILLS one ingest of 'e2e rtmp' mid-stream, the primary at
+          # sample 6 and the backup ~60 s later at sample 8, and at sample 11 judges
+          # the VPS log: both ingests still put every chunk id at the same wire ts,
+          # the backup carried the primary's failed chunk, and the primary did not
+          # re-send it (#467). The death-rate check excuses exactly the deaths the
+          # severs caused, keyed on their fault_injected audit rows.
           $samples = 30
           $intervalSecs = 30
           $deliveryDelaySecs = 120
@@ -5089,11 +5134,43 @@ jobs:
           $bk0 = Get-RtmpBackupStatus
           Write-Host "#368 backup ingest at start: connected=$($bk0.backup_ingest.connected) pushed=$($bk0.backup_ingest.chunks_pushed) dropped=$($bk0.backup_ingest.dropped_chunks) reconnects=$($bk0.backup_ingest.reconnect_count) | primary chunks=$($bk0.chunks_processed)"
 
+          # #469: the ingest faults. The host relays each sever to this event's VPS
+          # (LAN-only route, refused for any event but the CI one); the VPS shuts the
+          # live socket of that ingest down, so its in-flight write fails like the
+          # 17.12.2026 Broken pipe. scripts/ci/ingest_fault_gate.py judges the result.
+          $faultAlias = 'e2e rtmp'
+          $faultPlan = @{ 6 = 'primary'; 8 = 'backup' }
+          $faultLogSample = 11
+          $faultDir = Join-Path $env:RUNNER_TEMP "ingest-fault-469"
+          New-Item -ItemType Directory -Force -Path $faultDir | Out-Null
+          function Invoke-IngestSever([string]$ingest) {
+            $body = @{ event_id = [int64]$eventId; alias = $faultAlias; ingest = $ingest } | ConvertTo-Json -Compress
+            try {
+              $r = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8910/api/v1/delivery/fault/sever-ingest" -ContentType 'application/json' -Body $body -TimeoutSec 20
+            } catch {
+              throw "FAILED (#469): the $ingest ingest of '$faultAlias' could not be severed: $($_.Exception.Message) $($_.ErrorDetails.Message)"
+            }
+            Write-Host "#469 severed the $ingest ingest of '$faultAlias' (last pushed chunk $($r.last_pushed_chunk_id), unix_ms $($r.unix_ms))"
+          }
+          function Test-IngestFaultLog {
+            $logFile = Join-Path $faultDir "vps-log.json"
+            Invoke-WebRequest -Uri "$bkVpsBase/api/logs?limit=20000" -Headers $bkHeaders -TimeoutSec 60 -OutFile $logFile
+            python3 scripts/ci/ingest_fault_gate.py log --log $logFile --alias $faultAlias
+            if ($LASTEXITCODE -ne 0) {
+              throw "FAILED (#469): the VPS log shows the ingest faults broke the twin ingests of '$faultAlias' (exit $LASTEXITCODE, reasons above)"
+            }
+            Write-Host "#469 VPS log: both ingests of '$faultAlias' stayed aligned through both severs, the backup carried the failed chunk, no re-send"
+          }
+
           # Consecutive transient-YT-blip counter (#216 / #226 tolerance).
           $consecutiveYtBlip = 0
 
           for ($i = 1; $i -le $samples; $i++) {
             Start-Sleep -Seconds $intervalSecs
+
+            # #469, first in the sample so a tolerated YT blip's `continue` never skips it.
+            if ($faultPlan.ContainsKey($i)) { Invoke-IngestSever $faultPlan[$i] }
+            if ($i -eq $faultLogSample) { Test-IngestFaultLog }
 
             # Distinguish host-internet flake from real drift. If any
             # host_internet_unreachable audit row appears in the gate window, the
@@ -5230,8 +5307,24 @@ jobs:
 
           # End-of-window: cumulative endpoint_rtmp_push_died death-rate per endpoint.
           try {
-            $audit = Invoke-RestMethod -Uri "http://127.0.0.1:8910/api/v1/audit?event_id=$eventId&action=endpoint_rtmp_push_died&since=$startTs&limit=10000" -TimeoutSec 30
+            $deathsFile = Join-Path $faultDir "deaths.json"
+            $faultsFile = Join-Path $faultDir "faults.json"
+            $bkDeathsFile = Join-Path $faultDir "backup-deaths.json"
+            Invoke-WebRequest -Uri "http://127.0.0.1:8910/api/v1/audit?event_id=$eventId&action=endpoint_rtmp_push_died&since=$startTs&limit=10000" -TimeoutSec 30 -OutFile $deathsFile
+            Invoke-WebRequest -Uri "http://127.0.0.1:8910/api/v1/audit?event_id=$eventId&action=fault_injected&since=$startTs&limit=100" -TimeoutSec 30 -OutFile $faultsFile
+            Invoke-WebRequest -Uri "http://127.0.0.1:8910/api/v1/audit?event_id=$eventId&action=endpoint_backup_push_died&since=$startTs&limit=10000" -TimeoutSec 30 -OutFile $bkDeathsFile
+            $audit = Get-Content -Raw -Path $deathsFile | ConvertFrom-Json
             $rows = if ($audit.rows) { $audit.rows } elseif ($audit.items) { $audit.items } else { @() }
+            # #469: each fault_injected row of the primary EXCUSES exactly one
+            # endpoint_rtmp_push_died row of its endpoint (its own death, within 30 s);
+            # a sever without its death row, or a backup sever without an
+            # endpoint_backup_push_died row, fails. Every other death still counts.
+            $faultOut = python3 scripts/ci/ingest_fault_gate.py deaths --faults $faultsFile --deaths $deathsFile --backup-deaths $bkDeathsFile
+            if ($LASTEXITCODE -ne 0) {
+              throw "FAILED: (#469) the injected deaths do not match their fault_injected rows (exit $LASTEXITCODE, reasons above)"
+            }
+            $excusedByEp = @{}
+            foreach ($p in ($faultOut | Out-String | ConvertFrom-Json).excused.PSObject.Properties) { $excusedByEp[$p.Name] = [int]$p.Value }
             $deathsByEp = @{}
             foreach ($r in $rows) {
               $ep = if ($r.endpoint) { [string]$r.endpoint } else { "<unknown>" }
@@ -5250,7 +5343,11 @@ jobs:
             }
             $failed = $false
             foreach ($k in $deathsByEp.Keys) {
-              $cnt = $deathsByEp[$k]
+              $excusedNow = if ($excusedByEp.ContainsKey($k)) { $excusedByEp[$k] } else { 0 }
+              $cnt = $deathsByEp[$k] - $excusedNow
+              if ($excusedNow -gt 0) {
+                Write-Host "  deaths: $k -> $excusedNow injected by the #469 severs, excused"
+              }
               if ($testFile.ContainsKey($k)) {
                 Write-Host "  deaths: $k -> $cnt (TEST_FILE discard sink, not gated)"
                 continue
@@ -5299,6 +5396,7 @@ jobs:
           Write-Host "  No endpoint exceeded chunk_delay threshold"
           Write-Host "  No endpoint accumulated >$maxFbDeaths rtmp_push_died rows"
           Write-Host "  YouTube backup ingest connected, pushed $bkPushed of $primaryPushed chunks, no Mismatch"
+          Write-Host "  Both ingests survived a severed socket each, aligned and without a re-send (#469)"
           Write-Host "=========================================="
 
       - name: "Program-audio breach check (#379)"

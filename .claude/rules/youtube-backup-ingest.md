@@ -13,6 +13,13 @@ paths:
   - "crates/rs-delivery/src/rescue.rs"
   - "crates/rs-rtmp-push/src/error.rs"
   - "crates/rs-rtmp-push/src/session_read_loop.rs"
+  - "crates/rs-rtmp-push/src/fault.rs"
+  - "crates/rs-delivery/src/ingest_fault.rs"
+  - "crates/rs-delivery/src/api_fault.rs"
+  - "crates/rs-delivery/src/chunk_push_log.rs"
+  - "crates/rs-api/src/delivery_fault.rs"
+  - "scripts/ci/ingest_fault_gate.py"
+  - "tests/ci/test_ingest_fault_gate.py"
 ---
 
 # YouTube push-death survival: backup ingest, re-send, fast reconnect (#368)
@@ -113,7 +120,8 @@ a ~2 s content hole. Three layers fix it; keep all three.
   stuck in a 30 s write timeout starves the backup after that chunk.
 - CI: the sustained YT gate asserts `e2e rtmp` backup connected, >= 80 % of
   the primary's chunks pushed in the window, and no `*Mismatch`
-  configuration issue (pinned by a test-integrity step).
+  configuration issue (pinned by a test-integrity step). Since #469 it also
+  kills each ingest once (section 4).
 
 ## 2. Re-send the failed chunk once (`endpoint_consumer_helpers::push_chunk`)
 
@@ -170,3 +178,69 @@ so the death row's `time_since_last_upstream_ack_ms` is measured. The read
 loop inherits the negotiation's unpacketizer (server chunk size).
 Wire test: `tests/upstream_control_loopback.rs` with the hand-rolled
 `common/control_server.rs`.
+
+## 4. CI kills an ingest on purpose (#469)
+
+On 17.12.2026 every CI gate passed on the build whose primary reconnect broke
+the twin mapping: no gate ever killed an ingest. Now the sustained YT gate
+does, and a #467-class regression turns it red.
+
+- **The hook (`rs-rtmp-push/src/fault.rs`).** `Session::connect` registers a
+  `dup` of its TCP socket in the pusher's `FaultHook` (`try_clone_to_owned`,
+  no `unsafe`). `sever()` takes the dup and calls `shutdown(Both)`: the
+  in-flight write fails like the real death (`RemoteClosed`, `may_lose_chunk`),
+  or the read loop sees EOF and poisons the session, so the next tag fails the
+  same way. The registration is cleared by id when the session closes or
+  drops; a stale one never disarms a newer session, and no socket stays open
+  after the session. Loopback proof: `tests/fault_sever_loopback.rs` (the
+  severed pusher dies mid-chunk, reconnects once, and puts the next chunk at
+  the unbroken twin's wire ts).
+- **Armed only for the CI event.** `EndpointConfig.fault_injection` (serde
+  default false) is sent per endpoint next to `youtube_backup_ingest`
+  (`VpsEndpointSwitches::for_event`, init AND add): true only when the
+  event's name is `av_gate.event_name` (E2E-Test, immutable through
+  PATCH /config). The VPS then keeps `IngestFaults` (one hook per ingest) in
+  the endpoint stats, and `build_endpoint_pusher` installs them
+  (`endpoint_pushers`): the primary pusher on the primary hook, the backup
+  mirror's pusher on the backup hook. No other pusher site exists, so the
+  one-factory test still covers it.
+- **VPS route** `POST /api/fault/sever_ingest {alias, ingest: primary|backup}`
+  behind the bearer gate: 404 unknown alias, 409 `fault_injection_disabled`,
+  409 `no_live_session`, 500 `sever_failed`, 200
+  `{alias, ingest, last_pushed_chunk_id, unix_ms}`. A sever writes the audit
+  row `fault_injected` (detail `alias, ingest, last_pushed_chunk_id, unix_ms`)
+  and the log line `fault_injected alias=.. ingest=.. last_pushed_chunk_id=..
+  unix_ms=.. (#469)`.
+- **Host relays.** `POST /api/v1/delivery/fault/sever-ingest {event_id, alias,
+  ingest}`: LAN-only (403 `lan_only`, even with an Access JWT), 400 bad ingest,
+  404 no event, 409 for any event but the CI one, all before any VPS call;
+  then `forward_to_event_vps` (shared with the #437 fast-delay relay) passes
+  the VPS answer through. `POST /api/v1/av-gate/session/{id}/fault {alias,
+  ingest}` does the same for a `ready` av-gate session (av-gate auth, 409
+  `not_ready`). Every relayed request writes the host row
+  `fault_injection_requested` (detail `status`, `requester`).
+- **Nothing pages.** `fault_injected` / `fault_injection_requested` are
+  unclassified in the outage notifier, and a CI `E2E-*` event never pages
+  anyway (`an_injected_ingest_death_never_pages`).
+- **The gate (ci.yml "GATE: Sustained YT health ...").** Sample 6 severs the
+  primary of `e2e rtmp`, sample 8 (60 s later) its backup, both first in the
+  sample so a tolerated YT blip's `continue` never skips them. Sample 11 fetches
+  the VPS `/api/logs?limit=20000` and runs `scripts/ci/ingest_fault_gate.py log`:
+  both `fault_injected` lines (primary first), every chunk id pushed on both
+  ingests at the SAME `first_ts` (the whole log, not only the fault window),
+  >= 5 ids on both ingests after each sever, a "the backup ingest carries the
+  failed chunk" line after the primary sever and no "re-sending the failed
+  chunk" line for the endpoint after it. An eviction gap after a sever fails
+  the check (the window is incomplete).
+- **The death gate stays strict.** `ingest_fault_gate.py deaths` pairs each
+  primary `fault_injected` row with ONE `endpoint_rtmp_push_died` row of its
+  endpoint within [-5 s, +30 s] and prints the excused count; the step
+  subtracts exactly that. A sever with no death row, or a backup sever with no
+  `endpoint_backup_push_died` row, fails: it proves the injection happened.
+  Every other death still counts against the 50 / 15 min limit.
+- **The decision lines are parsed.** `chunk_push_log::backup_carries_line` /
+  `resend_line` end with `alias=<a> chunk_id=<id>` (the VPS log capture keeps
+  the message only). Change their text and the gate's regexes + fixtures
+  (`tests/ci/test_ingest_fault_gate.py`, run in obs-scripts-test) together;
+  the fixtures copy the strings the Rust tests pin.
+- The VPS `/api/logs` answers NEWEST first; the script reverses it.
