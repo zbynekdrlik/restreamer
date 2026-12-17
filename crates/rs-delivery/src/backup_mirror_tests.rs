@@ -872,3 +872,6 @@ fn the_tee_reports_the_primary_s_wire_span() {
 
 #[path = "backup_mirror_gap_tests.rs"]
 mod gap_tests;
+
+#[path = "backup_mirror_aligned_tests.rs"]
+mod aligned_tests;

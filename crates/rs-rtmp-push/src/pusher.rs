@@ -191,6 +191,12 @@ impl RtmpPusher {
         }
     }
 
+    /// #467: this pusher keeps its wire mapping across a reconnect
+    /// (`PusherConfig::keep_mapping_on_reconnect`).
+    pub fn keeps_mapping_on_reconnect(&self) -> bool {
+        self.config.keep_mapping_on_reconnect
+    }
+
     /// #424: first/last outgoing media ts of the last successful
     /// `push_flv_bytes`; `None` before one, while one runs, or after a
     /// failed one.

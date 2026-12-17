@@ -101,6 +101,24 @@ pub fn backup_url_for(target: &PushTarget) -> Option<String> {
     build_backup_rtmp_url(target.service_type, &target.stream_key)
 }
 
+/// #467: the backup carries chunk `chunk_id` for the primary that just
+/// failed on it: it is connected (its last push succeeded) and in step,
+/// i.e. it already pushed the chunk before (it is on `chunk_id` now or done
+/// with it). A backup further behind, or down, does not: the primary then
+/// re-sends the chunk itself (#368).
+pub(crate) fn backup_carries(connected: bool, last_pushed: Option<i64>, chunk_id: i64) -> bool {
+    let _ = (connected, last_pushed, chunk_id);
+    false
+}
+
+/// #467: the pusher configuration of an endpoint's pusher; `mirrored` = it
+/// has a twin on the other YouTube ingest (the primary of a mirrored
+/// endpoint, or its backup).
+pub(crate) fn pusher_config(mirrored: bool) -> PusherConfig {
+    let _ = mirrored;
+    PusherConfig::default()
+}
+
 /// THE one place a live or rescue pusher is built (#368): the primary to the
 /// endpoint URL, plus the backup mirror for a YouTube target. The mirror's
 /// state is published in the endpoint stats (`/api/status` `backup_ingest`).

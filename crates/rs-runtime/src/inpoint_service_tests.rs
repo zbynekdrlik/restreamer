@@ -165,7 +165,13 @@ fn spawn_publisher(port: u16, len: Duration) -> std::thread::JoinHandle<Result<(
         let deadline = Instant::now() + Duration::from_secs(15);
         rt.block_on(async {
             loop {
-                let mut pusher = RtmpPusher::new(url.clone(), PusherConfig { timeout_ms: 2_000 });
+                let mut pusher = RtmpPusher::new(
+                    url.clone(),
+                    PusherConfig {
+                        timeout_ms: 2_000,
+                        ..PusherConfig::default()
+                    },
+                );
                 let attempt = match pusher.push_flv_bytes(&[]).await {
                     Ok(()) => pusher.push_flv_bytes(&flv).await,
                     Err(e) => Err(e),
