@@ -107,16 +107,17 @@ pub fn backup_url_for(target: &PushTarget) -> Option<String> {
 /// with it). A backup further behind, or down, does not: the primary then
 /// re-sends the chunk itself (#368).
 pub(crate) fn backup_carries(connected: bool, last_pushed: Option<i64>, chunk_id: i64) -> bool {
-    let _ = (connected, last_pushed, chunk_id);
-    false
+    connected && last_pushed.is_some_and(|id| id >= chunk_id.saturating_sub(1))
 }
 
 /// #467: the pusher configuration of an endpoint's pusher; `mirrored` = it
 /// has a twin on the other YouTube ingest (the primary of a mirrored
 /// endpoint, or its backup).
 pub(crate) fn pusher_config(mirrored: bool) -> PusherConfig {
-    let _ = mirrored;
-    PusherConfig::default()
+    PusherConfig {
+        keep_mapping_on_reconnect: mirrored,
+        ..PusherConfig::default()
+    }
 }
 
 /// THE one place a live or rescue pusher is built (#368): the primary to the
@@ -124,14 +125,17 @@ pub(crate) fn pusher_config(mirrored: bool) -> PusherConfig {
 /// state is published in the endpoint stats (`/api/status` `backup_ingest`).
 /// Nothing connects here: both pushers dial on their first chunk.
 pub(crate) async fn build_endpoint_pusher(target: &PushTarget, stats: &Stats) -> EndpointPusher {
+    let backup_url = backup_url_for(target);
+    // #467: the two pushers of a mirrored endpoint keep their wire mapping
+    // across a reconnect, so they stay in step with each other.
     let primary = RtmpPusher::new(
         build_rtmp_url(target.service_type, &target.stream_key),
-        PusherConfig::default(),
+        pusher_config(backup_url.is_some()),
     );
-    let backup = backup_url_for(target).map(|url| {
+    let backup = backup_url.map(|url| {
         tracing::info!(alias = %target.alias, "YouTube backup ingest mirror configured (#368)");
         BackupMirror::spawn(
-            RtmpPusher::new(url, PusherConfig::default()),
+            RtmpPusher::new(url, pusher_config(true)),
             target.alias.clone(),
             target.audit_ring.clone(),
         )
@@ -549,7 +553,11 @@ impl Drop for BackupMirror {
 /// - `push_flv_bytes` offers the chunk to the backup (never waiting), then
 ///   pushes the primary.
 /// - `repush_flv_bytes` (the consumer's one re-send after a failure) goes to
-///   the primary only: the backup already has that chunk.
+///   the primary only: the backup already has that chunk. It starts a new
+///   primary mapping first (#467: the reconnect no longer does).
+/// - `mirror_carries` (#467): the backup is connected and in step, so the
+///   consumer skips the re-send and the primary stays on the backup's wire
+///   timestamps.
 /// - `close` is the primary's reconnect hook after a push error: it closes
 ///   ONLY the primary. The backup must stay up exactly while the primary
 ///   reconnects; that is what it is for.
@@ -668,7 +676,22 @@ impl<P: Pushable + Send> Pushable for TeePusher<P> {
     }
 
     async fn repush_flv_bytes(&mut self, data: &[u8]) -> Result<(), PushError> {
+        if self.backup.is_some() {
+            // #467: the mirrored primary keeps its mapping across the
+            // reconnect, and this re-send (the backup could not carry the
+            // chunk) repeats tags the dead session already put on the wire:
+            // it starts a new mapping past them first. The primary then runs
+            // apart from the backup; only this double fault does that.
+            self.primary.begin_new_mapping();
+        }
         self.primary.push_flv_bytes(data).await
+    }
+
+    fn mirror_carries(&self, chunk_id: i64) -> bool {
+        self.backup.as_ref().is_some_and(|backup| {
+            let s = backup.state().snapshot();
+            backup_carries(s.connected, s.last_chunk_id, chunk_id)
+        })
     }
 
     async fn close(&mut self) {

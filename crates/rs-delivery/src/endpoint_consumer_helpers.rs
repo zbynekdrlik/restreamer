@@ -489,6 +489,12 @@ pub(super) fn resend_budget(first_resend_on_fast_reconnect: bool) -> u32 {
 /// At most `resend_budget` re-sends per chunk (one, or two when the first ran
 /// on a fast reconnect): then it moves on, so a dead target still
 /// progresses through its queue.
+///
+/// #467: no re-send when the pusher's mirror (the YouTube backup ingest)
+/// carries the chunk at the same wire timestamps: the primary keeps its
+/// mapping and resumes with the next chunk, in step with the backup. A
+/// re-send would need a new mapping past the part already sent, which
+/// shifts the primary against the backup for the rest of the event.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn push_chunk(
     pusher: &mut impl Pushable,
@@ -529,6 +535,16 @@ pub(super) async fn push_chunk(
     .await;
     for resend in 1..=resend_budget(telemetry.follows_fast_retry()) {
         if !(matches!(action, RustPushAction::Continue) && telemetry.resend_pending()) {
+            break;
+        }
+        if pusher.mirror_carries(chunk_id) {
+            tracing::info!(
+                alias = %alias,
+                chunk_id,
+                "rtmp_push: the backup ingest carries the failed chunk at the same wire \
+                 timestamps: no re-send, the primary resumes with the next chunk on its \
+                 unchanged mapping (#467)"
+            );
             break;
         }
         tracing::info!(

@@ -2,6 +2,9 @@
 paths:
   - "crates/rs-delivery/src/backup_mirror.rs"
   - "crates/rs-delivery/src/backup_mirror_tests.rs"
+  - "crates/rs-delivery/src/backup_mirror_aligned_tests.rs"
+  - "crates/rs-delivery/src/endpoint_task_resend_tests.rs"
+  - "crates/rs-rtmp-push/tests/aligned_reconnect_loopback.rs"
   - "crates/rs-delivery/src/pushable.rs"
   - "crates/rs-delivery/src/endpoint_consumer_helpers.rs"
   - "crates/rs-delivery/src/endpoint_task.rs"
@@ -122,6 +125,26 @@ reject it; the second try follows the 3 s short retry). Never after `AvSkewExcee
 the whole chunk went out), `MalformedInput` or a stop. The flag rides the
 telemetry of the next connect (`RtmpPushTelemetry::after_failure`). The
 pusher's new mapping (base = last output + 1) keeps the wire monotonic.
+
+**#467: a mirrored endpoint skips the re-send while its backup is in step.**
+The two pushers of a YouTube endpoint must put every chunk id at the SAME wire
+ts (compare `first_ts` of both `chunk_push` lines). On 17.12.2026 the primary
+died 1.4 s into chunk 2834, the reconnect started a new mapping and the
+re-send went out 1.4 s later than the backup's copy. YouTube then lost 65 s of
+that channel's archive in ~11 s cuts. So:
+- `pusher_config(mirrored)` sets `keep_mapping_on_reconnect` on BOTH pushers of
+  a mirrored endpoint: a reconnect keeps base + origin (`on_fresh_session`,
+  `keeps_mapping`), and the first connect still opens at wire ts 1.
+- `push_chunk` asks `Pushable::mirror_carries(chunk_id)`. The tee answers
+  `backup_carries`: connected and last pushed id >= chunk - 1. Then there is
+  no re-send, and the primary resumes with the next chunk on its unchanged
+  mapping (forward on the wire, opens on a keyframe).
+- Otherwise the re-send stays (#368 no-hole). `TeePusher::repush_flv_bytes`
+  starts a new primary mapping first. That double fault still shifts the
+  primary against the backup.
+- A gap (#437) still rebases both pushers alike, because both see the same ids.
+- Tests: `rs-rtmp-push/tests/aligned_reconnect_loopback.rs` (twin vs broken
+  pusher on real xiu) and `backup_mirror_aligned_tests.rs`.
 
 ## 3. Fast first reconnect (`rs_rtmp_push::reconnect_delay_ms`)
 

@@ -160,6 +160,13 @@ fn near(ts: u32, median: u32) -> bool {
     ts.abs_diff(median) <= MAX_TAG_TS_JUMP_MS
 }
 
+/// #467: a fresh session keeps the shared wire mapping when the pusher has a
+/// twin ingest (`keep`) and already sent media on it; the very first connect
+/// always opens a mapping (base 1).
+fn keeps_mapping(keep: bool, last_output_ts_ms: u64) -> bool {
+    keep && last_output_ts_ms > 0
+}
+
 /// Origin for a new shared mapping pinned at index `from` (#367): the minimum
 /// input ts of the chunk's remaining media tags ON the local timeline. That
 /// keeps audio/video interleave (a tag slightly before the keyframe maps at
@@ -461,12 +468,32 @@ impl RtmpPusher {
     /// per-tag pacing burst buffered chunks until output catches wall, and the
     /// chunk-end rate cap (`chunk_pacing_sleep_ms`, CATCHUP_FACTOR_PCT) bounds
     /// that burst.
+    ///
+    /// #467: a pusher with a twin on the other YouTube ingest
+    /// (`keep_mapping_on_reconnect`) keeps its mapping instead, once it has
+    /// sent media: the next chunk then goes out at the wire timestamps the
+    /// twin gave it. A new mapping would shift this ingest against the twin
+    /// by however much of the dead chunk it had sent (17.12.2026: +1.4 s for
+    /// the rest of the event, 65 s missing from the YouTube archive). A
+    /// chunk-id gap and a re-send still start a new mapping explicitly.
     fn on_fresh_session(&mut self) {
         self.state.connected = true;
         self.state.avc_seq_header_sent = false;
         self.state.aac_seq_header_sent = false;
-        // Also clears last_*_xiu_ts: the new session starts fresh.
-        self.state.begin_new_mapping();
+        if keeps_mapping(
+            self.config.keep_mapping_on_reconnect,
+            self.state.last_output_ts_ms,
+        ) {
+            tracing::info!(
+                shared_base = self.state.base_ms,
+                last_output_ts_ms = self.state.last_output_ts_ms,
+                "rtmp_push: reconnect keeps the shared wire mapping, in step with the \
+                 twin ingest (#467)"
+            );
+        } else {
+            // Also clears last_*_xiu_ts: the new session starts fresh.
+            self.state.begin_new_mapping();
+        }
         // A new mapping is a new transform: never pair an old-mapping sample
         // of one track with a new-mapping sample of the other.
         self.av_guard.begin_new_transform();
@@ -479,7 +506,9 @@ impl RtmpPusher {
 
     /// #437: start a NEW shared wire mapping before the next chunk, because
     /// it does not continue the previous one (the consumer saw a chunk-id
-    /// gap: a live-edge skip ahead, a backup catch-up, an abandoned chunk).
+    /// gap: a live-edge skip ahead, a backup catch-up, an abandoned chunk;
+    /// or, #467, a mirrored primary re-sends a chunk whose start the dead
+    /// session already put on the wire).
     ///
     /// A skipped ~2 s chunk is a +2 s step in the source ts, far below
     /// `MAX_TAG_TS_JUMP_MS`, so `track_input_ts` would map it straight onto
@@ -495,7 +524,8 @@ impl RtmpPusher {
         self.skew.reset_tracks();
         tracing::info!(
             shared_base = self.state.base_ms,
-            "rtmp_push: chunk-id gap -- new shared wire mapping, no pacing pause (#437)"
+            "rtmp_push: new shared wire mapping before the next chunk (chunk-id gap #437, \
+             re-send #467), no pacing pause"
         );
     }
 
