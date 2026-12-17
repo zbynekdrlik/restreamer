@@ -189,6 +189,11 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
             "/delivery/endpoints/fast-delay",
             post(crate::delivery_fast_delay::delivery_set_fast_delay),
         )
+        // #469: the CI gate severs one ingest of its own event (LAN-only).
+        .route(
+            "/delivery/fault/sever-ingest",
+            post(crate::delivery_fault::delivery_sever_ingest),
+        )
         .route("/delivery/metrics", get(crate::metrics_handlers::list))
         // OBS WebSocket
         .route("/obs/status", get(handlers::obs_status))
@@ -250,6 +255,10 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
         .route(
             "/av-gate/session/{id}/clear-cleanup",
             post(crate::av_gate_handlers::clear),
+        )
+        .route(
+            "/av-gate/session/{id}/fault",
+            post(crate::delivery_fault::av_gate_session_fault),
         )
         .route("/av-gate/status", get(crate::av_gate_handlers::status))
         // Dashboard usage log (#457): every control use, and its summary.
