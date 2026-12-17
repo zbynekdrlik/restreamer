@@ -52,10 +52,11 @@ impl EndpointHandle {
             ep_cfg.is_fast,
             delivery_delay_ms,
         );
-        let stats: Stats = Arc::new(Mutex::new(initial_endpoint_stats(
-            start_chunk_id,
-            initial_mode,
-        )));
+        let stats: Stats = Arc::new(Mutex::new(EndpointStats {
+            // #469: the CI event's endpoints get severable ingests.
+            ingest_faults: crate::ingest_fault::faults_for(&ep_cfg),
+            ..initial_endpoint_stats(start_chunk_id, initial_mode)
+        }));
         let buffer_state = Arc::new(BufferState {
             start_kind,
             ..BufferState::with_source_end(disk_cache.source_end.clone())
@@ -194,6 +195,7 @@ impl EndpointHandle {
             start_chunk_id: None,
             pusher: Default::default(),
             youtube_backup_ingest: false,
+            fault_injection: false,
             rtmp_url: String::new(),
         };
         Self::stub_with_config_for_test(cfg, start_chunk_id)
@@ -207,10 +209,10 @@ impl EndpointHandle {
     pub fn stub_with_config_for_test(cfg: crate::api::EndpointConfig, start_chunk_id: i64) -> Self {
         let (stop_tx, _stop_rx) = watch::channel(false);
         let task = tokio::spawn(async {});
-        let stats = Arc::new(Mutex::new(crate::endpoint_stats::initial_endpoint_stats(
-            start_chunk_id,
-            "normal".to_string(),
-        )));
+        let stats = Arc::new(Mutex::new(EndpointStats {
+            ingest_faults: crate::ingest_fault::faults_for(&cfg),
+            ..crate::endpoint_stats::initial_endpoint_stats(start_chunk_id, "normal".to_string())
+        }));
         Self {
             task,
             stop_tx,

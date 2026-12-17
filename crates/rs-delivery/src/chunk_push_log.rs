@@ -15,15 +15,17 @@
 
 use rs_rtmp_push::WireSpan;
 
-/// Which ingest pushed the chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which ingest pushed the chunk (also the ingest a #469 fault request
+/// names: `"primary"` / `"backup"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Ingest {
     Primary,
     Backup,
 }
 
 impl Ingest {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Ingest::Primary => "primary",
             Ingest::Backup => "backup",

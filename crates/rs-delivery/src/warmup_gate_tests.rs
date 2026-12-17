@@ -101,6 +101,7 @@ fn cfg(alias: &str) -> EndpointConfig {
         start_chunk_id: None,
         pusher: PusherKind::Rust,
         youtube_backup_ingest: false,
+        fault_injection: false,
         rtmp_url: String::new(),
     }
 }

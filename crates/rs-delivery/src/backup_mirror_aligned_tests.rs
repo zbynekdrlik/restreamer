@@ -135,3 +135,61 @@ async fn only_the_pushers_of_a_mirrored_endpoint_keep_their_mapping_across_a_rec
         "only the reconnect mapping differs"
     );
 }
+
+/// #469: the one factory installs an endpoint's fault hooks on BOTH pushers,
+/// each on its own ingest's hook, and nothing on an endpoint without hooks.
+#[test]
+fn the_factory_hooks_each_ingest_of_a_ci_endpoint_and_nothing_else() {
+    let faults = crate::ingest_fault::IngestFaults::default();
+    let (primary, backup) = endpoint_pushers(&target(ServiceType::YtRtmp, true), Some(&faults));
+    let backup = backup.expect("a YouTube target has a backup pusher");
+    assert!(
+        primary
+            .fault_hook()
+            .is_some_and(|h| h.same_hook(faults.hook(Ingest::Primary)))
+    );
+    assert!(
+        backup
+            .fault_hook()
+            .is_some_and(|h| h.same_hook(faults.hook(Ingest::Backup)))
+    );
+    assert!(backup.keeps_mapping_on_reconnect());
+    assert!(primary.keeps_mapping_on_reconnect());
+
+    let (plain, plain_backup) = endpoint_pushers(&target(ServiceType::YtRtmp, true), None);
+    assert!(plain.fault_hook().is_none(), "no CI event: no hook");
+    assert!(plain_backup.expect("backup").fault_hook().is_none());
+
+    let (fb, fb_backup) = endpoint_pushers(&target(ServiceType::Facebook, true), Some(&faults));
+    assert!(fb_backup.is_none(), "Facebook has no backup ingest");
+    assert!(
+        fb.fault_hook()
+            .is_some_and(|h| h.same_hook(faults.hook(Ingest::Primary)))
+    );
+}
+
+/// #469: `build_endpoint_pusher` takes the hooks from the endpoint stats, so
+/// every pusher the endpoint builds (live, rescue, warmup) is severable.
+#[tokio::test]
+async fn the_built_pusher_uses_the_hooks_in_the_endpoint_stats() {
+    let faults = Arc::new(crate::ingest_fault::IngestFaults::default());
+    let stats: Stats = Arc::new(tokio::sync::Mutex::new(
+        crate::endpoint_stats::EndpointStats {
+            ingest_faults: Some(Arc::clone(&faults)),
+            ..Default::default()
+        },
+    ));
+    let hooked = build_endpoint_pusher(&target(ServiceType::YtRtmp, true), &stats).await;
+    assert!(
+        hooked
+            .primary
+            .fault_hook()
+            .is_some_and(|h| h.same_hook(faults.hook(Ingest::Primary)))
+    );
+
+    let plain_stats: Stats = Arc::new(tokio::sync::Mutex::new(
+        crate::endpoint_stats::EndpointStats::default(),
+    ));
+    let plain = build_endpoint_pusher(&target(ServiceType::YtRtmp, true), &plain_stats).await;
+    assert!(plain.primary.fault_hook().is_none());
+}

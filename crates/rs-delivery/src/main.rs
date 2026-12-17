@@ -11,6 +11,7 @@ use tracing_subscriber::prelude::*;
 
 mod api;
 mod api_fast_delay;
+mod api_fault;
 mod api_source;
 mod audit_ring;
 pub mod backup_mirror;
@@ -37,6 +38,7 @@ mod fast_delay;
 mod fast_delay_audit;
 mod fast_keepalive;
 mod ffmpeg_reason;
+pub(crate) mod ingest_fault;
 mod producer_lag;
 pub(crate) mod pushable;
 pub mod refill;
