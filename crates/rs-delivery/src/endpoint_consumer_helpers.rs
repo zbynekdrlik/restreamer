@@ -541,9 +541,8 @@ pub(super) async fn push_chunk(
             tracing::info!(
                 alias = %alias,
                 chunk_id,
-                "rtmp_push: the backup ingest carries the failed chunk at the same wire \
-                 timestamps: no re-send, the primary resumes with the next chunk on its \
-                 unchanged mapping (#467): alias={alias} chunk_id={chunk_id}"
+                "{}",
+                crate::chunk_push_log::backup_carries_line(alias, chunk_id)
             );
             break;
         }
@@ -552,8 +551,8 @@ pub(super) async fn push_chunk(
             chunk_id,
             bytes = data.len(),
             resend,
-            "rtmp_push: re-sending the failed chunk on the fresh session (#368): \
-             alias={alias} chunk_id={chunk_id}"
+            "{}",
+            crate::chunk_push_log::resend_line(alias, chunk_id)
         );
         action = handle_rust_push(
             pusher,

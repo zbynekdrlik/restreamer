@@ -69,6 +69,27 @@ pub(crate) fn session_connected_line(
     ))
 }
 
+/// #469: the log line of the #467 decision "the backup carries the failed
+/// chunk, no re-send". It carries `alias` and `chunk_id` in the message text,
+/// because the VPS log capture keeps only the message: the CI ingest fault
+/// gate (`scripts/ci/ingest_fault_gate.py`) parses it by its suffix.
+pub(crate) fn backup_carries_line(alias: &str, chunk_id: i64) -> String {
+    format!(
+        "rtmp_push: the backup ingest carries the failed chunk at the same wire timestamps: \
+         no re-send, the primary resumes with the next chunk on its unchanged mapping \
+         (#467): alias={alias} chunk_id={chunk_id}"
+    )
+}
+
+/// #469: the log line of the #368 re-send of a failed chunk on the fresh
+/// session (same `alias=.. chunk_id=..` suffix as [`backup_carries_line`]).
+pub(crate) fn resend_line(alias: &str, chunk_id: i64) -> String {
+    format!(
+        "rtmp_push: re-sending the failed chunk on the fresh session (#368): \
+         alias={alias} chunk_id={chunk_id}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,6 +149,23 @@ mod tests {
         assert_eq!(
             chunk_push_line("yt", Ingest::Primary, Some(3), None, 5, 7),
             None
+        );
+    }
+
+    /// #469: the CI ingest fault gate parses these two lines; its fixtures
+    /// (`tests/ci/test_ingest_fault_gate.py`) carry these exact strings.
+    #[test]
+    fn the_resend_decision_lines_end_with_alias_and_chunk_id() {
+        assert_eq!(
+            backup_carries_line("e2e rtmp", 2834),
+            "rtmp_push: the backup ingest carries the failed chunk at the same wire timestamps: \
+             no re-send, the primary resumes with the next chunk on its unchanged mapping \
+             (#467): alias=e2e rtmp chunk_id=2834"
+        );
+        assert_eq!(
+            resend_line("e2e rtmp", 2834),
+            "rtmp_push: re-sending the failed chunk on the fresh session (#368): \
+             alias=e2e rtmp chunk_id=2834"
         );
     }
 }
