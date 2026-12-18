@@ -323,3 +323,62 @@ fn the_timeline_ends_where_the_pacing_clock_reaches_the_last_output() {
     let fresh = RtmpPusher::new("rtmp://x:1935/a/b".into(), PusherConfig::default());
     assert_eq!(fresh.timeline_end_at(), None, "no timeline yet");
 }
+
+/// A mirrored pusher (twin-shared clock) whose first push started at `at`
+/// and sent nothing (its connect was refused), as `push_flv_bytes` leaves
+/// it.
+fn refused_at(clock: &SharedPacingClock, at: Instant) -> RtmpPusher {
+    let mut p = RtmpPusher::new(
+        "rtmp://x:1935/a/b".into(),
+        PusherConfig {
+            keep_mapping_on_reconnect: true,
+            ..PusherConfig::default()
+        },
+    );
+    p.share_pacing_clock(clock.clone());
+    p.attempt_started_at = Some(at);
+    p.unsent_from = 0;
+    p
+}
+
+/// The twins pace on the clock the FIRST of them anchored: a backup whose
+/// attempt came 7 s after the primary's has every chunk due when the
+/// primary has it, never 7 s later (third review of #467).
+#[test]
+fn twins_pace_on_the_clock_the_first_of_them_anchored() {
+    let clock = SharedPacingClock::default();
+    let t0 = Instant::now();
+    let chunk = chunker_chunk(0, 480);
+    let mut primary = refused_at(&clock, t0);
+    let mut backup = refused_at(&clock, t0 + std::time::Duration::from_secs(7));
+    assert!(primary.shares_pacing_clock_with(&backup));
+
+    primary.skip_unsent(&chunk);
+    backup.skip_unsent(&chunk);
+
+    assert_eq!(primary.state.pacing_anchor, Some(t0));
+    assert_eq!(
+        backup.state.pacing_anchor,
+        Some(t0),
+        "the later twin adopts the clock the first one anchored"
+    );
+    assert_eq!(backup.timeline_end_at(), primary.timeline_end_at());
+}
+
+/// Pushers on separate clocks (another endpoint, or no twin) keep their own.
+#[test]
+fn pushers_on_separate_clocks_keep_their_own_anchor() {
+    let t0 = Instant::now();
+    let t1 = t0 + std::time::Duration::from_secs(7);
+    let mut a = refused_at(&SharedPacingClock::default(), t0);
+    let mut b = refused_at(&SharedPacingClock::default(), t1);
+    assert!(!a.shares_pacing_clock_with(&b));
+    let alone = RtmpPusher::new("rtmp://x:1935/a/b".into(), PusherConfig::default());
+    assert!(!alone.shares_pacing_clock_with(&alone), "no clock to share");
+
+    a.skip_unsent(&chunker_chunk(0, 480));
+    b.skip_unsent(&chunker_chunk(0, 480));
+
+    assert_eq!(a.state.pacing_anchor, Some(t0));
+    assert_eq!(b.state.pacing_anchor, Some(t1));
+}

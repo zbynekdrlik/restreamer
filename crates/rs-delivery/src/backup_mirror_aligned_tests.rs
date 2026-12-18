@@ -216,10 +216,20 @@ fn the_factory_hooks_each_ingest_of_a_ci_endpoint_and_nothing_else() {
     );
     assert!(backup.keeps_mapping_on_reconnect());
     assert!(primary.keeps_mapping_on_reconnect());
+    assert!(
+        primary.shares_pacing_clock_with(&backup),
+        "#467: the twins pace on one clock"
+    );
 
     let (plain, plain_backup) = endpoint_pushers(&target(ServiceType::YtRtmp, true), None);
+    let plain_backup = plain_backup.expect("backup");
     assert!(plain.fault_hook().is_none(), "no CI event: no hook");
-    assert!(plain_backup.expect("backup").fault_hook().is_none());
+    assert!(plain_backup.fault_hook().is_none());
+    assert!(plain.shares_pacing_clock_with(&plain_backup));
+    assert!(
+        !plain.shares_pacing_clock_with(&primary),
+        "each endpoint build has its own clock"
+    );
 
     let (fb, fb_backup) = endpoint_pushers(&target(ServiceType::Facebook, true), Some(&faults));
     assert!(fb_backup.is_none(), "Facebook has no backup ingest");

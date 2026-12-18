@@ -30,6 +30,7 @@
 //! chunk up to a chunk before the primary starts it, so a skeleton can map
 //! ahead of the backup's pacing clock legitimately.
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -74,7 +75,31 @@ pub fn timeline_skeleton(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// #467: the ONE pacing clock of a mirrored endpoint's two pushers: the
+/// instant the first of them anchored its pacing. The twins map every chunk
+/// to the same wire ts, so they must also pace those ts on the same clock:
+/// each one anchored after its own connect, and a backup that connected
+/// later had every chunk due later by that much (after each queue drop it
+/// idled the difference; past ~6 s its queue overflowed for good, and it
+/// sent 2 s in every 10).
+#[derive(Clone, Debug, Default)]
+pub struct SharedPacingClock(Arc<OnceLock<Instant>>);
+
 impl RtmpPusher {
+    /// #467: pace on `clock`, shared with the twin ingest's pusher (the one
+    /// factory gives both pushers of a mirrored endpoint the same clock).
+    pub fn share_pacing_clock(&mut self, clock: SharedPacingClock) {
+        self.pacing_clock = Some(clock);
+    }
+
+    /// #467: whether this pusher and `other` pace on one shared clock.
+    pub fn shares_pacing_clock_with(&self, other: &RtmpPusher) -> bool {
+        match (&self.pacing_clock, &other.pacing_clock) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0),
+            _ => false,
+        }
+    }
+
     /// #467: map a chunk this pusher did NOT try to send (a backup that
     /// dropped it from its full queue; a [`timeline_skeleton`] is enough)
     /// onto its wire timeline, exactly as a push would, so the next chunk it

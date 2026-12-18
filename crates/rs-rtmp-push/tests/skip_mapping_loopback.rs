@@ -23,7 +23,9 @@ use common::*;
 mod av_flv;
 use av_flv::*;
 
-use rs_rtmp_push::{FaultHook, PushError, PusherConfig, RtmpPusher, WireSpan, timeline_skeleton};
+use rs_rtmp_push::{
+    FaultHook, PushError, PusherConfig, RtmpPusher, SharedPacingClock, WireSpan, timeline_skeleton,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -360,5 +362,39 @@ async fn a_pusher_cut_off_mid_chunk_starts_a_shared_new_mapping_from_the_twins_b
         got_d, twin_d,
         "after the cut, the shared new mapping must start from the base of the \
          twin that sent all of B"
+    );
+}
+
+/// A pusher of `clock` on its own recording server, handshaken.
+async fn on_clock(clock: &SharedPacingClock) -> (RtmpPusher, tokio::task::JoinHandle<()>) {
+    let (url, _recorded, server, sub_ready) = spawn_recording_xiu_server().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut pusher = RtmpPusher::new(url, twin_config());
+    pusher.share_pacing_clock(clock.clone());
+    handshake(&mut pusher, sub_ready).await;
+    (pusher, server)
+}
+
+/// The twins pace on ONE clock (third review of #467). Each pusher used to
+/// anchor its pacing after its own connect, so a backup that connected
+/// later had every wire ts it shares with the primary due later by that
+/// much: after each queue drop it idled the difference. A twin that
+/// connects 300 ms after the other now paces on the first one's clock: the
+/// same chunk at the same wire ts ends at the same instant on both.
+#[tokio::test]
+async fn a_twin_that_connects_later_paces_on_the_clock_of_the_first() {
+    let clock = SharedPacingClock::default();
+    let (mut first, _first_server) = on_clock(&clock).await;
+    push_within(&mut first, &chunker_chunk(A), "first: A").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (mut later, _later_server) = on_clock(&clock).await;
+    push_within(&mut later, &chunker_chunk(A), "later: A").await;
+
+    assert_eq!(later.last_wire_span(), first.last_wire_span());
+    assert!(first.timeline_end_at().is_some());
+    assert_eq!(
+        later.timeline_end_at(),
+        first.timeline_end_at(),
+        "the later twin has the chunk due when the first one has it"
     );
 }

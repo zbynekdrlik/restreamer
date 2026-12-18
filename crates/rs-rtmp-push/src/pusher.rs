@@ -52,6 +52,8 @@ pub struct RtmpPusher {
     /// #467: when the latest `push_flv_bytes` started. A `skip_unsent` on a
     /// pusher whose first connect failed opens its timeline there.
     attempt_started_at: Option<Instant>,
+    /// #467: the pacing clock shared with the twin ingest's pusher.
+    pacing_clock: Option<SharedPacingClock>,
 }
 
 /// Catch-up factor expressed as percent of real-time. 120 = at most 1.2×
@@ -221,6 +223,7 @@ impl RtmpPusher {
             fault: None,
             unsent_from: usize::MAX,
             attempt_started_at: None,
+            pacing_clock: None,
         }
     }
 
@@ -906,7 +909,7 @@ impl RtmpPusher {
 
 #[path = "pusher_skip.rs"]
 mod skip;
-pub use skip::timeline_skeleton;
+pub use skip::{SharedPacingClock, timeline_skeleton};
 
 #[cfg(test)]
 #[path = "pusher_tests.rs"]

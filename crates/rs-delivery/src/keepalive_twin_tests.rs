@@ -40,6 +40,8 @@ enum Ev {
     Push(Vec<u8>),
     /// `skip_unsent` with its payload.
     SkipUnsent(Vec<u8>),
+    /// `close`: the session is dropped (a reconnect follows).
+    Close,
 }
 
 /// A pusher whose every push takes `push_time` (a freeze longer than the
@@ -60,7 +62,9 @@ impl Pushable for Slow {
             self.results.remove(0)
         }
     }
-    async fn close(&mut self) {}
+    async fn close(&mut self) {
+        self.log.lock().unwrap().push(Ev::Close);
+    }
     fn reconnect_count(&self) -> u32 {
         0
     }
@@ -548,5 +552,41 @@ async fn a_mirrored_retry_follows_the_mapped_timeline_not_a_glitched_ts() {
     assert!(
         (2..=3).contains(&attempts),
         "one attempt per ~2 s of mapped timeline (at 0, 2 and 4 s), got {attempts}"
+    );
+}
+
+/// A freeze push that never ends (a session that died with no RST: the
+/// write blocks until the kernel gives up, ~15 min) must not hold a real
+/// chunk, and with it both ingests, beyond the consumer's write timeout:
+/// the push is dropped at `WRITE_TIMEOUT_SECS`, the session closed, the
+/// unsent rest mapped, and the held chunk goes on (third review of #467).
+#[tokio::test(start_paused = true)]
+async fn a_hung_mirrored_freeze_push_lets_the_held_chunk_go_at_the_write_timeout() {
+    let _wd = watchdog();
+    let log = Arc::new(StdMutex::new(Vec::new()));
+    let backup_log = Arc::new(StdMutex::new(Vec::new()));
+    let primary = Slow {
+        log: Arc::clone(&log),
+        push_time: Duration::from_secs(3_600),
+        results: Vec::new(),
+    };
+    let started = tokio::time::Instant::now();
+
+    let outcome = bridge(mirrored(primary, &backup_log), Duration::from_millis(500)).await;
+
+    assert!(matches!(outcome, KeepaliveOutcome::Chunk(c) if c.chunk_id == 4));
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(crate::endpoint_task::WRITE_TIMEOUT_SECS),
+        "the chunk goes on at the write timeout"
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            Ev::Push(FREEZE.to_vec()),
+            Ev::SkipUnsent(FREEZE.to_vec()),
+            Ev::Close
+        ],
+        "the hung push maps its unsent rest and its session is closed"
     );
 }
