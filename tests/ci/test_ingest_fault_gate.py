@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """#469: scripts/ci/ingest_fault_gate.py, the ingest fault gate of the sustained YT gate.
 
-The log fixtures are built from the EXACT line formats rs-delivery writes (each one
-is copied from the Rust test that pins it, named next to it) and served newest
+The log fixtures are built from the EXACT line formats rs-delivery writes: the
+golden file tests/ci/fixtures/vps_log_lines.json holds one line of each kind, the
+rs-delivery tests assert their builders produce it, and `golden_cases` below asserts
+these fixture builders and the gate's regexes agree with it. Logs are served newest
 first, as the VPS `/api/logs` does. The audit fixtures have the host
 `/api/v1/audit` shape. Every case runs the real CLI (exit code + stdout JSON) and
 checks the reason it gives. Stdlib only, no network. Exit 0 when every case passes.
@@ -18,6 +20,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci" / "ingest_fault_gate.py"
+GOLDEN = ROOT / "tests" / "ci" / "fixtures" / "vps_log_lines.json"
 
 sys.path.insert(0, str(SCRIPT.parent))
 sys.dont_write_bytecode = True
@@ -36,22 +39,20 @@ def check(name: str, cond: bool, detail: object = "") -> None:
 # --- the rs-delivery line formats ----------------------------------------------
 
 def push(ingest: str, cid: int, first_ts: int, alias: str = ALIAS) -> tuple[str, str]:
-    """chunk_push_log.rs `chunk_push_line`, pinned by
-    `a_primary_chunk_line_carries_id_wire_span_and_wall_times`."""
+    """chunk_push_log.rs `chunk_push_line` (golden: `chunk_push`)."""
     return ("chunk_push", f"chunk_push alias={alias} ingest={ingest} chunk_id={cid} "
             f"first_ts={first_ts} last_ts={first_ts + 1980} start_unix_ms=1793139500000 "
             f"end_unix_ms=1793139500990")
 
 
-def fault(ingest: str, last: int, alias: str = ALIAS) -> tuple[str, str]:
-    """ingest_fault.rs `fault_injected_line`, pinned by ingest_fault_tests.rs."""
+def fault(ingest: str, last: int | str, alias: str = ALIAS) -> tuple[str, str]:
+    """ingest_fault.rs `fault_injected_line` (golden: `fault_injected`)."""
     return ("rs_delivery::api_fault", f"fault_injected alias={alias} ingest={ingest} "
             f"last_pushed_chunk_id={last} unix_ms=1793139512345 (#469)")
 
 
 def carries(cid: int, alias: str = ALIAS) -> tuple[str, str]:
-    """chunk_push_log.rs `backup_carries_line`, pinned by
-    `the_resend_decision_lines_end_with_alias_and_chunk_id`."""
+    """chunk_push_log.rs `backup_carries_line` (golden: `backup_carries`)."""
     return ("rs_delivery::endpoint_consumer_helpers",
             "rtmp_push: the backup ingest carries the failed chunk at the same wire timestamps: "
             "no re-send, the primary resumes with the next chunk on its unchanged mapping "
@@ -59,7 +60,7 @@ def carries(cid: int, alias: str = ALIAS) -> tuple[str, str]:
 
 
 def resend(cid: int, alias: str = ALIAS) -> tuple[str, str]:
-    """chunk_push_log.rs `resend_line`, same Rust test."""
+    """chunk_push_log.rs `resend_line` (golden: `resend`)."""
     return ("rs_delivery::endpoint_consumer_helpers",
             f"rtmp_push: re-sending the failed chunk on the fresh session (#368): "
             f"alias={alias} chunk_id={cid}")
@@ -82,13 +83,14 @@ def both(cids, shift: int = 0, backup_shift: int = 0) -> list[tuple[str, str]]:
 
 def good_log() -> list[tuple[str, str]]:
     """Chronological: steady 1..8, primary sever mid-9 (backup carries 9), steady
-    10..16, backup sever mid-17 (the backup re-sends 17 on its kept mapping),
-    steady 18..24. An unrelated endpoint dies and re-sends meanwhile."""
+    10..16, backup sever mid-17 (the mirror drops its failed 17 and resumes with
+    18 on its kept mapping), steady 18..24. An unrelated endpoint dies and
+    re-sends meanwhile."""
     lines = both(range(1, 9))
     lines += [push("backup", 9, ts(9)), fault("primary", 8), carries(9)]
     lines += [resend(40, alias="e2e fast"), push("primary", 40, 999, alias="e2e fast")]
     lines += both(range(10, 17))
-    lines += [fault("backup", 16), push("primary", 17, ts(17)), push("backup", 17, ts(17))]
+    lines += [fault("backup", 16), push("primary", 17, ts(17))]
     lines += both(range(18, 25))
     return lines
 
@@ -142,15 +144,38 @@ def log_cases(tmp: Path) -> None:
           and "re-sent chunk(s) [9]" in err, (code, err))
 
     code, _, err = run_log(tmp, [resend(3)] + good_log())
-    check("log: a re-send BEFORE the severs is not the injected one -> pass", code == 0, (code, err))
+    check("log: a re-send of a chunk older than the sever is not the injected one -> pass",
+          code == 0, (code, err))
+
+    lines = good_log()
+    i = lines.index(fault("primary", 8))
+    code, _, err = run_log(tmp, lines[:i] + [resend(9)] + lines[i:])
+    check("log: a re-send of the severed chunk logged just BEFORE the fault line -> fail",
+          code == 1 and "re-sent chunk(s) [9]" in err, (code, err))
 
     code, _, err = run_log(tmp, [x for x in good_log() if x != carries(9)])
     check("log: no carries line after the primary sever -> fail", code == 1
           and "the backup ingest carries the failed chunk" in err, (code, err))
 
-    code, _, err = run_log(tmp, [carries(9)] + [x for x in good_log() if x != carries(9)])
-    check("log: a carries line only BEFORE the primary sever -> fail", code == 1
-          and "the #467 decision never ran" in err, (code, err))
+    raced = [x for x in good_log() if x != carries(9)]
+    i = raced.index(fault("primary", 8))
+    code, out, err = run_log(tmp, raced[:i] + [carries(9)] + raced[i:])
+    check("log: the carries line logged a moment BEFORE the fault line (race) -> pass",
+          code == 0 and out["carried_after_primary"] == [9], (code, out, err))
+
+    code, _, err = run_log(tmp, [carries(5)] + [x for x in good_log() if x != carries(9)])
+    check("log: only an older chunk was carried (a real death before the sever) -> fail",
+          code == 1 and "the #467 decision never ran" in err, (code, err))
+
+    nolast = [fault("primary", "-") if x == fault("primary", 8) else x for x in good_log()]
+    code, _, err = run_log(tmp, nolast)
+    check("log: no last pushed id: the carries line after the fault line counts -> pass",
+          code == 0, (code, err))
+    nolast = [x for x in nolast if x != carries(9)]
+    i = nolast.index(fault("primary", "-"))
+    code, _, err = run_log(tmp, nolast[:i] + [carries(9)] + nolast[i:])
+    check("log: no last pushed id: a carries line before the fault line does not count -> fail",
+          code == 1 and "the #467 decision never ran" in err, (code, err))
 
     code, _, err = run_log(tmp, [x for x in good_log() if x != fault("backup", 16)])
     check("log: no backup fault line -> fail", code == 1
@@ -174,8 +199,8 @@ def log_cases(tmp: Path) -> None:
     check("log: the log ends right after the backup sever -> fail", code == 1
           and "after the backup sever" in err and out["common_after_backup"] < 5, (code, err, out))
 
-    code, _, err = run_log(tmp, good_log(), "--min-common", "9")
-    check("log: --min-common is honoured", code == 1 and "need >= 9" in err, (code, err))
+    code, _, err = run_log(tmp, good_log(), "--min-common", "8")
+    check("log: --min-common is honoured", code == 1 and "need >= 8" in err, (code, err))
 
     lines = good_log()
     j = lines.index(fault("primary", 8)) + 1
@@ -207,6 +232,53 @@ def log_cases(tmp: Path) -> None:
     check("log: unreadable log -> exit 2", code == 2 and "unreadable input" in err, (code, err))
     code, _, err = run(tmp, "log", "--alias", ALIAS, log={"rows": []})
     check("log: wrong shape -> exit 2", code == 2, (code, err))
+
+
+def run_align(tmp: Path, lines, *extra: str):
+    return run(tmp, "align", "--alias", ALIAS, *extra, log=as_api(lines))
+
+
+def align_cases(tmp: Path) -> None:
+    code, out, err = run_align(tmp, good_log())
+    check("align: the whole log aligned -> pass", code == 0 and out["misaligned"] == 0
+          and out["common_ids"] == 22, (code, out, err))
+    code, _, err = run_align(tmp, both(range(30, 40)))
+    check("align: no fault lines needed (evicted by the end of the window) -> pass",
+          code == 0, (code, err))
+    code, _, err = run_align(tmp, both(range(30, 40)) + both(range(40, 45), shift=1400))
+    check("align: the twins drifted apart later in the window -> fail", code == 1
+          and "chunk 40:" in err, (code, err))
+    code, _, err = run_align(tmp, [push("primary", c, ts(c)) for c in range(30, 40)])
+    check("align: nothing pushed on both ingests -> fail", code == 1
+          and "nothing to compare" in err, (code, err))
+    code, _, err = run_align(tmp, both(range(30, 34)), "--min-common", "4")
+    check("align: --min-common is honoured", code == 0, (code, err))
+
+
+def golden_cases() -> None:
+    g = json.loads(GOLDEN.read_text())
+    cp, fi = g["chunk_push"], g["fault_injected"]
+    check("golden: the chunk_push fixture is the Rust line",
+          push(cp["ingest"], cp["chunk_id"], cp["first_ts"], cp["alias"])[1] == cp["line"]
+          and cp["last_ts"] == cp["first_ts"] + 1980, cp)
+    m = gate.CHUNK_PUSH.match(cp["line"])
+    check("golden: the gate parses the chunk_push line", m is not None
+          and (m["alias"], m["ingest"], m["id"], m["first"])
+          == (cp["alias"], cp["ingest"], str(cp["chunk_id"]), str(cp["first_ts"])), cp)
+    check("golden: the fault_injected fixture is the Rust line",
+          fault(fi["ingest"], fi["last_pushed_chunk_id"], fi["alias"])[1] == fi["line"], fi)
+    m = gate.FAULT.match(fi["line"])
+    check("golden: the gate parses the fault_injected line", m is not None
+          and (m["alias"], m["ingest"], m["id"])
+          == (fi["alias"], fi["ingest"], str(fi["last_pushed_chunk_id"])), fi)
+    for key, builder, regex in (("backup_carries", carries, gate.CARRIES),
+                                ("resend", resend, gate.RESEND)):
+        line = g[key]
+        check(f"golden: the {key} fixture is the Rust line",
+              builder(line["chunk_id"], line["alias"])[1] == line["line"], line)
+        m = regex.match(line["line"])
+        check(f"golden: the gate parses the {key} line", m is not None
+              and (m["alias"], m["id"]) == (line["alias"], str(line["chunk_id"])), line)
 
 
 # --- deaths ---------------------------------------------------------------------
@@ -246,20 +318,25 @@ def deaths_cases(tmp: Path) -> None:
     faults = [fault_row("primary", 0), fault_row("backup", 60)]
     real = [pdeath(-300), pdeath(-120), pdeath(1.2, "e2e fast")]
     code, out, err = run_deaths(tmp, faults, real + [pdeath(1.5)], [bdeath(60.4)])
-    check("deaths: each sever matched its death -> pass, one excused", code == 0
-          and out == {"excused": {ALIAS: 1}}, (code, out, err))
+    check("deaths: each sever matched its death -> pass, one excused, net counts", code == 0
+          and out == {"excused": {ALIAS: 1}, "net": {ALIAS: 2, "e2e fast": 1}}, (code, out, err))
+
+    code, out, err = run_deaths(tmp, faults, [pdeath(1.5), dict(pdeath(9), endpoint=None)],
+                                [bdeath(60.4)])
+    check("deaths: a death row without an endpoint counts as <unknown>", code == 0
+          and out["net"] == {ALIAS: 0, "<unknown>": 1}, (code, out, err))
 
     code, _, err = run_deaths(tmp, faults, real + [pdeath(31)], [bdeath(60.4)])
     check("deaths: the primary death outside the 30 s window -> fail", code == 1
           and "wrote no endpoint_rtmp_push_died row within 30 s" in err, (code, err))
 
     code, out, err = run_deaths(tmp, faults, [pdeath(31)], [bdeath(60.4)], "--window-s", "40")
-    check("deaths: --window-s is honoured", code == 0 and out == {"excused": {ALIAS: 1}},
+    check("deaths: --window-s is honoured", code == 0 and out["excused"] == {ALIAS: 1},
           (code, out, err))
 
     code, out, err = run_deaths(tmp, faults, [pdeath(-3)], [bdeath(60.4)])
     check("deaths: a death logged 3 s before the fault row (race) matches", code == 0
-          and out == {"excused": {ALIAS: 1}}, (code, out, err))
+          and out["excused"] == {ALIAS: 1}, (code, out, err))
 
     code, _, err = run_deaths(tmp, faults, [pdeath(-6)], [bdeath(60.4)])
     check("deaths: a death 6 s before the sever is a real one -> fail", code == 1, (code, err))
@@ -287,7 +364,7 @@ def deaths_cases(tmp: Path) -> None:
 
     code, out, err = run_deaths(tmp, two, [pdeath(1), pdeath(6)], [bdeath(60.4)])
     check("deaths: two primary faults excuse two deaths", code == 0
-          and out == {"excused": {ALIAS: 2}}, (code, out, err))
+          and out == {"excused": {ALIAS: 2}, "net": {ALIAS: 0}}, (code, out, err))
 
     bad = [dict(fault_row("primary", 0), detail={}), fault_row("backup", 60)]
     code, _, err = run_deaths(tmp, bad + [fault_row("primary", 1)], [pdeath(1.5)], [bdeath(60.4)])
@@ -300,7 +377,7 @@ def deaths_cases(tmp: Path) -> None:
                          deaths={"rows": [dict(pdeath(0), ts="2026-12-18T01:30:01Z")]},
                          backup_deaths={"rows": [bdeath(60.5)]})
     check("deaths: `items` shape, naive / 9-digit / no-fraction timestamps", code == 0
-          and out == {"excused": {ALIAS: 1}}, (code, out, err))
+          and out["excused"] == {ALIAS: 1}, (code, out, err))
 
     code, _, err = run_deaths(tmp, faults, [pdeath(1), row("rescue_activated", 2)], [bdeath(60.4)])
     check("deaths: a row of another action in the answer -> exit 2", code == 2
@@ -317,7 +394,9 @@ def deaths_cases(tmp: Path) -> None:
 def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
+        golden_cases()
         log_cases(tmp)
+        align_cases(tmp)
         deaths_cases(tmp)
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall ingest fault gate cases pass")
     return 1 if FAILS else 0

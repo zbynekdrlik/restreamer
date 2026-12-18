@@ -13,15 +13,21 @@ This script judges what the VPS did with it.
             #467 twin mapping survived both reconnects);
           - after each sever, at least --min-common chunk ids went out on both
             ingests (the check saw the ingests reconnect, not an empty window);
-          - after the primary sever the backup carried the failed chunk (the
-            #467 decision line), and no "re-sending the failed chunk" line
-            names the endpoint.
+          - the backup carried the primary's failed chunk (the #467 decision
+            line) and no "re-sending the failed chunk" line names the
+            endpoint, both for chunk ids AFTER the one the primary had last
+            pushed when it was severed (the fault line's
+            `last_pushed_chunk_id`): the push task can log its decision a
+            moment before the handler logs the sever.
+  align   The same log at the end of the window: every chunk id pushed on
+          both ingests still has the same first_ts (no fault lines needed, so
+          an evicted sever line cannot fail it).
   deaths  The host audit rows: each primary `fault_injected` row EXCUSES the
           one `endpoint_rtmp_push_died` row of its endpoint that it caused,
           and each backup one must match an `endpoint_backup_push_died` row
-          (proof the sever killed the session). Prints the excused count per
-          endpoint as JSON, so the death-rate gate subtracts exactly those and
-          stays strict for every real death.
+          (proof the sever killed the session). Prints the excused and the NET
+          death count per endpoint as JSON: the death-rate gate reads the net
+          counts, so it stays strict for every real death.
 
 Exit 0 = pass, 1 = the gate failed (reasons on stderr), 2 = unreadable input.
 Stdlib only. Tested by tests/ci/test_ingest_fault_gate.py.
@@ -72,6 +78,7 @@ class LogFacts:
     """What the VPS log says about one endpoint, in log order."""
 
     faults: dict[str, int] = field(default_factory=dict)  # ingest -> line index
+    last_pushed: dict[str, int | None] = field(default_factory=dict)  # ingest -> chunk id
     duplicate_faults: list[str] = field(default_factory=list)
     # (ingest, chunk id) -> [(line index, first_ts)]
     pushes: dict[tuple[str, int], list[tuple[int, int]]] = field(default_factory=dict)
@@ -120,6 +127,7 @@ def collect(messages: list[tuple[str, str]], alias: str) -> LogFacts:
                     facts.duplicate_faults.append(m["ingest"])
                 else:
                     facts.faults[m["ingest"]] = i
+                    facts.last_pushed[m["ingest"]] = None if m["id"] == "-" else int(m["id"])
             continue
         m = CARRIES.match(msg)
         if m:
@@ -160,6 +168,30 @@ def common_after(facts: LogFacts, index: int) -> int:
     return len(after["primary"] & after["backup"])
 
 
+def after_sever(lines: list[tuple[int, int]], at: int, last: int | None) -> list[int]:
+    """The chunk ids of `lines` (index, id) that belong to the time after a sever:
+    ids past the one the ingest had last pushed (wherever the line sits: the push
+    task may log before the sever handler does), or, without that id, the lines
+    after the fault line."""
+    if last is None:
+        return [cid for i, cid in lines if i > at]
+    return [cid for _, cid in lines if cid > last]
+
+
+def judge_align(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], dict]:
+    bad = misaligned(facts)
+    common = len({c for (g, c) in facts.pushes if g == "primary"}
+                 & {c for (g, c) in facts.pushes if g == "backup"})
+    fails = []
+    if bad:
+        fails.append(f"{len(bad)} chunk id(s) went out at different wire timestamps on the "
+                     f"two ingests (#467 twin mapping broken): " + "; ".join(bad[:5]))
+    if common < min_common:
+        fails.append(f"only {common} chunk id(s) of '{alias}' went out on both ingests "
+                     f"(need >= {min_common}): nothing to compare")
+    return fails, {"alias": alias, "misaligned": len(bad), "common_ids": common}
+
+
 def judge_log(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], dict]:
     fails: list[str] = []
     for ingest in INGESTS:
@@ -169,13 +201,9 @@ def judge_log(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], 
     for ingest in facts.duplicate_faults:
         fails.append(f"more than one `fault_injected` line for the {ingest} ingest: "
                      "the gate severs each ingest exactly once")
-    bad = misaligned(facts)
-    if bad:
-        fails.append(f"{len(bad)} chunk id(s) went out at different wire timestamps on the "
-                     f"two ingests (#467 twin mapping broken): " + "; ".join(bad[:5]))
-    summary: dict = {"alias": alias, "misaligned": len(bad),
-                     "common_ids": len({c for (g, c) in facts.pushes if g == "primary"}
-                                       & {c for (g, c) in facts.pushes if g == "backup"})}
+    # The whole log's alignment; the per-sever minimum is checked below.
+    align_fails, summary = judge_align(facts, alias, 0)
+    fails += align_fails
     if len(facts.faults) < 2:  # nothing after a sever can be placed
         return fails, summary
     primary_at, backup_at = facts.faults["primary"], facts.faults["backup"]
@@ -191,8 +219,9 @@ def judge_log(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], 
         if n < min_common:
             fails.append(f"only {n} chunk id(s) went out on both ingests after the {ingest} sever "
                          f"(need >= {min_common}): the ingests did not come back")
-    carried = [cid for i, cid in facts.carries if i > primary_at]
-    resent = [cid for i, cid in facts.resends if i > primary_at]
+    last = facts.last_pushed["primary"]
+    carried = after_sever(facts.carries, primary_at, last)
+    resent = after_sever(facts.resends, primary_at, last)
     summary["carried_after_primary"] = carried
     summary["resent_after_primary"] = resent
     if not carried:
@@ -285,7 +314,13 @@ def judge_deaths(faults: list[Row], primary_deaths: list[Row], backup_deaths: li
     for f in unmatched:
         fails.append(f"the backup sever of '{f.endpoint}' at {f.ts.isoformat()} wrote no "
                      f"endpoint_backup_push_died row within {int(window.total_seconds())} s")
-    return fails, {"excused": excused}
+    net: dict[str, int] = {}
+    for d in primary_deaths:
+        key = d.endpoint or "<unknown>"
+        net[key] = net.get(key, 0) + 1
+    for endpoint, n in excused.items():
+        net[endpoint] -= n
+    return fails, {"excused": excused, "net": net}
 
 
 def report(fails: list[str], summary: dict) -> int:
@@ -302,6 +337,10 @@ def main(argv: list[str] | None = None) -> int:
     lg.add_argument("--log", required=True, help="the VPS /api/logs JSON")
     lg.add_argument("--alias", required=True, help="the severed endpoint")
     lg.add_argument("--min-common", type=int, default=5)
+    al = sub.add_parser("align", help="re-check the twin alignment at the end of the window")
+    al.add_argument("--log", required=True, help="the VPS /api/logs JSON")
+    al.add_argument("--alias", required=True, help="the severed endpoint")
+    al.add_argument("--min-common", type=int, default=5)
     de = sub.add_parser("deaths", help="match the injected deaths, print the excused counts")
     de.add_argument("--faults", required=True, help="host audit JSON, action fault_injected")
     de.add_argument("--deaths", required=True, help="host audit JSON, endpoint_rtmp_push_died")
@@ -310,9 +349,10 @@ def main(argv: list[str] | None = None) -> int:
     de.add_argument("--window-s", type=int, default=30)
     args = ap.parse_args(argv)
     try:
-        if args.cmd == "log":
+        if args.cmd in ("log", "align"):
             facts = collect(log_messages(read_json(args.log)), args.alias)
-            return report(*judge_log(facts, args.alias, args.min_common))
+            judge = judge_log if args.cmd == "log" else judge_align
+            return report(*judge(facts, args.alias, args.min_common))
         faults = audit_rows(read_json(args.faults), "fault_injected")
         primary = audit_rows(read_json(args.deaths), "endpoint_rtmp_push_died")
         backup = audit_rows(read_json(args.backup_deaths), "endpoint_backup_push_died")

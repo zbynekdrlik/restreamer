@@ -20,6 +20,9 @@ paths:
   - "crates/rs-api/src/delivery_fault.rs"
   - "scripts/ci/ingest_fault_gate.py"
   - "tests/ci/test_ingest_fault_gate.py"
+  - "scripts/ci/ingest-fault.ps1"
+  - "tests/ci/test_ingest_fault_ps.py"
+  - "tests/ci/fixtures/vps_log_lines.json"
 ---
 
 # YouTube push-death survival: backup ingest, re-send, fast reconnect (#368)
@@ -222,25 +225,45 @@ does, and a #467-class regression turns it red.
 - **Nothing pages.** `fault_injected` / `fault_injection_requested` are
   unclassified in the outage notifier, and a CI `E2E-*` event never pages
   anyway (`an_injected_ingest_death_never_pages`).
-- **The gate (ci.yml "GATE: Sustained YT health ...").** Sample 6 severs the
-  primary of `e2e rtmp`, sample 8 (60 s later) its backup, both first in the
-  sample so a tolerated YT blip's `continue` never skips them. Sample 11 fetches
-  the VPS `/api/logs?limit=20000` and runs `scripts/ci/ingest_fault_gate.py log`:
-  both `fault_injected` lines (primary first), every chunk id pushed on both
-  ingests at the SAME `first_ts` (the whole log, not only the fault window),
-  >= 5 ids on both ingests after each sever, a "the backup ingest carries the
-  failed chunk" line after the primary sever and no "re-sending the failed
-  chunk" line for the endpoint after it. An eviction gap after a sever fails
-  the check (the window is incomplete).
+- **The gate (ci.yml "GATE: Sustained YT health ...").** It dot-sources
+  `scripts/ci/ingest-fault.ps1` (three functions; every decision is in the
+  Python script, the pwsh only moves HTTP answers into files and checks exit
+  codes; tested in real pwsh against a mock host + VPS by
+  `tests/ci/test_ingest_fault_ps.py`). Sample 6 severs the primary of
+  `e2e rtmp`, sample 8 (60 s later) its backup, both first in the sample so a
+  tolerated YT blip's `continue` never skips them. A 409 `no_live_session`
+  (the ingest is between two sessions) gets ONE retry 5 s later; any other
+  refusal fails at once. Sample 11 fetches the VPS `/api/logs?limit=20000` and
+  runs `ingest_fault_gate.py log`: both `fault_injected` lines (primary
+  first), every chunk id pushed on both ingests at the SAME `first_ts` (the
+  whole log, not only the fault window), >= 5 ids on both ingests after each
+  sever, a "the backup ingest carries the failed chunk" line and no
+  "re-sending the failed chunk" line for the endpoint. An eviction gap after a
+  sever fails the check (the window is incomplete). After the loop,
+  `ingest_fault_gate.py align` re-checks the alignment over the log of the
+  whole window (no fault lines needed).
+- **"After the sever" is keyed on chunk ids, not line order.** The push task
+  logs its carries / re-send decision and the sever handler logs
+  `fault_injected`, two tasks: the decision can land a moment BEFORE the
+  fault line. So the carries line must name a chunk id greater than the
+  fault line's `last_pushed_chunk_id`, and a re-send of such an id fails
+  wherever it sits. Only a fault line without an id (`-`) falls back to the
+  line order.
 - **The death gate stays strict.** `ingest_fault_gate.py deaths` pairs each
   primary `fault_injected` row with ONE `endpoint_rtmp_push_died` row of its
-  endpoint within [-5 s, +30 s] and prints the excused count; the step
-  subtracts exactly that. A sever with no death row, or a backup sever with no
-  `endpoint_backup_push_died` row, fails: it proves the injection happened.
-  Every other death still counts against the 50 / 15 min limit.
-- **The decision lines are parsed.** `chunk_push_log::backup_carries_line` /
-  `resend_line` end with `alias=<a> chunk_id=<id>` (the VPS log capture keeps
-  the message only). Change their text and the gate's regexes + fixtures
-  (`tests/ci/test_ingest_fault_gate.py`, run in obs-scripts-test) together;
-  the fixtures copy the strings the Rust tests pin.
+  endpoint within [-5 s, +30 s] and prints the excused AND the net death
+  count per endpoint; the step gates on the net counts (`Get-NetPushDeaths`),
+  with no arithmetic of its own. A sever with no death row, or a backup sever
+  with no `endpoint_backup_push_died` row, fails: it proves the injection
+  happened. Every other death still counts against the 50 / 15 min limit.
+- **The parsed lines have ONE golden copy:**
+  `tests/ci/fixtures/vps_log_lines.json` (a `chunk_push`, a
+  `fault_injected`, a carries and a re-send line). rs-delivery's tests
+  (`the_ci_gate_golden_lines_are_what_the_vps_writes`,
+  `the_ci_gate_golden_fault_line_is_what_the_vps_writes`) assert the builders
+  produce exactly those strings, and `test_ingest_fault_gate.py` asserts its
+  fixture builders and the gate's regexes agree with them. Change a format in
+  Rust, the golden file and the gate together. The decision lines end with
+  `alias=<a> chunk_id=<id>`, because the VPS log capture keeps the message
+  only.
 - The VPS `/api/logs` answers NEWEST first; the script reverses it.
