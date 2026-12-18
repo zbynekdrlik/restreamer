@@ -38,6 +38,9 @@ pub struct RtmpPusher {
     /// #449: the address of a session connected since the last
     /// `take_connected_peer` call.
     connected_peer: Option<std::net::SocketAddr>,
+    /// #469: every session this pusher connects registers its socket here
+    /// (the CI event only), so a fault-injection request can sever it.
+    fault: Option<crate::FaultHook>,
 }
 
 /// Catch-up factor expressed as percent of real-time. 120 = at most 1.2×
@@ -160,6 +163,13 @@ fn near(ts: u32, median: u32) -> bool {
     ts.abs_diff(median) <= MAX_TAG_TS_JUMP_MS
 }
 
+/// #467: a fresh session keeps the shared wire mapping when the pusher has a
+/// twin ingest (`keep`) and already sent media on it; the very first connect
+/// always opens a mapping (base 1).
+fn keeps_mapping(keep: bool, last_output_ts_ms: u64) -> bool {
+    keep && last_output_ts_ms > 0
+}
+
 /// Origin for a new shared mapping pinned at index `from` (#367): the minimum
 /// input ts of the chunk's remaining media tags ON the local timeline. That
 /// keeps audio/video interleave (a tag slightly before the keyframe maps at
@@ -188,7 +198,25 @@ impl RtmpPusher {
             attempt_wire_span: None,
             peer_addr: None,
             connected_peer: None,
+            fault: None,
         }
+    }
+
+    /// #469: register every later session of this pusher on `hook`
+    /// (fault injection, the CI event only).
+    pub fn set_fault_hook(&mut self, hook: crate::FaultHook) {
+        self.fault = Some(hook);
+    }
+
+    /// #469: the fault hook this pusher's sessions register on, if any.
+    pub fn fault_hook(&self) -> Option<&crate::FaultHook> {
+        self.fault.as_ref()
+    }
+
+    /// #467: this pusher keeps its wire mapping across a reconnect
+    /// (`PusherConfig::keep_mapping_on_reconnect`).
+    pub fn keeps_mapping_on_reconnect(&self) -> bool {
+        self.config.keep_mapping_on_reconnect
     }
 
     /// #424: first/last outgoing media ts of the last successful
@@ -402,7 +430,17 @@ impl RtmpPusher {
             None => robust_pin(tags, i).unwrap_or(tag.timestamp_ms),
         };
         if is_seq_header {
-            return self.state.wire_ts_unpinned(tag.timestamp_ms, pin);
+            // #469: the chunker writes the codec headers at FLV ts 0, and a
+            // fresh session sends them again. They ride at the wire ts of the
+            // chunk's first media tag: on a new mapping that is its base, as
+            // before; on a mapping kept across a reconnect (#467) it is where
+            // the twin ingest has the chunk, not the mapping's base (ts 1, a
+            // new session that starts minutes before its first frame).
+            let at = tags[i..]
+                .iter()
+                .find(|t| is_media(t))
+                .map_or(tag.timestamp_ms, |t| t.timestamp_ms);
+            return self.state.wire_ts_unpinned(at, pin);
         }
         let ts = self.state.wire_ts(tag.timestamp_ms, pin);
         let (input, wire) = (i64::from(tag.timestamp_ms), i64::from(ts as u32));
@@ -455,12 +493,32 @@ impl RtmpPusher {
     /// per-tag pacing burst buffered chunks until output catches wall, and the
     /// chunk-end rate cap (`chunk_pacing_sleep_ms`, CATCHUP_FACTOR_PCT) bounds
     /// that burst.
+    ///
+    /// #467: a pusher with a twin on the other YouTube ingest
+    /// (`keep_mapping_on_reconnect`) keeps its mapping instead, once it has
+    /// sent media: the next chunk then goes out at the wire timestamps the
+    /// twin gave it. A new mapping would shift this ingest against the twin
+    /// by however much of the dead chunk it had sent (17.12.2026: +1.4 s for
+    /// the rest of the event, 65 s missing from the YouTube archive). A
+    /// chunk-id gap and a re-send still start a new mapping explicitly.
     fn on_fresh_session(&mut self) {
         self.state.connected = true;
         self.state.avc_seq_header_sent = false;
         self.state.aac_seq_header_sent = false;
-        // Also clears last_*_xiu_ts: the new session starts fresh.
-        self.state.begin_new_mapping();
+        if keeps_mapping(
+            self.config.keep_mapping_on_reconnect,
+            self.state.last_output_ts_ms,
+        ) {
+            tracing::info!(
+                shared_base = self.state.base_ms,
+                last_output_ts_ms = self.state.last_output_ts_ms,
+                "rtmp_push: reconnect keeps the shared wire mapping, in step with the \
+                 twin ingest (#467)"
+            );
+        } else {
+            // Also clears last_*_xiu_ts: the new session starts fresh.
+            self.state.begin_new_mapping();
+        }
         // A new mapping is a new transform: never pair an old-mapping sample
         // of one track with a new-mapping sample of the other.
         self.av_guard.begin_new_transform();
@@ -473,7 +531,9 @@ impl RtmpPusher {
 
     /// #437: start a NEW shared wire mapping before the next chunk, because
     /// it does not continue the previous one (the consumer saw a chunk-id
-    /// gap: a live-edge skip ahead, a backup catch-up, an abandoned chunk).
+    /// gap: a live-edge skip ahead, a backup catch-up, an abandoned chunk;
+    /// or, #467, a mirrored primary re-sends a chunk whose start the dead
+    /// session already put on the wire).
     ///
     /// A skipped ~2 s chunk is a +2 s step in the source ts, far below
     /// `MAX_TAG_TS_JUMP_MS`, so `track_input_ts` would map it straight onto
@@ -489,7 +549,8 @@ impl RtmpPusher {
         self.skew.reset_tracks();
         tracing::info!(
             shared_base = self.state.base_ms,
-            "rtmp_push: chunk-id gap -- new shared wire mapping, no pacing pause (#437)"
+            "rtmp_push: new shared wire mapping before the next chunk (chunk-id gap #437, \
+             re-send #467), no pacing pause"
         );
     }
 
@@ -556,8 +617,13 @@ impl RtmpPusher {
         if self.session.is_none() {
             let is_reconnect = self.state.last_output_ts_ms > 0;
             self.peer_addr = None;
-            let connect_result =
-                Session::connect(&self.url, self.config.timeout_ms, &mut self.peer_addr).await;
+            let connect_result = Session::connect(
+                &self.url,
+                self.config.timeout_ms,
+                &mut self.peer_addr,
+                self.fault.as_ref(),
+            )
+            .await;
             if is_reconnect {
                 self.state.reconnect_count = self.state.reconnect_count.saturating_add(1);
             }

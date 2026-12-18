@@ -84,6 +84,10 @@ impl S3Backend for crate::s3_fetch::S3Fetcher {
     }
 }
 
+/// A capped kick was refused: the cap of running fetches is reached (#459).
+#[derive(Debug)]
+struct NoRoom;
+
 pub struct DownloadService {
     backend: Arc<dyn S3Backend>,
     registry: Arc<ChunkRegistry>,
@@ -180,17 +184,73 @@ impl DownloadService {
     /// Fetch a chunk if not already cached / in flight. Returns when
     /// the chunk reaches a terminal registry state (Available or NotFound).
     pub async fn request_chunk(self: &Arc<Self>, chunk_id: i64) {
+        let Some(notify) = self.kick_chunk(chunk_id).await else {
+            return;
+        };
+
+        // Race-safe registration: build Notified, enable, re-check, then await.
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_current_fetch(chunk_id, &notify).await {
+            // Already done before we registered.
+            return;
+        }
+        notified.await;
+    }
+
+    /// Whether `notify` still belongs to the running fetch of `chunk_id`.
+    /// Not just "some fetch of it runs": if ours ended before the waiter
+    /// registered and a prefetch walk started a NEW fetch (#459 re-kicks
+    /// missing chunks on every read), our Notify has already fired and a
+    /// wait on it would sleep until the stall timeout.
+    async fn is_current_fetch(&self, chunk_id: i64, notify: &Arc<tokio::sync::Notify>) -> bool {
+        self.in_flight
+            .lock()
+            .await
+            .get(&chunk_id)
+            .is_some_and(|n| Arc::ptr_eq(n, notify))
+    }
+
+    /// Start the fetch of a chunk that is not on disk and return at once.
+    /// Deduplicated like `request_chunk`: a chunk already in flight gets no
+    /// second GET. Returns the in-flight `Notify` to wait on, or `None` when
+    /// the chunk is already on disk.
+    pub async fn kick_chunk(self: &Arc<Self>, chunk_id: i64) -> Option<Arc<tokio::sync::Notify>> {
+        match self.kick(chunk_id, usize::MAX).await {
+            Ok(notify) => notify,
+            // No cap: fewer than usize::MAX fetches always run.
+            Err(NoRoom) => unreachable!("an uncapped kick never refuses"),
+        }
+    }
+
+    /// The prefetch walk's kick (#459): like `kick_chunk`, but it starts no
+    /// NEW fetch while `max_in_flight` fetches already run event-wide, so
+    /// prefetch never fills the GET permits an output's own fetch needs.
+    /// Returns `false` when it refused for that reason. Check and insert
+    /// happen under one lock, so concurrent walks cannot overshoot the cap.
+    pub async fn kick_chunk_if_room(self: &Arc<Self>, chunk_id: i64, max_in_flight: usize) -> bool {
+        self.kick(chunk_id, max_in_flight).await.is_ok()
+    }
+
+    async fn kick(
+        self: &Arc<Self>,
+        chunk_id: i64,
+        max_in_flight: usize,
+    ) -> Result<Option<Arc<tokio::sync::Notify>>, NoRoom> {
         // Skip if already on disk.
         if self.registry.exists(chunk_id) {
-            return;
+            return Ok(None);
         }
 
         // Dedup: if another request for this chunk is already in flight,
-        // wait on its Notify. Otherwise spawn the fetch task.
+        // hand out its Notify. Otherwise spawn the fetch task.
         let notify = {
             let mut g = self.in_flight.lock().await;
             if let Some(n) = g.get(&chunk_id) {
                 Arc::clone(n)
+            } else if g.len() >= max_in_flight {
+                return Err(NoRoom);
             } else {
                 let n = Arc::new(tokio::sync::Notify::new());
                 g.insert(chunk_id, Arc::clone(&n));
@@ -216,16 +276,7 @@ impl DownloadService {
                 n
             }
         };
-
-        // Race-safe registration: build Notified, enable, re-check, then await.
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if !self.in_flight.lock().await.contains_key(&chunk_id) {
-            // Already done before we registered.
-            return;
-        }
-        notified.await;
+        Ok(Some(notify))
     }
 
     async fn fetch_with_retry(self: &Arc<Self>, chunk_id: i64) {
@@ -436,6 +487,15 @@ mod tests {
         }
     }
 
+    /// `wait_for_chunk` with a liveness bound: a fetch that never starts
+    /// (a cargo-mutants mutant of `kick_chunk`) fails the test instead of
+    /// hanging it into a TIMEOUT.
+    async fn bounded_wait(registry: &Arc<ChunkRegistry>, chunk_id: i64) -> ChunkAvailability {
+        tokio::time::timeout(Duration::from_secs(10), registry.wait_for_chunk(chunk_id))
+            .await
+            .unwrap_or_else(|_| panic!("chunk {chunk_id} reached no terminal state"))
+    }
+
     #[tokio::test(start_paused = true)]
     async fn bounded_attempts_mark_failed_and_wake_waiters() {
         // #284: a persistently-erroring backend must NOT wedge
@@ -482,6 +542,65 @@ mod tests {
             matches!(registry.peek(7), Some(ChunkAvailability::Available { .. })),
             "recovered backend must yield Available on the re-request"
         );
+    }
+
+    /// Every GET waits until the test opens the gate, then answers 404, so
+    /// the test decides when a fetch is in flight and when it ends.
+    struct GatedBackend {
+        gate: tokio::sync::Semaphore,
+    }
+
+    #[async_trait::async_trait]
+    impl S3Backend for GatedBackend {
+        async fn fetch(&self, _chunk_id: i64) -> Result<Option<FetchedChunk>, String> {
+            self.gate.acquire().await.expect("gate open").forget();
+            Ok(None)
+        }
+    }
+
+    /// Review of #459: a waiter holds the Notify of ONE fetch. Once that
+    /// fetch ended (404) and a prefetch walk re-kicked the chunk, the NEW
+    /// fetch must not count as the waiter's own, or the waiter sleeps on an
+    /// already-fired Notify until the stall timeout.
+    #[tokio::test]
+    async fn a_waiter_only_waits_on_the_fetch_it_joined() {
+        let backend = Arc::new(GatedBackend {
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = ChunkRegistry::new();
+        let svc = DownloadService::new(
+            backend.clone(),
+            registry.clone(),
+            tmp.path().to_path_buf(),
+            "evt".into(),
+            10_000,
+            8,
+            None,
+        );
+        let first = svc.kick_chunk(7).await.expect("fetch A starts");
+        assert!(svc.is_current_fetch(7, &first).await, "A is running");
+
+        backend.gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while svc.is_current_fetch(7, &first).await {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fetch A ends");
+        assert_eq!(registry.peek(7), Some(ChunkAvailability::NotFound));
+
+        let second = svc.kick_chunk(7).await.expect("the re-kick starts fetch B");
+        assert!(svc.is_current_fetch(7, &second).await, "B is running");
+        assert!(
+            !svc.is_current_fetch(7, &first).await,
+            "a waiter holding A's fired Notify must not wait on B"
+        );
+        backend.gate.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), svc.request_chunk(7))
+            .await
+            .expect("a waiter joining B returns when B ends");
     }
 
     #[tokio::test]
@@ -551,7 +670,7 @@ mod tests {
             None,
         );
         svc.request_chunk(404).await;
-        let state = registry.wait_for_chunk(404).await;
+        let state = bounded_wait(&registry, 404).await;
         assert!(matches!(state, ChunkAvailability::NotFound));
         let path = tmp.path().join("evt").join("404.bin");
         assert!(!path.exists());
@@ -591,7 +710,7 @@ mod tests {
             None,
         );
         svc.request_chunk(99).await;
-        let state = registry.wait_for_chunk(99).await;
+        let state = bounded_wait(&registry, 99).await;
         assert!(matches!(state, ChunkAvailability::Available { .. }));
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
     }
@@ -661,7 +780,7 @@ mod tests {
             result.is_ok(),
             "request_chunk hung after backend panic; catch_unwind missing"
         );
-        let state = registry.wait_for_chunk(7).await;
+        let state = bounded_wait(&registry, 7).await;
         assert!(matches!(state, ChunkAvailability::NotFound));
     }
 

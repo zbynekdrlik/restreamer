@@ -71,6 +71,11 @@ pub struct EndpointStats {
     /// Shared with the mirror, read by `/api/status` as `backup_ingest`.
     #[serde(skip)]
     pub backup_ingest: Option<Arc<crate::backup_mirror::BackupMirrorState>>,
+    /// #469: the fault hooks of this endpoint's ingests (the host's CI event
+    /// only, `None` otherwise). The pusher factory installs them, the
+    /// `/api/fault/sever_ingest` handler severs through them.
+    #[serde(skip)]
+    pub ingest_faults: Option<Arc<crate::ingest_fault::IngestFaults>>,
     /// #437: live-edge skips ahead of this endpoint's producer (content it
     /// jumped over to stay near live). 0 in a clean steady state; read by
     /// `/api/status` as `skips_ahead`.
@@ -132,6 +137,7 @@ impl Default for EndpointStats {
             last_lifecycle_worst_stage: None,
             last_push_ok_unix_ms: None,
             backup_ingest: None,
+            ingest_faults: None,
             skips_ahead: SkipsAhead::default(),
         }
     }

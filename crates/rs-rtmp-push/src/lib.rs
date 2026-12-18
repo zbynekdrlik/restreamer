@@ -10,6 +10,7 @@
 
 mod av_invariant;
 mod error;
+mod fault;
 mod flv;
 mod pusher;
 mod session;
@@ -26,6 +27,7 @@ pub use error::{
     FAST_RECONNECT_MIN_HEALTHY_MS, PushError, SHORT_RETRY_AFTER_FAST_MS, backoff_floor_ms,
     is_exponential, map_read_err, may_lose_chunk, reconnect_delay_ms,
 };
+pub use fault::{FaultHook, FaultRegistration, SeverError};
 pub use pusher::RtmpPusher;
 pub use session::{DrainOutcome, FINISH_MAX_WAIT, FinishReport};
 pub use skew::{GuardMode, MAX_AV_SKEW_MS, SKEW_DEBOUNCE_CHUNKS, SkewDecision, SkewTracker};

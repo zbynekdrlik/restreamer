@@ -144,6 +144,7 @@ fn session_over(wire: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>, poisoned: bool
         signals: Arc::default(),
         send_queue: SendQueue::unmeasured(),
         stream_name: "key".to_string(),
+        _fault: None,
     }
 }
 

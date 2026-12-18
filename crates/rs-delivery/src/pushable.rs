@@ -82,6 +82,13 @@ pub(crate) trait Pushable {
     /// gap): start a new wire mapping so the content jump is a clean cut,
     /// never a wire-ts jump that pacing sleeps out. A mock ignores it.
     fn begin_new_mapping(&mut self) {}
+    /// #467: a mirror (the YouTube backup ingest) carries chunk `chunk_id` at
+    /// the same wire timestamps, so a primary whose push of it failed resumes
+    /// with the NEXT chunk on its unchanged mapping instead of re-sending it
+    /// on a new one. `false` without a mirror.
+    fn mirror_carries(&self, _chunk_id: i64) -> bool {
+        false
+    }
 }
 
 impl Pushable for RtmpPusher {

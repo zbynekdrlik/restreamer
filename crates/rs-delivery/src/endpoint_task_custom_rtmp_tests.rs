@@ -73,6 +73,7 @@ fn custom_cfg(rtmp_url: &str) -> EndpointConfig {
         start_chunk_id: None,
         pusher: PusherKind::Ffmpeg,
         youtube_backup_ingest: true,
+        fault_injection: false,
         rtmp_url: rtmp_url.to_string(),
     }
 }

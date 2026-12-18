@@ -289,8 +289,14 @@ impl S3FetchAuditLimiter {
 /// Bucket a free-text S3 fetch error into a small set of stable classes
 /// for the audit row's rate-limiter key + dashboard categorization.
 /// Mirrors the pattern in `crates/rs-endpoint/src/uploader.rs::classify_upload_error`.
+///
+/// #459: everything from the ` [peer ` note on is an address (`s3_fetch.rs`
+/// `peer_note` / `no_peer_note`), never the cause, so it is not classified:
+/// an IPv6 group `503` must not turn a timeout into a 503. The chunk ids the
+/// texts carry (`on chunk 1503`, `(chunk 504)`) are not status codes either.
 pub fn classify_s3_fetch_error(msg: &str) -> &'static str {
-    let m = msg.to_ascii_lowercase();
+    let cause = msg.split(" [peer ").next().unwrap_or(msg);
+    let m = without_chunk_ids(cause).to_ascii_lowercase();
     if m.contains("504") || m.contains("gateway timeout") {
         "504"
     } else if m.contains("503") || m.contains("service unavailable") {
@@ -302,6 +308,26 @@ pub fn classify_s3_fetch_error(msg: &str) -> &'static str {
     } else {
         "other"
     }
+}
+
+/// `msg` with the digits of every `chunk <id>` replaced by `#` (#459 review).
+fn without_chunk_ids(msg: &str) -> String {
+    const MARK: &str = "chunk ";
+    // One pass over the pieces between the marks: no hand-advanced cursor,
+    // so no mutant of the arithmetic can loop forever (a `find` + `split_at`
+    // loop hung as a TIMEOUT in the PR mutation gate, run 50181566896).
+    let mut pieces = msg.split(MARK);
+    let mut out = String::with_capacity(msg.len());
+    out.push_str(pieces.next().unwrap_or_default());
+    for piece in pieces {
+        out.push_str(MARK);
+        let id_len = piece.len() - piece.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if id_len > 0 {
+            out.push('#');
+        }
+        out.push_str(&piece[id_len..]);
+    }
+    out
 }
 
 /// Audit row emitted when the Rust RTMP pusher disconnects. Uses its OWN
@@ -502,6 +528,61 @@ mod tests {
     fn classify_s3_timeout() {
         assert_eq!(classify_s3_fetch_error("operation timed out"), "timeout");
         assert_eq!(classify_s3_fetch_error("connect TIMEOUT"), "timeout");
+    }
+
+    /// Review of #459: the error texts name the chunk (`on chunk 1503`,
+    /// `(chunk 504)`). A chunk id is not a status code.
+    #[test]
+    fn classify_s3_ignores_the_chunk_id() {
+        assert_eq!(
+            classify_s3_fetch_error(
+                "disk_cache bounded attempts exhausted on chunk 1503: S3 fetch error: \
+                 reqwest: error sending request: operation timed out"
+            ),
+            "timeout"
+        );
+        assert_eq!(
+            classify_s3_fetch_error(
+                "S3 fetch error: reqwest: error decoding response body: \
+                 connection reset (chunk 504)"
+            ),
+            "conn"
+        );
+        assert_eq!(
+            classify_s3_fetch_error("disk_cache stall on chunk 2504: status 503"),
+            "503"
+        );
+    }
+
+    #[test]
+    fn without_chunk_ids_masks_only_the_id_after_chunk() {
+        assert_eq!(
+            without_chunk_ids("on chunk 1503: status 503 (chunk 504)"),
+            "on chunk #: status 503 (chunk #)"
+        );
+        assert_eq!(without_chunk_ids("chunk size 503"), "chunk size 503");
+        assert_eq!(without_chunk_ids("no id here"), "no id here");
+    }
+
+    /// #459: the `[peer ...]` note an S3 error carries names an address. An
+    /// IPv6 group such as `503` or `504` in it must not re-bucket the cause.
+    #[test]
+    fn classify_s3_ignores_the_peer_note() {
+        assert_eq!(
+            classify_s3_fetch_error(
+                "reqwest: error sending request: operation timed out \
+                 [peer none: connect failed; dns 2a01:503::1 ipv6]"
+            ),
+            "timeout"
+        );
+        assert_eq!(
+            classify_s3_fetch_error("reqwest: connection reset [peer [2a01:504:b001::1]:443 ipv6]"),
+            "conn"
+        );
+        assert_eq!(
+            classify_s3_fetch_error("status 503 [peer 88.198.120.64:443 ipv4]"),
+            "503"
+        );
     }
 
     #[test]

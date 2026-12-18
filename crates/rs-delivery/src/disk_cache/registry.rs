@@ -174,6 +174,17 @@ impl ChunkRegistry {
         }
     }
 
+    /// The highest chunk id known to be on S3: the highest slot that is
+    /// `Available` (#459: a 404 below it is a hole, not the live edge).
+    /// `None` when no chunk is available yet, or the lock is contended.
+    pub fn max_available(&self) -> Option<i64> {
+        let g = self.inner.try_lock().ok()?;
+        g.iter()
+            .rev()
+            .find(|(_, s)| matches!(s.state, ChunkAvailability::Available { .. }))
+            .map(|(id, _)| *id)
+    }
+
     /// Non-blocking snapshot of the chunk's current state. Returns None
     /// if the registry has no record of this chunk_id yet, or if the
     /// internal lock is contended (matches `exists`'s try_lock pattern).
@@ -191,6 +202,24 @@ impl ChunkRegistry {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn max_available_is_the_highest_available_slot() {
+        let r = ChunkRegistry::new();
+        assert_eq!(r.max_available(), None, "nothing available yet");
+        r.mark_available(5, 1);
+        r.mark_available(9, 1);
+        r.mark_not_found(12);
+        r.mark_in_flight(11);
+        r.mark_failed(10, "x".into());
+        assert_eq!(
+            r.max_available(),
+            Some(9),
+            "404 / running / failed slots above it do not count"
+        );
+        r.mark_evicted(9);
+        assert_eq!(r.max_available(), Some(5));
+    }
 
     #[tokio::test]
     async fn wait_for_chunk_returns_immediately_when_already_available() {

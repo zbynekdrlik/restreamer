@@ -30,6 +30,8 @@ struct ResendMock {
     calls: Vec<Call>,
     pushes: u32,
     hang_on_call: Option<u32>,
+    /// #467: what `mirror_carries` answers (a YouTube backup in step).
+    carries: bool,
 }
 
 impl ResendMock {
@@ -80,6 +82,10 @@ impl Pushable for ResendMock {
 
     fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
         Vec::new()
+    }
+
+    fn mirror_carries(&self, _chunk_id: i64) -> bool {
+        self.carries
     }
 }
 
@@ -179,6 +185,39 @@ async fn a_chunk_whose_push_failed_is_pushed_again_on_the_fresh_session() {
     let s = c.stats.lock().await;
     assert_eq!(s.chunks_processed, 1, "the re-send delivered the chunk");
     assert_eq!(s.current_chunk_id, 41);
+}
+
+/// #467: the backup ingest carries the chunk the primary died on, at the same
+/// wire timestamps. The primary resumes with the NEXT chunk on its unchanged
+/// mapping: a re-send needs a new mapping past what the dead session already
+/// sent, and that shifts the primary against the backup for the rest of the
+/// event (17.12.2026: +1.4 s, 65 s missing from the YouTube archive).
+#[tokio::test(start_paused = true)]
+async fn a_chunk_the_backup_carries_is_not_re_sent() {
+    let _wd = watchdog();
+    let mut pusher = ResendMock::with_results(vec![Err(broken_pipe()), Ok(())]);
+    pusher.carries = true;
+    let mut c = Consumer::new();
+
+    let first = c.push(&mut pusher, b"chunk-41", 41).await;
+    let second = c.push(&mut pusher, b"chunk-42", 42).await;
+
+    assert!(matches!(first, RustPushAction::Continue));
+    assert!(matches!(second, RustPushAction::Continue));
+    assert_eq!(
+        pusher.calls,
+        vec![
+            Call::Push(b"chunk-41".to_vec()),
+            Call::Close,
+            Call::Push(b"chunk-42".to_vec()),
+        ],
+        "the backup carries chunk 41: no re-send, chunk 42 is a plain first \
+         push on the fresh session"
+    );
+    assert!(
+        !c.tel.resend_pending(),
+        "nothing is left pending for a later chunk"
+    );
 }
 
 #[tokio::test(start_paused = true)]

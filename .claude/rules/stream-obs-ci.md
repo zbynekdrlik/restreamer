@@ -78,7 +78,7 @@ may only START and STOP OBS streaming. CI never kills, relaunches, schedules, re
     the job's OWN lease (same run_id/run_url and `GITHUB_JOB`), or Start and Republish would wait
     on themselves. test-integrity's rig-lease step checks Acquire < Start, Release > Stop as an
     always() step, and the secret. Tested by `tests/ci/test_rig_lease_hold.py` (14 scenarios).
-    The OBS-streaming jobs run on the stream box (`[self-hosted, windows, stream-lan]`), never on
+    The OBS-streaming jobs run on the stream box (`[self-hosted, linux, stream-lan]` since #417), never on
     dev1.
   - **AssertNotStreaming**: read-only. It fails when OBS streams, and only warns when OBS is
     unreachable.
@@ -111,8 +111,8 @@ may only START and STOP OBS streaming. CI never kills, relaunches, schedules, re
 - **No inline websocket client in any workflow.** `ClientWebSocket`, `ws://` and `requestType`
   are allowed only in `scripts/ci/obs-ws.ps1`. The StartStream request is allowed only in
   obs-stream.ps1 `Start-OurStream`, and StopStream only in `Stop-OurStream`.
-- **`tests/ci/test_obs_stream.py`** (ci.yml job `obs-scripts-test`, windows-latest = PowerShell
-  5.1, part of the Rust CI Gate) runs every action against a stdlib mock obs-websocket, a mock
+- **`tests/ci/test_obs_stream.py`** (ci.yml job `obs-scripts-test`, ubuntu-latest = pwsh 7, what
+  the stream boxes run since #417, part of the Rust CI Gate) runs every action against a stdlib mock obs-websocket, a mock
   lease, a mock program-audio sampler (#379) and a fake `obs64` process, in 53 scenarios. It asserts:
   - the exit codes and the marker sequence;
   - that only allowlisted requests were sent (the list is read from the guard);
@@ -159,7 +159,7 @@ may only START and STOP OBS streaming. CI never kills, relaunches, schedules, re
   `$script:ObsSocket`.
 - **Execute new OBS script code against the mock, never on the box.** Run
   `tests/ci/test_obs_stream.py` locally with a portable pwsh (dev1/dev2 have none installed),
-  and in CI under PowerShell 5.1 on windows-latest. A parse check on the box is optional.
+  and in CI under pwsh 7 on ubuntu-latest. A parse check on the box is optional.
   A worktree lane's hooks refuse a bare `pwsh` command; run it through the Python harness
   (`OBS_TEST_PWSH=~/.local/pwsh74/pwsh python3 tests/ci/...`).
 
@@ -288,8 +288,7 @@ UNKNOWN or refuses: CI fails closed there. restreamer reads ONLY that verdict.
       - the refusal comes before any request;
       - the list equals the streaming jobs' `EVENT_NAME`s;
       - no other `scripts/ci` file uses these calls.
-  - The obs-scripts-test job's timeout is 20 min: the guard suite takes ~4 min on pwsh,
-    and PowerShell 5.1 is slower.
+  - The obs-scripts-test job's timeout is 20 min: the guard suite takes ~4 min on pwsh.
   - A dead watchdog fails the assert, and so does a hung one: a heartbeat older than
     3 x poll + 20 s.
 - **The stop-stream API carve-out.** The #374 guard allows it ONCE, in
@@ -338,8 +337,8 @@ UNKNOWN or refuses: CI fails closed there. restreamer reads ONLY that verdict.
     other loop that must keep beating needs the same pattern.
   - On stream.lan, `dev1` resolves through LLMNR (link-local first, TTL 10 s), about 2 s per
     lookup.
-  - To prove a guard scenario RED on PS 5.1, copy `tests/ci/` + `scripts/ci/` to stream.lan
-    and run them there with `C:\Python311\python.exe`. pwsh 7 on Linux uses HttpClient and
-    would not reproduce the PS 5.1 behavior.
+  - The PS 5.1 notes above date from the Windows stream box. Since #417 both stream boxes
+    run pwsh 7 on Ubuntu, so the mock tests under dev1's portable pwsh reproduce what CI
+    runs; prove a scenario RED there.
   - `tests/ci/test_program_audio_guard.py "<name part>"` runs only the matching scenarios.
     Use it to prove a scenario RED on an older guard.

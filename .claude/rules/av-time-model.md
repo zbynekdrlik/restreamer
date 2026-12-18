@@ -118,7 +118,11 @@ baseline-relative, so none of them saw it.
   both tracks (`PusherState::wire_ts`, used in `map_media_tag`). The origin is
   per MAPPING, never per chunk; a per-chunk rebase is the #103 click.
   - A new mapping (connect / re-anchor / a chunk-id gap, #437) sets base =
-    max(last outputs) + 1. The consumer (`TeePusher`, and the backup mirror
+    max(last outputs) + 1. Exception (#467): a pusher with a twin ingest
+    (`PusherConfig::keep_mapping_on_reconnect`, both pushers of a YouTube
+    endpoint with a backup) keeps its mapping across a RECONNECT, so the
+    primary and the backup keep putting each chunk at the same wire ts. See
+    `youtube-backup-ingest.md`. The consumer (`TeePusher`, and the backup mirror
     for its own pusher) calls `RtmpPusher::begin_new_mapping` before a live
     chunk whose id is not the previous live id + 1 (`ChunkContinuity`): a
     skipped 2 s chunk is a +2 s source step below the 30 s re-anchor bound,

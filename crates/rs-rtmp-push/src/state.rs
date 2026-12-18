@@ -154,11 +154,23 @@ pub struct PusherConfig {
     /// Per-call socket-write timeout in ms. Default 30_000 (matches today's
     /// `crates/rs-delivery/src/endpoint_task.rs::WRITE_TIMEOUT_SECS`).
     pub timeout_ms: u64,
+    /// #467: a reconnect keeps the shared wire mapping (base + origin)
+    /// instead of starting a new one at `max(last outputs) + 1`. Set for the
+    /// two pushers of a YouTube endpoint with a backup ingest: both map the
+    /// same chunk to the same wire timestamps, and a reconnect of either one
+    /// must not shift that by the part of a chunk it sent before it died
+    /// (17.12.2026: +1.4 s on the primary for the rest of the event, YouTube
+    /// lost 65 s of that channel's archive). Default `false`: a pusher
+    /// without a twin (Facebook) keeps the old reconnect mapping.
+    pub keep_mapping_on_reconnect: bool,
 }
 
 impl Default for PusherConfig {
     fn default() -> Self {
-        Self { timeout_ms: 30_000 }
+        Self {
+            timeout_ms: 30_000,
+            keep_mapping_on_reconnect: false,
+        }
     }
 }
 
