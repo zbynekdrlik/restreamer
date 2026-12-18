@@ -1,5 +1,5 @@
-//! #467: the keepalive freeze keeps the primary and the YouTube backup
-//! ingest on one timeline.
+//! #467: the keepalive freeze and the rescue clip keep the primary and the
+//! YouTube backup ingest on one timeline.
 //!
 //! The tee offers the backup every payload the primary STARTS. Before #467
 //! the escalation tick (every second once its deadline passed, a trickling
@@ -8,6 +8,12 @@
 //! freeze push runs to its end across the ticks, and a push a real chunk or
 //! an error cuts maps its unsent rest (`skip_unsent`), as the backup sent
 //! all of it.
+//!
+//! On a mirrored endpoint a real chunk lets the freeze run out (the backup
+//! carries all of it, so the chunk resumes at the same wire ts on both, with
+//! no pacing pause), and a failed freeze or rescue segment is retried no
+//! faster than real time: every attempt maps the whole payload on both
+//! ingests.
 //!
 //! Virtual time only (`start_paused`).
 
@@ -21,6 +27,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 
 use super::super::consumer_helpers::Pushable;
 use super::super::{KeepaliveOutcome, keepalive_until_chunk};
+use crate::backup_mirror::{BackupMirror, TeePusher};
 use crate::buffer_state::BufferState;
 use crate::endpoint_stats::{EndpointStats, Stats};
 use crate::endpoint_task::PrefetchedChunk;
@@ -89,14 +96,26 @@ const FREEZE: [u8; 3] = [7, 7, 7];
 /// Run the bridge of a trickling producer (never escalates; the deadline
 /// passes after 1 s, then the tick fires every second) with `pusher`, and
 /// hand it a real chunk after `chunk_after`.
-async fn bridge(pusher: Slow, chunk_after: Duration) -> KeepaliveOutcome {
+async fn bridge<P: Pushable + Send + 'static>(
+    pusher: P,
+    chunk_after: Duration,
+) -> KeepaliveOutcome {
+    bridge_with(pusher, FREEZE.to_vec(), chunk_after).await
+}
+
+/// `bridge` with `freeze` as the last delivered chunk.
+async fn bridge_with<P: Pushable + Send + 'static>(
+    pusher: P,
+    freeze: Vec<u8>,
+    chunk_after: Duration,
+) -> KeepaliveOutcome {
     let mut pusher = pusher;
     let (tx, mut rx) = mpsc::channel::<PrefetchedChunk>(4);
     let (_stop_tx, mut stop_rx) = watch::channel(false);
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
     let bs = Arc::new(BufferState::new());
     bs.producer_active.store(true, Ordering::Relaxed);
-    let last: Option<Arc<Vec<u8>>> = Some(Arc::new(FREEZE.to_vec()));
+    let last: Option<Arc<Vec<u8>>> = Some(Arc::new(freeze));
     let task = tokio::spawn(async move {
         keepalive_until_chunk(
             &mut pusher,
@@ -214,5 +233,168 @@ async fn a_freeze_push_that_ended_leaves_nothing_unsent_to_map() {
         (pushes, skips),
         (3, 1),
         "only the push the chunk cut maps an unsent rest"
+    );
+}
+
+/// A tee over `primary` whose backup ingest is a pusher that logs every
+/// payload it is offered into `backup_log` and sends it at once.
+fn mirrored(primary: Slow, backup_log: &Arc<StdMutex<Vec<Ev>>>) -> TeePusher<Slow> {
+    let backup = Slow {
+        log: Arc::clone(backup_log),
+        push_time: Duration::ZERO,
+        results: Vec::new(),
+    };
+    TeePusher::new(
+        primary,
+        Some(BackupMirror::spawn(backup, "ep".to_string(), None)),
+    )
+}
+
+/// A freeze payload whose media spans `span_ms`: an FLV with an audio tag
+/// at 0 and one at `span_ms`.
+fn freeze_of(span_ms: u32) -> Vec<u8> {
+    let mut out = vec![b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9, 0, 0, 0, 0];
+    for ts in [0, span_ms] {
+        let body = [0xAF, 0x01, 0x21, 0x10];
+        out.extend_from_slice(&[0x08, 0, 0, body.len() as u8]);
+        out.extend_from_slice(&ts.to_be_bytes()[1..]);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&(11 + body.len() as u32).to_be_bytes());
+    }
+    out
+}
+
+/// A pusher whose every connect is refused (a dead or rejecting ingest).
+fn refused(log: &Arc<StdMutex<Vec<Ev>>>) -> Slow {
+    Slow {
+        log: Arc::clone(log),
+        push_time: Duration::from_millis(10),
+        results: (0..100)
+            .map(|_| {
+                Err(PushError::RemoteClosed(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionRefused,
+                )))
+            })
+            .collect(),
+    }
+}
+
+fn count(log: &Arc<StdMutex<Vec<Ev>>>, push: bool) -> usize {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, Ev::Push(_)) == push)
+        .count()
+}
+
+/// The backup carries the whole freeze, so the primary must not cut it for
+/// the real chunk: it would map the rest and sleep it out in pacing (up to
+/// ~2 s with no data on the wire, the 25.11 pause), or send the chunk early
+/// and leave the backup's timeline (the 17.12 cuts).
+#[tokio::test(start_paused = true)]
+async fn a_mirrored_bridge_lets_the_freeze_run_out_before_the_real_chunk() {
+    let _wd = watchdog();
+    let log = Arc::new(StdMutex::new(Vec::new()));
+    let backup_log = Arc::new(StdMutex::new(Vec::new()));
+    let primary = Slow {
+        log: Arc::clone(&log),
+        push_time: Duration::from_secs(2),
+        results: Vec::new(),
+    };
+    let started = tokio::time::Instant::now();
+
+    let outcome = bridge(mirrored(primary, &backup_log), Duration::from_millis(500)).await;
+
+    assert!(matches!(outcome, KeepaliveOutcome::Chunk(c) if c.chunk_id == 4));
+    assert!(
+        started.elapsed() >= Duration::from_secs(2),
+        "the chunk waits for the freeze push to end, got {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![Ev::Push(FREEZE.to_vec())],
+        "the freeze runs out: nothing of it is unsent"
+    );
+}
+
+/// Every connect is refused: each attempt maps a whole 2 s freeze on both
+/// ingests (the primary its unsent rest, the backup the offered copy). A
+/// retry every 0.5 s ran both mappings ahead of real time.
+#[tokio::test(start_paused = true)]
+async fn a_mirrored_bridge_retries_a_failed_freeze_no_faster_than_real_time() {
+    let _wd = watchdog();
+    let log = Arc::new(StdMutex::new(Vec::new()));
+    let backup_log = Arc::new(StdMutex::new(Vec::new()));
+
+    let _ = bridge_with(
+        mirrored(refused(&log), &backup_log),
+        freeze_of(2_000),
+        Duration::from_secs(6),
+    )
+    .await;
+
+    let pushes = count(&log, true);
+    assert!(
+        (3..=4).contains(&pushes),
+        "one attempt per freeze span of wall time (at 0, 2 and 4 s), got {pushes}"
+    );
+    assert_eq!(
+        count(&backup_log, true),
+        pushes,
+        "the backup is offered each attempt once"
+    );
+    assert_eq!(
+        count(&log, false),
+        pushes,
+        "each failed attempt maps its unsent freeze"
+    );
+}
+
+/// The rescue clip on a mirrored endpoint: a failed segment maps its unsent
+/// rest (the backup carries all of it) and is retried no faster than real
+/// time.
+#[tokio::test(start_paused = true)]
+async fn a_mirrored_rescue_clip_retries_a_failed_segment_no_faster_than_real_time() {
+    let _wd = watchdog();
+    let log = Arc::new(StdMutex::new(Vec::new()));
+    let backup_log = Arc::new(StdMutex::new(Vec::new()));
+    let tee = mirrored(refused(&log), &backup_log);
+    let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
+    let bs = Arc::new(BufferState::new());
+    bs.producer_active.store(false, Ordering::Relaxed);
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let task = tokio::spawn(async move {
+        let mut stop_rx = stop_rx;
+        crate::rust_rescue_push::rust_rescue_push_with_pusher(
+            tee,
+            "ep",
+            crate::rescue_segments::RescueClipSource::Fixed(Arc::new(freeze_of(2_000))),
+            bs,
+            stats,
+            &mut stop_rx,
+            crate::rust_rescue_push::RescuePushMode::Outage,
+        )
+        .await
+    });
+
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    stop_tx.send(true).expect("the rescue loop listens");
+    let stopped = tokio::time::timeout(Duration::from_secs(60), task)
+        .await
+        .expect("the rescue loop ends on the stop")
+        .expect("the rescue task");
+
+    assert!(stopped, "the stop ends it");
+    let pushes = count(&log, true);
+    assert!(
+        (3..=4).contains(&pushes),
+        "one attempt per segment span of wall time (at 0, 2 and 4 s), got {pushes}"
+    );
+    assert_eq!(
+        count(&log, false),
+        pushes,
+        "each failed segment maps its unsent rest"
     );
 }

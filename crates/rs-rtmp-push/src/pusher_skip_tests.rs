@@ -226,3 +226,100 @@ fn skip_unsent_maps_the_rest_of_the_cut_chunk_once() {
         "a push that sent nothing (a failed connect) maps the whole chunk"
     );
 }
+
+/// A pusher like `connected_pusher`, its pacing clock `ago` in.
+fn connected_since(ago: std::time::Duration) -> RtmpPusher {
+    let mut p = connected_pusher();
+    p.state.pacing_anchor = Some(
+        Instant::now()
+            .checked_sub(ago)
+            .expect("the test host has been up that long"),
+    );
+    p
+}
+
+/// A backup only drops chunks it lags behind, so a dropped chunk normally
+/// keeps its mapping behind real time. One that would run it ahead (offered
+/// faster than real time) is not mapped: the pusher leaves the twin's
+/// timeline with a new mapping instead of a pacing pause.
+#[test]
+fn a_dropped_chunk_that_would_run_ahead_of_real_time_starts_a_new_mapping() {
+    // The pacing clock is ~1 s in: the first two 480 ms chunks fit behind
+    // it, the third would put the wire ~0.5 s ahead of it.
+    let mut p = connected_since(std::time::Duration::from_secs(1));
+    p.skip_flv_bytes(&chunker_chunk(0, 480));
+    p.skip_flv_bytes(&timeline_skeleton(&chunker_chunk(500, 980)));
+    assert_eq!(p.state.last_output_ts_ms, 981, "behind real time: mapped");
+
+    p.skip_flv_bytes(&timeline_skeleton(&chunker_chunk(1_000, 1_480)));
+
+    assert_eq!(
+        mapping(&p),
+        Mapping {
+            base: 982,
+            origin: None,
+            last_audio: 981,
+            last_video: 981,
+            last_output: 981,
+            last_audio_in: None,
+            last_video_in: None,
+            reanchors: 0,
+        },
+        "nothing of the third chunk is mapped; the next push opens a new \
+         mapping at the last output + 1"
+    );
+}
+
+/// Residual R1 of the first #467 lane: the primary's first connect is
+/// refused while the backup carries the chunk. The primary must still map
+/// it, on the timeline a first session opens (base 1), or it starts its
+/// wire at 1 when the backup is already a chunk further.
+#[tokio::test]
+async fn a_failed_first_connect_opens_the_timeline_its_twin_carried() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe port");
+    let addr = listener.local_addr().expect("probe addr");
+    drop(listener);
+    let chunk = chunker_chunk(0, 480);
+    let mut p = RtmpPusher::new(
+        format!("rtmp://{addr}/live/x"),
+        PusherConfig {
+            keep_mapping_on_reconnect: true,
+            ..PusherConfig::default()
+        },
+    );
+    assert!(
+        p.push_flv_bytes(&chunk).await.is_err(),
+        "nothing listens on {addr}"
+    );
+
+    p.skip_unsent(&chunk);
+
+    let mut twin = connected_pusher();
+    twin.skip_flv_bytes(&chunk);
+    assert_eq!(
+        mapping(&p),
+        mapping(&twin),
+        "the chunk the backup carried is on the primary's timeline too"
+    );
+    assert!(
+        p.state.pacing_anchor.is_some(),
+        "the timeline opens at the failed attempt"
+    );
+}
+
+/// A push future dropped before its first poll never started: the tee did
+/// not offer its payload to the backup either, so nothing is unsent.
+#[test]
+fn a_push_dropped_before_it_started_leaves_nothing_unsent() {
+    let chunk = chunker_chunk(0, 480);
+    let mut p = connected_pusher();
+    drop(p.push_flv_bytes(&chunk));
+
+    p.skip_unsent(&chunk);
+
+    assert_eq!(
+        mapping(&p),
+        mapping(&connected_pusher()),
+        "no push ran, so no tag of it is mapped"
+    );
+}
