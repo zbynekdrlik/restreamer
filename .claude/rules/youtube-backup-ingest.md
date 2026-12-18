@@ -396,11 +396,18 @@ does, and a #467-class regression turns it red.
   pushing in real time throughout. A real backup network stall reads the
   same, and viewers stay on the primary. So from the stall sample to the
   stall-check sample, `Get-StallExcusedStreams` (`ingest_fault_gate.py
-  starved`) excuses that one issue on the stalled endpoint's stream (also bad
-  health before YouTube lists it); any other issue or stream, and an inactive
-  stream, is judged as usual. The stall check at the window's last sample
-  covers the primary over the whole excused span, and at least 4 samples
-  after it must read YouTube good again (runtime throw).
+  starved`) excuses that one issue on the stalled endpoint's stream. A bare
+  bad/noData health with no issue is NOT excused (YouTube lists the issue
+  first: in run 50273021417 the issue came 98 s after the stall, the bad
+  health ~50 s later). The caller drops excused streams by TITLE (the status
+  API has no stream id), so when any other active stream of that title
+  carries anything else, nothing is excused. Any other issue or stream, and
+  an inactive stream, is judged as usual. The stall check at the window's
+  last sample covers the primary over the whole excused span. At least 4
+  samples must follow it (runtime throw), and among them at most ONE bad
+  sample (`Get-PostStallBlips`; the general one-blip tolerance alone let
+  bad/good/bad pass forever). Review of 31ebc614..b8e0ab3f, fixed in the
+  next RED/GREEN pair.
 - **The parsed lines have ONE golden copy:**
   `tests/ci/fixtures/vps_log_lines.json` (a `chunk_push`, a
   `fault_injected`, a carries, a re-send, a `fault_stalled` and a

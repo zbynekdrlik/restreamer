@@ -1647,8 +1647,9 @@ jobs:
           # stall and its check, the alignment re-check at the end, the death
           # counts that come ONLY from the script, and the stall window's YouTube
           # excuse (only the script names the excused stream, only inside the
-          # window, and both health checks read the rest), each as a whole line
-          # (no extra term can hide on it).
+          # window, and both health checks read the rest) with its recovery
+          # count after the window, each as a whole line (no extra term can hide
+          # on it).
           STEP_LINES=$(sed -E 's/^ +//' <<<"$STEP")
           for needle in \
             '. scripts/ci/ingest-fault.ps1' \
@@ -1670,6 +1671,8 @@ jobs:
             '$judgedStreams = @($activeStreams | Where-Object { $stallExcused -notcontains [string]$_.title })' \
             '$badHealth = @($judgedStreams | Where-Object { $_.health_status -ne "good" })' \
             'foreach ($s in $judgedStreams) {' \
+            '$postStallBlips = 0' \
+            '$postStallBlips = Get-PostStallBlips -Count $postStallBlips -Sample $i -StallCheckSample $stallCheckSample -Blip $ytBlip' \
             '$deathsByEp = Get-NetPushDeaths -HostBase "http://127.0.0.1:8910" -EventId $eventId -Since $startTs -Dir $faultDir' \
             '$cnt = $deathsByEp[$k]'; do
             if ! grep -qxF -- "$needle" <<<"$STEP_LINES"; then
@@ -5168,9 +5171,12 @@ jobs:
           # The backup's 14 s hole is starvation for YouTube, which reports it as
           # videoIngestionStarved on the stream ~90 s later and for ~2 min (dev run
           # 50273021417). From the stall to its check, that issue on the stalled
-          # stream alone is excused (Get-StallExcusedStreams); the stall check at
-          # the window's last sample proves the PRIMARY kept real time over the
-          # whole span, and the samples after it must read YouTube good again.
+          # stream alone is excused (Get-StallExcusedStreams: the issue itself,
+          # never a bare bad health, and never when another active stream of that
+          # title carries something else); the stall check at the window's last
+          # sample proves the PRIMARY kept real time over the whole span. After
+          # it at most ONE bad sample is tolerated (Get-PostStallBlips): YouTube
+          # must have recovered.
           . scripts/ci/ingest-fault.ps1
           $faultAlias = 'e2e rtmp'
           $faultPlan = @{ 6 = 'primary'; 8 = 'backup' }
@@ -5185,6 +5191,8 @@ jobs:
 
           # Consecutive transient-YT-blip counter (#216 / #226 tolerance).
           $consecutiveYtBlip = 0
+          # #469: bad samples after the stall window (at most one).
+          $postStallBlips = 0
 
           for ($i = 1; $i -le $samples; $i++) {
             Start-Sleep -Seconds $intervalSecs
@@ -5265,6 +5273,7 @@ jobs:
               }
             }
             if ($ytBlip) {
+              $postStallBlips = Get-PostStallBlips -Count $postStallBlips -Sample $i -StallCheckSample $stallCheckSample -Blip $ytBlip
               $consecutiveYtBlip += 1
               if ($consecutiveYtBlip -ge 2) {
                 throw "FAILED: sample $i/$samples - sustained YT degradation across $consecutiveYtBlip consecutive samples ($ytBlip). Drift-class regression."

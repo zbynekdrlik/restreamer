@@ -41,9 +41,11 @@ This script judges what the VPS did with it.
             stall window (`starved`), so a primary pause there must fail here.
   starved The host `/api/v1/youtube/status` answer of one sample inside the
           stall window: prints the active streams of the stalled alias whose
-          only issue is videoIngestionStarved (or bad health before YouTube
-          lists one). That is the backup's injected hole; anything else is
-          judged by the gate as usual.
+          issues are videoIngestionStarved and nothing else. That is the
+          backup's injected hole. Bad or noData health with no issue is no
+          proof of it, and when ANY active stream of the alias carries
+          something else nothing is excused (the caller drops by title).
+          Everything not excused is judged by the gate as usual.
   deaths  The host audit rows: each primary `fault_injected` row EXCUSES the
           one `endpoint_rtmp_push_died` row of its endpoint that it caused,
           and each backup one must match an `endpoint_backup_push_died` row
@@ -359,7 +361,7 @@ def judge_starved(doc: object, alias: str) -> dict:
     """The active streams of `alias` whose bad health is only the starvation."""
     if not isinstance(doc, dict) or not isinstance(doc.get("streams"), list):
         raise InputError("the YouTube status is not {\"streams\": [...]}")
-    excused = []
+    excused, judged = [], 0
     for s in doc["streams"]:
         if not isinstance(s, dict):
             raise InputError(f"a YouTube stream is not an object: {s!r}")
@@ -370,9 +372,13 @@ def judge_starved(doc: object, alias: str) -> dict:
             raise InputError(f"unreadable configuration_issues of '{alias}': {issues!r}")
         types = [str(x.get("type")) for x in issues]
         health = str(s.get("health_status"))
-        if (health != "good" or types) and all(t == STARVED for t in types):
+        if types and all(t == STARVED for t in types):
             excused.append({"title": alias, "health": health, "issues": types})
-    return {"alias": alias, "excused": excused}
+        elif health != "good" or types:
+            judged += 1
+    # The gate drops excused streams by title, so one excuse would also hide every
+    # other active stream of that title: excuse none unless all of them qualify.
+    return {"alias": alias, "excused": [] if judged else excused}
 
 
 @dataclass(frozen=True)

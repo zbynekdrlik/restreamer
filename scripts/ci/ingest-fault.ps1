@@ -137,11 +137,12 @@ function Get-NetPushDeaths {
   return $net
 }
 
-# Inside the stall window: the titles of the YouTube streams whose bad health is
-# the backup's injected hole (videoIngestionStarved on the stalled endpoint's
-# stream, nothing else; ingest_fault_gate.py starved decides). The caller judges
-# every other stream as usual, and the stall check at the window's end proves
-# the primary kept real time over the same span. Emits zero or more titles.
+# Inside the stall window: the titles of the YouTube streams whose issue is the
+# backup's injected hole (videoIngestionStarved on the stalled endpoint's
+# stream, nothing else, and no other active stream of that title with anything
+# else; ingest_fault_gate.py starved decides). The caller judges every other
+# stream as usual, and the stall check at the window's end proves the primary
+# kept real time over the same span. Emits zero or more titles.
 function Get-StallExcusedStreams {
   param(
     [Parameter(Mandatory = $true)]$Status,
@@ -162,4 +163,23 @@ function Get-StallExcusedStreams {
     Write-Host "  sample ${Sample}: #469 excused: '$($e.title)' health=$($e.health) issues=$(@($e.issues) -join ',') (the injected backup stall's hole; the stall check proves the primary kept real time)"
     [string]$e.title
   }
+}
+
+# After the stall window YouTube must be back. One bad sample there is the
+# general YouTube jitter allowance (#216); a second one, even with good samples
+# between, means the stream never recovered from the stall. Returns the count
+# of bad samples after -StallCheckSample, and throws at the second.
+function Get-PostStallBlips {
+  param(
+    [Parameter(Mandatory = $true)][int]$Count,
+    [Parameter(Mandatory = $true)][int]$Sample,
+    [Parameter(Mandatory = $true)][int]$StallCheckSample,
+    [AllowEmptyString()][string]$Blip
+  )
+  if ($Sample -le $StallCheckSample -or -not $Blip) { return $Count }
+  $Count += 1
+  if ($Count -ge 2) {
+    throw "FAILED: (#469) YouTube did not recover after the stall: $Count bad samples after sample $StallCheckSample (sample ${Sample}: $Blip)"
+  }
+  return $Count
 }
