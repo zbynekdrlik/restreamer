@@ -40,6 +40,30 @@ fn chunk((from, to): (u32, u32)) -> Vec<u8> {
     av_chunk(from, from, to, SESSION)
 }
 
+/// A chunk as the chunker really writes it: the codec sequence header first,
+/// at FLV ts 0, then the media. Only the AAC config: with an AVC config xiu
+/// parses the synthetic video NALUs and closes the session; the header path
+/// in the pusher is the same for both tracks.
+fn chunker_chunk((from, to): (u32, u32)) -> Vec<u8> {
+    let mut tags = vec![(0, FLV_AUDIO, vec![0xAF, 0x00, 0x12, 0x10])];
+    tags.extend(av_tags(from, from, to, SESSION));
+    to_flv(&tags)
+}
+
+/// Which chunk shape a scenario pushes.
+#[derive(Clone, Copy)]
+enum Shape {
+    MediaOnly,
+    Chunker,
+}
+
+fn chunk_of(shape: Shape, c: (u32, u32)) -> Vec<u8> {
+    match shape {
+        Shape::MediaOnly => chunk(c),
+        Shape::Chunker => chunker_chunk(c),
+    }
+}
+
 fn config(keep_mapping_on_reconnect: bool) -> PusherConfig {
     PusherConfig {
         keep_mapping_on_reconnect,
@@ -78,15 +102,15 @@ fn tags_of(c: (u32, u32)) -> usize {
 }
 
 /// The twin that never broke: A, B and C on one session.
-async fn twin(keep: bool) -> (WireSpan, WireSpan, u32) {
+async fn twin(keep: bool, shape: Shape) -> (WireSpan, WireSpan, u32) {
     let (url, recorded, _server, sub_ready) = spawn_recording_xiu_server().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut pusher = RtmpPusher::new(url, config(keep));
     handshake(&mut pusher, sub_ready).await;
-    push_within(&mut pusher, &chunk(A), "twin: chunk A").await;
+    push_within(&mut pusher, &chunk_of(shape, A), "twin: chunk A").await;
     let a = pusher.last_wire_span().expect("twin: chunk A span");
-    push_within(&mut pusher, &chunk(B), "twin: chunk B").await;
-    push_within(&mut pusher, &chunk(C), "twin: chunk C").await;
+    push_within(&mut pusher, &chunk_of(shape, B), "twin: chunk B").await;
+    push_within(&mut pusher, &chunk_of(shape, C), "twin: chunk C").await;
     let c = pusher.last_wire_span().expect("twin: chunk C span");
     wait_recorded(&recorded, tags_of(A) + tags_of(B) + tags_of(C)).await;
     let c_key = wire_ts(&recorded.lock().await, FLV_VIDEO, SESSION, C.0);
@@ -104,16 +128,21 @@ struct Broken {
     av_violations: u32,
 }
 
-async fn broken(keep: bool) -> Broken {
+async fn broken(keep: bool, shape: Shape) -> Broken {
     let addr = free_addr().await;
     let url = format!("rtmp://{addr}/live/aligned");
     let (_rec_a, server_a, sub_ready_a) = spawn_recording_xiu_server_at(addr).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let mut pusher = RtmpPusher::new(url, config(keep));
     handshake(&mut pusher, sub_ready_a).await;
-    push_within(&mut pusher, &chunk(A), "broken: chunk A").await;
+    push_within(&mut pusher, &chunk_of(shape, A), "broken: chunk A").await;
     let first = pusher.last_wire_span().expect("broken: chunk A span");
-    push_within(&mut pusher, &chunk(B_SENT), "broken: the sent part of B").await;
+    push_within(
+        &mut pusher,
+        &chunk_of(shape, B_SENT),
+        "broken: the sent part of B",
+    )
+    .await;
     let b_sent = pusher
         .last_wire_span()
         .expect("broken: span of the sent part");
@@ -129,7 +158,7 @@ async fn broken(keep: bool) -> Broken {
     handshake(&mut pusher, sub_ready_b).await;
     push_within(
         &mut pusher,
-        &chunk(C),
+        &chunk_of(shape, C),
         "broken: chunk C after the reconnect",
     )
     .await;
@@ -149,8 +178,8 @@ async fn broken(keep: bool) -> Broken {
 #[tokio::test]
 async fn a_twin_pusher_puts_the_chunk_after_a_reconnect_on_the_wire_exactly_like_its_unbroken_twin()
 {
-    let (twin_first, twin_c, twin_c_key) = twin(true).await;
-    let got = broken(true).await;
+    let (twin_first, twin_c, twin_c_key) = twin(true, Shape::MediaOnly).await;
+    let got = broken(true, Shape::MediaOnly).await;
 
     assert_eq!(
         got.first, twin_first,
@@ -187,7 +216,7 @@ async fn a_twin_pusher_puts_the_chunk_after_a_reconnect_on_the_wire_exactly_like
 
 #[tokio::test]
 async fn a_plain_pusher_still_starts_a_new_mapping_after_a_reconnect() {
-    let got = broken(false).await;
+    let got = broken(false, Shape::MediaOnly).await;
 
     assert_eq!(got.reconnects, 1, "exactly one reconnect expected");
     assert_eq!(
@@ -196,5 +225,42 @@ async fn a_plain_pusher_still_starts_a_new_mapping_after_a_reconnect() {
         "without a twin, the first chunk after a reconnect continues at the \
          last output + 1 (the pre-#467 mapping, Facebook keeps it)"
     );
+    assert_eq!(u64::from(got.c_key_on_wire), got.c.first_ts_ms);
+}
+
+/// #469, first CI run (dev run 50203104217): the chunker opens every chunk
+/// with the codec sequence headers at FLV ts 0, and a fresh session sends them
+/// again. On the kept mapping they went out at wire ts 1 (the mapping's base),
+/// so the primary's chunk 282 opened at 1 on the wire while its backup twin
+/// had it at 516001: YouTube got a new session that starts 516 s before its
+/// first frame. The headers must ride at the wire ts of the chunk's first
+/// media tag, exactly where the twin's chunk starts.
+#[tokio::test]
+async fn the_sequence_headers_after_a_reconnect_ride_at_the_twins_chunk_start() {
+    let (_, twin_c, twin_c_key) = twin(true, Shape::Chunker).await;
+    let got = broken(true, Shape::Chunker).await;
+
+    assert_eq!(got.reconnects, 1, "exactly one reconnect expected");
+    assert_eq!(
+        got.c, twin_c,
+        "chunk C, sequence headers included, must open at the unbroken twin's \
+         wire ts after the reconnect (twin {twin_c:?})"
+    );
+    assert_eq!(got.c_key_on_wire, twin_c_key);
+    assert!(
+        got.c.first_ts_ms > got.b_sent.last_ts_ms,
+        "no step back on the wire: {:?} after {:?}",
+        got.c,
+        got.b_sent
+    );
+}
+
+/// The headers of a plain pusher's reconnect keep opening its new mapping.
+#[tokio::test]
+async fn a_plain_pusher_sends_the_sequence_headers_at_its_new_mapping_base() {
+    let got = broken(false, Shape::Chunker).await;
+
+    assert_eq!(got.reconnects, 1, "exactly one reconnect expected");
+    assert_eq!(got.c.first_ts_ms, got.b_sent.last_ts_ms + 1);
     assert_eq!(u64::from(got.c_key_on_wire), got.c.first_ts_ms);
 }
