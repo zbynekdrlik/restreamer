@@ -36,6 +36,8 @@ use crate::state::AppState;
 
 /// The VPS route that severs one ingest.
 pub const VPS_SEVER_PATH: &str = "/api/fault/sever_ingest";
+/// #469: the VPS route that holds one ingest's sends without cutting it.
+pub const VPS_STALL_PATH: &str = "/api/fault/stall_ingest";
 
 #[derive(Debug, Deserialize)]
 pub struct SeverIngestRequest {
@@ -51,6 +53,36 @@ pub struct SeverTarget {
     pub alias: String,
     pub ingest: String,
     pub requester: String,
+    /// `Some(ms)`: a stall of that length instead of a sever (#469).
+    pub stall_ms: Option<u64>,
+}
+
+impl SeverTarget {
+    fn fault(&self) -> &'static str {
+        if self.stall_ms.is_some() {
+            "stall"
+        } else {
+            "sever"
+        }
+    }
+
+    /// The VPS route and body of this fault.
+    fn vps_request(&self) -> (&'static str, serde_json::Value) {
+        match self.stall_ms {
+            None => (
+                VPS_SEVER_PATH,
+                serde_json::json!({ "alias": self.alias, "ingest": self.ingest }),
+            ),
+            Some(stall_ms) => (
+                VPS_STALL_PATH,
+                serde_json::json!({
+                    "alias": self.alias,
+                    "ingest": self.ingest,
+                    "stall_ms": stall_ms,
+                }),
+            ),
+        }
+    }
 }
 
 /// The ingest names the VPS accepts.
@@ -92,14 +124,8 @@ async fn forward_sever(
             ),
         ));
     }
-    forward_to_event_vps(
-        &state.pool,
-        target.event_id,
-        VPS_SEVER_PATH,
-        &serde_json::json!({ "alias": target.alias, "ingest": target.ingest }),
-        vps_port,
-    )
-    .await
+    let (path, body) = target.vps_request();
+    forward_to_event_vps(&state.pool, target.event_id, path, &body, vps_port).await
 }
 
 /// The host audit row of one relayed sever request (`status` = the HTTP
@@ -118,6 +144,8 @@ pub(crate) fn requested_row(target: &SeverTarget, status: StatusCode) -> AuditRo
             "ingest": target.ingest,
             "requester": target.requester,
             "status": status.as_u16(),
+            "fault": target.fault(),
+            "stall_ms": target.stall_ms,
         }),
         ts_override: None,
     }
@@ -140,17 +168,19 @@ pub async fn relay_sever(
             event_id = target.event_id,
             requester = %target.requester,
             vps = %body,
-            "fault_injection_requested alias={} ingest={} (#469): severed",
+            "fault_injection_requested alias={} ingest={} fault={} (#469): injected",
             target.alias,
-            target.ingest
+            target.ingest,
+            target.fault()
         ),
         Err((status, msg)) => tracing::warn!(
             event_id = target.event_id,
             requester = %target.requester,
             %status,
-            "fault_injection_requested alias={} ingest={} (#469): refused: {msg}",
+            "fault_injection_requested alias={} ingest={} fault={} (#469): refused: {msg}",
             target.alias,
-            target.ingest
+            target.ingest,
+            target.fault()
         ),
     }
     result
@@ -177,10 +207,47 @@ pub async fn delivery_sever_ingest(
         event_id: req.event_id,
         alias: req.alias,
         ingest: req.ingest,
-        requester: addr.map_or_else(
-            || "delivery-api".to_string(),
-            |a| format!("delivery-api:{a}"),
-        ),
+        requester: requester(addr),
+        stall_ms: None,
+    };
+    relay_sever(&state, &target, VPS_API_PORT).await.map(Json)
+}
+
+fn requester(addr: Option<SocketAddr>) -> String {
+    addr.map_or_else(
+        || "delivery-api".to_string(),
+        |a| format!("delivery-api:{a}"),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StallIngestRequest {
+    pub event_id: i64,
+    pub alias: String,
+    pub ingest: String,
+    pub stall_ms: u64,
+}
+
+/// `POST /api/v1/delivery/fault/stall-ingest` (#469): LAN-only relay of a
+/// stall to the CI event's VPS, with the sever relay's checks. The VPS
+/// validates `stall_ms` (400 `bad_stall_ms`) and passes its answer through.
+pub async fn delivery_stall_ingest(
+    State(state): State<AppState>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(req): Json<StallIngestRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let addr = peer.as_ref().map(|Extension(ConnectInfo(a))| *a);
+    if !is_lan(addr.as_ref(), &headers) {
+        tracing::warn!("fault injection: refused a stall from outside the LAN (#469)");
+        return Err((StatusCode::FORBIDDEN, "lan_only".to_string()));
+    }
+    let target = SeverTarget {
+        event_id: req.event_id,
+        alias: req.alias,
+        ingest: req.ingest,
+        requester: requester(addr),
+        stall_ms: Some(req.stall_ms),
     };
     relay_sever(&state, &target, VPS_API_PORT).await.map(Json)
 }
@@ -249,6 +316,7 @@ pub(crate) async fn session_fault(
         alias: alias.to_string(),
         ingest: ingest.to_string(),
         requester: format!("av-gate:{}", row.requester),
+        stall_ms: None,
     };
     match relay_sever(state, &target, vps_port).await {
         Ok(body) => Json(body).into_response(),
