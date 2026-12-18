@@ -369,9 +369,30 @@ does, and a #467-class regression turns it red.
   with no arithmetic of its own. A sever with no death row, or a backup sever
   with no `endpoint_backup_push_died` row, fails: it proves the injection
   happened. Every other death still counts against the 50 / 15 min limit.
+- **The third fault: a backup STALL past its queue bound (#469 line 3).**
+  `FaultHook::stall(d)` sets a deadline; the pusher's per-tag loop waits
+  until it (`stall_deadline`, cleared once passed), so the session stays up
+  and nothing is cut. VPS `POST /api/fault/stall_ingest {alias, ingest,
+  stall_ms}` (the sever's refusals, plus 400 `bad_stall_ms` outside
+  1000..=25000 ms: a stall must stay under the 30 s backup write timeout, or
+  it kills the session), audit row `fault_stalled` (never `fault_injected`:
+  the death gate pairs those with deaths), log line `fault_stalled alias=..
+  ingest=.. stall_ms=.. last_pushed_chunk_id=.. unix_ms=.. (#469)`. Host
+  relay `POST /api/v1/delivery/fault/stall-ingest {event_id, alias, ingest,
+  stall_ms}` (same checks as the sever relay; the requested row carries
+  `fault: "stall"`). The mirror's queue-drop line names the endpoint in the
+  message: `... (#437, #467): dropped=<n> alias=<a> chunk_id=<jumped-to id>`.
+  The gate stalls the backup of `e2e rtmp` for 14 s at sample 14 (4 queued
+  chunks of ~2 s fill in <= 10 s) and runs `ingest_fault_gate.py stall` at
+  sample 17: one stall line, of the backup; a drop line after it; no eviction
+  gap after it; the backup pushed the chunk it jumped to and >= 5 ids from
+  there on both ingests; the whole log aligned. Both in-loop calls open the
+  sample like the severs (the guard pins the order `sever log stall
+  stall-check try`).
 - **The parsed lines have ONE golden copy:**
   `tests/ci/fixtures/vps_log_lines.json` (a `chunk_push`, a
-  `fault_injected`, a carries and a re-send line). rs-delivery's tests
+  `fault_injected`, a carries, a re-send, a `fault_stalled` and a
+  backup-drop line). rs-delivery's tests
   (`the_ci_gate_golden_lines_are_what_the_vps_writes`,
   `the_ci_gate_golden_fault_line_is_what_the_vps_writes`) assert the builders
   produce exactly those strings, and `test_ingest_fault_gate.py` asserts its

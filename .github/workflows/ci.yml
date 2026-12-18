@@ -1643,9 +1643,10 @@ jobs:
           # #469: the same step kills each ingest of 'e2e rtmp' once and judges the
           # VPS log + the injected deaths through scripts/ci/ingest-fault.ps1, whose
           # functions run ingest_fault_gate.py and check its exit code (both tested in
-          # obs-scripts-test). Pin the severs, the log check after both, the alignment
-          # re-check at the end and the death counts that come ONLY from the script,
-          # each as a whole line (no extra term can hide on it).
+          # obs-scripts-test). Pin the severs, the log check after both, the backup
+          # stall and its check, the alignment re-check at the end and the death
+          # counts that come ONLY from the script, each as a whole line (no extra
+          # term can hide on it).
           STEP_LINES=$(sed -E 's/^ +//' <<<"$STEP")
           for needle in \
             '. scripts/ci/ingest-fault.ps1' \
@@ -1653,8 +1654,14 @@ jobs:
             "\$faultPlan = @{ 6 = 'primary'; 8 = 'backup' }" \
             '$faultLogSample = 11' \
             'if ($faultLogSample -gt $samples) { throw "FAILED: (#469) the log check sample $faultLogSample lies past the $samples samples of the window" }' \
+            '$stallSample = 14' \
+            '$stallMs = 14000' \
+            '$stallCheckSample = 17' \
+            'if ($stallCheckSample -gt $samples) { throw "FAILED: (#469) the stall check sample $stallCheckSample lies past the $samples samples of the window" }' \
             'if ($faultPlan.ContainsKey($i)) { Invoke-IngestSever -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -Ingest $faultPlan[$i] }' \
             'if ($i -eq $faultLogSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check log }' \
+            'if ($i -eq $stallSample) { Invoke-IngestStall -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -StallMs $stallMs }' \
+            'if ($i -eq $stallCheckSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check stall }' \
             'Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check align' \
             '$deathsByEp = Get-NetPushDeaths -HostBase "http://127.0.0.1:8910" -EventId $eventId -Since $startTs -Dir $faultDir' \
             '$cnt = $deathsByEp[$k]'; do
@@ -1663,13 +1670,13 @@ jobs:
               fail=1
             fi
           done
-          # The severs and the log check open each sample, before any `continue` (a
+          # The faults and their checks open each sample, before any `continue` (a
           # tolerated YT blip) could skip them and outside any `try` (whose catch
           # would turn their failure into a warning); the alignment re-check
           # follows the loop, and the death counts follow it.
-          order=$(awk '/for \(\$i = 1; \$i -le \$samples; \$i\+\+\)/{inloop=1} inloop && /Invoke-IngestSever -HostBase/{print "sever"} inloop && /-Check log }$/{print "log"} inloop && /^ *try \{$/{print "try"; exit} inloop && /^ *continue$/{print "continue"; exit}' <<<"$STEP" | tr '\n' ' ')
-          if [ "$order" != "sever log try " ]; then
-            echo "ERROR (#469): the severs and the log check must open each sample, before the first try / continue (got: $order)."
+          order=$(awk '/for \(\$i = 1; \$i -le \$samples; \$i\+\+\)/{inloop=1} inloop && /Invoke-IngestSever -HostBase/{print "sever"} inloop && /-Check log }$/{print "log"} inloop && /Invoke-IngestStall -HostBase/{print "stall"} inloop && /-Check stall }$/{print "stall-check"} inloop && /^ *try \{$/{print "try"; exit} inloop && /^ *continue$/{print "continue"; exit}' <<<"$STEP" | tr '\n' ' ')
+          if [ "$order" != "sever log stall stall-check try " ]; then
+            echo "ERROR (#469): the severs, the backup stall and their log checks must open each sample, before the first try / continue (got: $order)."
             fail=1
           fi
           tail_order=$(awk '/Write-Host "  sample \$i\/\$samples ok/{print "loop-end"} /-Check align$/{print "align"} /= Get-NetPushDeaths /{print "deaths"}' <<<"$STEP" | tr '\n' ' ')
@@ -5147,13 +5154,19 @@ jobs:
           # tests/ci/test_ingest_fault_ps.py). The host relays each sever to this
           # event's VPS (LAN-only route, refused for any event but the CI one); the
           # VPS shuts the live socket of that ingest down, so its in-flight write
-          # fails like the 17.12.2026 Broken pipe. scripts/ci/ingest_fault_gate.py
-          # judges the result.
+          # fails like the 17.12.2026 Broken pipe. Sample 14 then STALLS the backup
+          # for 14 s (its sends wait, nothing is cut): it falls past its 4-chunk
+          # queue bound and must jump forward at the primary's wire ts (the #467
+          # backup-only gap). scripts/ci/ingest_fault_gate.py judges the result.
           . scripts/ci/ingest-fault.ps1
           $faultAlias = 'e2e rtmp'
           $faultPlan = @{ 6 = 'primary'; 8 = 'backup' }
           $faultLogSample = 11
           if ($faultLogSample -gt $samples) { throw "FAILED: (#469) the log check sample $faultLogSample lies past the $samples samples of the window" }
+          $stallSample = 14
+          $stallMs = 14000
+          $stallCheckSample = 17
+          if ($stallCheckSample -gt $samples) { throw "FAILED: (#469) the stall check sample $stallCheckSample lies past the $samples samples of the window" }
           $faultDir = Join-Path $env:RUNNER_TEMP "ingest-fault-469"
           New-Item -ItemType Directory -Force -Path $faultDir | Out-Null
 
@@ -5166,6 +5179,8 @@ jobs:
             # #469, first in the sample so a tolerated YT blip's `continue` never skips it.
             if ($faultPlan.ContainsKey($i)) { Invoke-IngestSever -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -Ingest $faultPlan[$i] }
             if ($i -eq $faultLogSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check log }
+            if ($i -eq $stallSample) { Invoke-IngestStall -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -StallMs $stallMs }
+            if ($i -eq $stallCheckSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check stall }
 
             # Distinguish host-internet flake from real drift. If any
             # host_internet_unreachable audit row appears in the gate window, the
