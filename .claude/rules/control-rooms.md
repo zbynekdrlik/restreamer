@@ -252,6 +252,20 @@ paths:
   `userGesture: true`. The dashboard tries `navigator.clipboard` (secure context only;
   `http://<box-ip>` is not one), then `execCommand`, and always shows the text with a
   "Kopírovať" button: a real click works where the automatic copy is refused.
+- **Activity log (#466).** The PP crew "could not press Go live" (16.12.2026), and the
+  log could not say what they pressed. `activity_hook.js` (installed like the copy hook,
+  binding `__restreamerActivity`) reports a TRUSTED `pointerdown` (the viewer's own press;
+  `composedPath()` finds the control inside Studio's shadow roots: aria-label, else its
+  text, plus `disabled`/`aria-disabled`) and every dialog/alertdialog/alert/toast that
+  becomes visible or goes away (a scan 1.5 s after a press and every 3 s while the page
+  is visible; ~1-3 ms on a real Studio page, 2800 nodes). `activity.rs` turns each report
+  into one line, `control rooms: tab <id>: viewer pressed "Go live" (ytcp-button,
+  disabled) at x,y (#466)` / `page shows "..."` / `page closed "..."`; a native
+  `alert`/`confirm`/`beforeunload` (`Page.javascriptDialogOpening`) is logged as blocking
+  the page. Never a typed key or a field value (sign-in pages). Page text is quoted with
+  escapes and cut at 300 chars, so a page cannot forge a log line. Read a room's story
+  with `grep "control rooms: tab <id>"`; map the tab to its room from the open lines.
+  `e2e/activity-hook.unit.spec.ts` runs the same file in Chromium.
 - **The page viewport follows the dashboard canvas.** The canvas fills the window below
   it; its content size goes as `{t:size}` to `Emulation.setDeviceMetricsOverride`
   (scaled down to fit 2560x1600 keeping its aspect ratio, at least 320x240, re-applied

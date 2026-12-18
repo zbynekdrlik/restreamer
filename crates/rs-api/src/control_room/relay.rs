@@ -26,6 +26,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as TgMessage;
 
+use super::activity::{self, ACTIVITY_BINDING, activity_hook_source};
 use super::cdp::{self, Cdp, TargetInfo};
 use super::kiosk_picker::{BoxDialog, PickTarget, is_own_press, opens_box_dialog, spawn_pick};
 use super::page_hooks::{copy_hook_source, hls_cors_hook_source};
@@ -268,6 +269,8 @@ pub enum PageOut {
     Url(String),
     /// The page copied this text.
     Clip(String),
+    /// A line for the log: a press or a dialog in the page (#466).
+    Log(String),
     /// The page opened a file chooser (`node`: its `<input type=file>`).
     FileChooser {
         node: Option<i64>,
@@ -299,6 +302,12 @@ pub fn page_to_client(m: &Value) -> PageOut {
                 Some(t) if !t.is_empty() && t.len() <= CLIP_MAX => PageOut::Clip(t.into()),
                 _ => PageOut::Ignore,
             }
+        }
+        Some("Runtime.bindingCalled") if m["params"]["name"] == ACTIVITY_BINDING => {
+            activity::from_binding(&m["params"]["payload"]).map_or(PageOut::Ignore, PageOut::Log)
+        }
+        Some("Page.javascriptDialogOpening") => {
+            PageOut::Log(activity::from_js_dialog(&m["params"]))
         }
         Some("Page.fileChooserOpened") => PageOut::FileChooser {
             node: m["params"]["backendNodeId"].as_i64(),
@@ -640,9 +649,16 @@ async fn relay_tab(
     // Copies in the page come back through a binding (Runtime.bindingCalled).
     call("Runtime.enable", json!({}));
     call("Runtime.addBinding", json!({ "name": CLIP_BINDING }));
+    call("Runtime.addBinding", json!({ "name": ACTIVITY_BINDING }));
     // The page scripts go into later documents AND the one already open; the
-    // HLS one lets Studio's live preview play (#415).
-    for hook in [copy_hook_source(), hls_cors_hook_source().to_string()] {
+    // HLS one lets Studio's live preview play (#415), the activity one logs
+    // the viewer's presses and the page's dialogs (#466).
+    let hooks = [
+        copy_hook_source(),
+        hls_cors_hook_source().into(),
+        activity_hook_source(),
+    ];
+    for hook in hooks {
         call(
             "Page.addScriptToEvaluateOnNewDocument",
             json!({ "source": hook }),
@@ -762,6 +778,7 @@ async fn relay_tab(
                             break;
                         }
                     }
+                    PageOut::Log(line) => tracing::info!("control rooms: tab {main_frame}: {line}"),
                     PageOut::FileChooser { node, mode } => {
                         tracing::info!(
                             "control rooms: tab {main_frame} opened a file chooser ({mode}, input {node:?})"

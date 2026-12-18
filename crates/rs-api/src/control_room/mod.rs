@@ -14,6 +14,7 @@
 //!   `<data_dir>/control-room-tabs.json`, so a Restreamer restart reattaches
 //!   to the tabs the (still running) Chrome has open.
 
+pub mod activity;
 #[cfg(not(windows))]
 pub mod audio_service;
 pub mod browser;
