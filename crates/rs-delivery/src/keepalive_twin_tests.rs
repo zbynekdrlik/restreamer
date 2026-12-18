@@ -388,17 +388,18 @@ async fn a_mirrored_bridge_retries_a_failed_freeze_no_faster_than_real_time() {
     let log = Arc::new(StdMutex::new(Vec::new()));
     let backup_log = Arc::new(StdMutex::new(Vec::new()));
 
+    // The chunk lands between two attempts, never on one (6 s).
     let _ = bridge_with(
         mirrored(timed(refused(&log), 2_000), &backup_log),
         freeze_of(2_000),
-        Duration::from_secs(6),
+        Duration::from_secs(5),
     )
     .await;
 
     let pushes = count(&log, true);
-    assert!(
-        (3..=4).contains(&pushes),
-        "one attempt per freeze span of wall time (at 0, 2 and 4 s), got {pushes}"
+    assert_eq!(
+        pushes, 3,
+        "one attempt per freeze span of wall time (at 0, 2 and 4 s)"
     );
     assert_eq!(
         count(&backup_log, true),
@@ -439,7 +440,9 @@ async fn a_mirrored_rescue_clip_retries_a_failed_segment_no_faster_than_real_tim
         .await
     });
 
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    // Between two attempts: at 6 s the stop could cut a fourth attempt
+    // before its error, so before its `skip_unsent`.
+    tokio::time::sleep(Duration::from_secs(5)).await;
     stop_tx.send(true).expect("the rescue loop listens");
     let stopped = tokio::time::timeout(Duration::from_secs(60), task)
         .await
@@ -448,9 +451,9 @@ async fn a_mirrored_rescue_clip_retries_a_failed_segment_no_faster_than_real_tim
 
     assert!(stopped, "the stop ends it");
     let pushes = count(&log, true);
-    assert!(
-        (3..=4).contains(&pushes),
-        "one attempt per segment span of wall time (at 0, 2 and 4 s), got {pushes}"
+    assert_eq!(
+        pushes, 3,
+        "one attempt per segment span of wall time (at 0, 2 and 4 s)"
     );
     assert_eq!(
         count(&log, false),
