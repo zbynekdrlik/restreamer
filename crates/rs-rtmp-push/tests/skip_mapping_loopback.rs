@@ -41,9 +41,9 @@ const S1: u8 = 0x71;
 /// A new publisher: the content ts restart at 0 inside the skipped chunks.
 const S2: u8 = 0x72;
 
-// Short chunks: the skipper lags like a real backup (it waits the dropped
-// chunks' wall time before it skips them), and xiu drops a publisher idle
-// for 2 s.
+// Short chunks: the skipped ones put a hole of ~0.8 s into the wire, which
+// this pusher (unlike a lagging backup) waits out in pacing, and xiu drops a
+// publisher idle for 2 s.
 const A: Chunk = Chunk {
     from: 0,
     to: 180,
@@ -73,9 +73,6 @@ const DROPPED: [Chunk; 4] = [
         session: S2,
     },
 ];
-/// How long the skipper is stuck before its queue drops B-E: their wall
-/// time on the twin (~0.8 s) plus a margin, far below xiu's 2 s idle drop.
-const DROPPED_LAG: Duration = Duration::from_millis(1_000);
 const F: Chunk = Chunk {
     from: 400,
     to: 580,
@@ -223,9 +220,6 @@ async fn skips_the_dropped_chunks() -> (Run, usize, u32) {
     handshake(&mut pusher, sub_ready).await;
     push_within(&mut pusher, &chunker_chunk(A), "skipper: A").await;
     let a = on_wire(&pusher, &recorded, A).await;
-    // A backup drops chunks only once it lags them: the twin spends ~0.8 s
-    // on B-E, the skipper that long stuck in some push of its own.
-    tokio::time::sleep(DROPPED_LAG).await;
     for c in DROPPED {
         pusher.skip_flv_bytes(&timeline_skeleton(&chunker_chunk(c)));
     }

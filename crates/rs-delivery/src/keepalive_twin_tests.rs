@@ -13,16 +13,18 @@
 //! carries all of it, so the chunk resumes at the same wire ts on both, with
 //! no pacing pause), and a failed freeze or rescue segment is retried no
 //! faster than real time: every attempt maps the whole payload on both
-//! ingests.
+//! ingests, so the next one waits until the primary's pacing clock reaches
+//! the end of its mapped timeline.
 //!
-//! Virtual time only (`start_paused`).
+//! Virtual time (`start_paused`), except the one test that maps a glitched
+//! freeze on a real pusher.
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use rs_rtmp_push::PushError;
+use rs_rtmp_push::{PushError, PusherConfig, RtmpPusher};
 use tokio::sync::{Mutex, mpsc, watch};
 
 use super::super::consumer_helpers::Pushable;
@@ -109,11 +111,20 @@ async fn bridge_with<P: Pushable + Send + 'static>(
     freeze: Vec<u8>,
     chunk_after: Duration,
 ) -> KeepaliveOutcome {
+    bridge_in(pusher, freeze, chunk_after, Arc::new(BufferState::new())).await
+}
+
+/// `bridge_with` on the buffer state `bs` (it records the producer's gap).
+async fn bridge_in<P: Pushable + Send + 'static>(
+    pusher: P,
+    freeze: Vec<u8>,
+    chunk_after: Duration,
+    bs: Arc<BufferState>,
+) -> KeepaliveOutcome {
     let mut pusher = pusher;
     let (tx, mut rx) = mpsc::channel::<PrefetchedChunk>(4);
     let (_stop_tx, mut stop_rx) = watch::channel(false);
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
-    let bs = Arc::new(BufferState::new());
     bs.producer_active.store(true, Ordering::Relaxed);
     let last: Option<Arc<Vec<u8>>> = Some(Arc::new(freeze));
     let task = tokio::spawn(async move {
@@ -238,7 +249,10 @@ async fn a_freeze_push_that_ended_leaves_nothing_unsent_to_map() {
 
 /// A tee over `primary` whose backup ingest is a pusher that logs every
 /// payload it is offered into `backup_log` and sends it at once.
-fn mirrored(primary: Slow, backup_log: &Arc<StdMutex<Vec<Ev>>>) -> TeePusher<Slow> {
+fn mirrored<P: Pushable + Send + 'static>(
+    primary: P,
+    backup_log: &Arc<StdMutex<Vec<Ev>>>,
+) -> TeePusher<P> {
     let backup = Slow {
         log: Arc::clone(backup_log),
         push_time: Duration::ZERO,
@@ -250,11 +264,57 @@ fn mirrored(primary: Slow, backup_log: &Arc<StdMutex<Vec<Ev>>>) -> TeePusher<Slo
     )
 }
 
+/// `Slow` with the wire timeline an `RtmpPusher` keeps: every attempt maps
+/// its whole payload (`span` of media, sent or not) right after the last
+/// one, on a pacing clock that starts with the first attempt.
+struct Timed {
+    inner: Slow,
+    span: Duration,
+    end: Option<tokio::time::Instant>,
+}
+
+fn timed(inner: Slow, span_ms: u64) -> Timed {
+    Timed {
+        inner,
+        span: Duration::from_millis(span_ms),
+        end: None,
+    }
+}
+
+impl Pushable for Timed {
+    async fn push_flv_bytes(&mut self, data: &[u8]) -> Result<(), PushError> {
+        self.end = Some(self.end.unwrap_or_else(tokio::time::Instant::now) + self.span);
+        self.inner.push_flv_bytes(data).await
+    }
+    async fn close(&mut self) {}
+    fn reconnect_count(&self) -> u32 {
+        0
+    }
+    fn av_skew_ms(&self) -> i64 {
+        0
+    }
+    async fn finish(&mut self) {}
+    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+        Vec::new()
+    }
+    fn skip_unsent(&mut self, data: &[u8]) {
+        self.inner.skip_unsent(data);
+    }
+    fn timeline_end_at(&self) -> Option<tokio::time::Instant> {
+        self.end
+    }
+}
+
 /// A freeze payload whose media spans `span_ms`: an FLV with an audio tag
 /// at 0 and one at `span_ms`.
 fn freeze_of(span_ms: u32) -> Vec<u8> {
+    flv_audio(&[0, span_ms])
+}
+
+/// An FLV with one audio tag at each of `ts`.
+fn flv_audio(ts: &[u32]) -> Vec<u8> {
     let mut out = vec![b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9, 0, 0, 0, 0];
-    for ts in [0, span_ms] {
+    for &ts in ts {
         let body = [0xAF, 0x01, 0x21, 0x10];
         out.extend_from_slice(&[0x08, 0, 0, body.len() as u8]);
         out.extend_from_slice(&ts.to_be_bytes()[1..]);
@@ -329,7 +389,7 @@ async fn a_mirrored_bridge_retries_a_failed_freeze_no_faster_than_real_time() {
     let backup_log = Arc::new(StdMutex::new(Vec::new()));
 
     let _ = bridge_with(
-        mirrored(refused(&log), &backup_log),
+        mirrored(timed(refused(&log), 2_000), &backup_log),
         freeze_of(2_000),
         Duration::from_secs(6),
     )
@@ -360,7 +420,7 @@ async fn a_mirrored_rescue_clip_retries_a_failed_segment_no_faster_than_real_tim
     let _wd = watchdog();
     let log = Arc::new(StdMutex::new(Vec::new()));
     let backup_log = Arc::new(StdMutex::new(Vec::new()));
-    let tee = mirrored(refused(&log), &backup_log);
+    let tee = mirrored(timed(refused(&log), 2_000), &backup_log);
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
     let bs = Arc::new(BufferState::new());
     bs.producer_active.store(false, Ordering::Relaxed);
@@ -396,5 +456,94 @@ async fn a_mirrored_rescue_clip_retries_a_failed_segment_no_faster_than_real_tim
         count(&log, false),
         pushes,
         "each failed segment maps its unsent rest"
+    );
+}
+
+/// A held chunk ends the producer's gap when it ARRIVES; the freeze it then
+/// waits for is no part of the gap. Recorded when the bridge returned, the
+/// gap grew by up to a freeze span, and the fast read-delay controller
+/// ratchets on it for the whole session (#294).
+#[tokio::test(start_paused = true)]
+async fn a_mirrored_bridge_records_the_gap_the_chunk_ended() {
+    let _wd = watchdog();
+    let backup_log = Arc::new(StdMutex::new(Vec::new()));
+    let primary = Slow {
+        log: Arc::new(StdMutex::new(Vec::new())),
+        push_time: Duration::from_secs(2),
+        results: Vec::new(),
+    };
+    let bs = Arc::new(BufferState::new());
+
+    let _ = bridge_in(
+        mirrored(primary, &backup_log),
+        FREEZE.to_vec(),
+        Duration::from_millis(500),
+        Arc::clone(&bs),
+    )
+    .await;
+
+    let gap = bs.starvation_gap_ms.load(Ordering::Relaxed);
+    assert!(
+        (500..2_000).contains(&gap),
+        "the gap ends when the chunk arrives (0.5 s), not when the freeze \
+         ran out (2 s), got {gap} ms"
+    );
+}
+
+/// Without a backup nothing else carries the freeze: a real chunk cuts it
+/// at once, and its unsent rest maps nothing.
+#[tokio::test(start_paused = true)]
+async fn a_tee_without_a_backup_cuts_the_freeze_for_the_real_chunk() {
+    let _wd = watchdog();
+    let log = Arc::new(StdMutex::new(Vec::new()));
+    let primary = Slow {
+        log: Arc::clone(&log),
+        push_time: Duration::from_secs(2),
+        results: Vec::new(),
+    };
+    let started = tokio::time::Instant::now();
+
+    let outcome = bridge(TeePusher::new(primary, None), Duration::from_millis(500)).await;
+
+    assert!(matches!(outcome, KeepaliveOutcome::Chunk(c) if c.chunk_id == 4));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the chunk cuts the freeze, got {:?}",
+        started.elapsed()
+    );
+    assert_eq!(*log.lock().unwrap(), vec![Ev::Push(FREEZE.to_vec())]);
+}
+
+/// The freeze replays the last real chunk, which can carry a far-forward
+/// glitch tag (the chunker writes it as is). The pusher's mapping clamps it,
+/// so a refused attempt maps ~2 s; the next one waits for THAT timeline,
+/// never the raw ts span (ten minutes here, a primary kept off the wire).
+/// Real time: a real pusher whose every connect is refused.
+#[tokio::test]
+async fn a_mirrored_retry_follows_the_mapped_timeline_not_a_glitched_ts() {
+    let _wd = watchdog();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe port");
+    let addr = listener.local_addr().expect("probe addr");
+    drop(listener);
+    let primary = RtmpPusher::new(
+        format!("rtmp://{addr}/live/x"),
+        PusherConfig {
+            keep_mapping_on_reconnect: true,
+            ..PusherConfig::default()
+        },
+    );
+    let backup_log = Arc::new(StdMutex::new(Vec::new()));
+
+    let _ = bridge_with(
+        mirrored(primary, &backup_log),
+        flv_audio(&[0, 1_000, 2_000, 600_000]),
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let attempts = count(&backup_log, true);
+    assert!(
+        (2..=3).contains(&attempts),
+        "one attempt per ~2 s of mapped timeline (at 0, 2 and 4 s), got {attempts}"
     );
 }
