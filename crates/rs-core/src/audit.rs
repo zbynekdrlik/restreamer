@@ -150,6 +150,16 @@ pub enum Action {
     /// push-death gates count only the primary. Severity::Warn. Detail JSON:
     /// {ingest: "youtube_backup", error, backoff_ms, reconnect_count}.
     EndpointBackupPushDied,
+    /// VPS-side (#469): the CI fault hook severed one ingest's live push
+    /// session (`POST /api/fault/sever_ingest`, the CI event only). The death
+    /// that follows is injected: the CI death gate excuses one
+    /// `endpoint_rtmp_push_died` row per primary sever. Severity::Warn. Detail
+    /// JSON: {alias, ingest, last_pushed_chunk_id, unix_ms}.
+    FaultInjected,
+    /// Host-side (#469): a fault-injection request was relayed to the event's
+    /// VPS (`/api/v1/delivery/fault/sever-ingest` or the av-gate session's
+    /// `/fault`). Detail JSON: {event_id, alias, ingest, requester, status}.
+    FaultInjectionRequested,
     /// A mutating request arrived from the internet and was allowed because it
     /// carried a valid Cloudflare Access assertion. Detail JSON:
     /// {identity, method, path} — `identity` is the Access `email` claim, so
@@ -697,6 +707,9 @@ mod tests {
             (Action::AvGateSessionDone, "av_gate_session_done"),
             (Action::AvGateSessionFailed, "av_gate_session_failed"),
             (Action::AvGateSessionReaped, "av_gate_session_reaped"),
+            // #469: the CI death gate reads `fault_injected` rows.
+            (Action::FaultInjected, "fault_injected"),
+            (Action::FaultInjectionRequested, "fault_injection_requested"),
         ] {
             assert_eq!(
                 serde_json::to_string(&action).unwrap(),

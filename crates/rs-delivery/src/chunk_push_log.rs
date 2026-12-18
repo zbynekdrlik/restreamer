@@ -15,15 +15,17 @@
 
 use rs_rtmp_push::WireSpan;
 
-/// Which ingest pushed the chunk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which ingest pushed the chunk (also the ingest a #469 fault request
+/// names: `"primary"` / `"backup"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Ingest {
     Primary,
     Backup,
 }
 
 impl Ingest {
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Ingest::Primary => "primary",
             Ingest::Backup => "backup",
@@ -65,6 +67,43 @@ pub(crate) fn session_connected_line(
         "push_connect alias={alias} ingest={} peer_addr={peer}",
         ingest.label()
     ))
+}
+
+/// #469: the log line of the #467 decision "the backup carries the failed
+/// chunk, no re-send". It carries `alias` and `chunk_id` in the message text,
+/// because the VPS log capture keeps only the message: the CI ingest fault
+/// gate (`scripts/ci/ingest_fault_gate.py`) parses it by its suffix.
+pub(crate) fn backup_carries_line(alias: &str, chunk_id: i64) -> String {
+    format!(
+        "rtmp_push: the backup ingest carries the failed chunk at the same wire timestamps: \
+         no re-send, the primary resumes with the next chunk on its unchanged mapping \
+         (#467): alias={alias} chunk_id={chunk_id}"
+    )
+}
+
+/// #469: the log line of the #368 re-send of a failed chunk on the fresh
+/// session (same `alias=.. chunk_id=..` suffix as [`backup_carries_line`]).
+pub(crate) fn resend_line(alias: &str, chunk_id: i64) -> String {
+    format!(
+        "rtmp_push: re-sending the failed chunk on the fresh session (#368): \
+         alias={alias} chunk_id={chunk_id}"
+    )
+}
+
+/// #469: one line of each kind the CI ingest fault gate
+/// (`scripts/ci/ingest_fault_gate.py`) parses. The Python suite asserts its
+/// fixtures and regexes agree with the same file, so a format change here
+/// fails both sides until they agree again.
+#[cfg(test)]
+pub(crate) fn ci_gate_golden(kind: &str) -> serde_json::Value {
+    let all: serde_json::Value = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/ci/fixtures/vps_log_lines.json"
+    )))
+    .expect("the golden file is JSON");
+    all.get(kind)
+        .cloned()
+        .unwrap_or_else(|| panic!("no golden line '{kind}'"))
 }
 
 #[cfg(test)]
@@ -126,6 +165,63 @@ mod tests {
         assert_eq!(
             chunk_push_line("yt", Ingest::Primary, Some(3), None, 5, 7),
             None
+        );
+    }
+
+    /// #469: the CI gate's golden lines are exactly what the VPS writes.
+    #[test]
+    fn the_ci_gate_golden_lines_are_what_the_vps_writes() {
+        let push = ci_gate_golden("chunk_push");
+        let span = WireSpan {
+            first_ts_ms: push["first_ts"].as_u64().expect("first_ts"),
+            last_ts_ms: push["last_ts"].as_u64().expect("last_ts"),
+        };
+        assert_eq!(push["ingest"], "primary");
+        assert_eq!(
+            chunk_push_line(
+                push["alias"].as_str().expect("alias"),
+                Ingest::Primary,
+                push["chunk_id"].as_i64(),
+                Some(span),
+                push["start_unix_ms"].as_i64().expect("start"),
+                push["end_unix_ms"].as_i64().expect("end"),
+            )
+            .as_deref(),
+            push["line"].as_str()
+        );
+        for (kind, build) in [
+            (
+                "backup_carries",
+                backup_carries_line as fn(&str, i64) -> String,
+            ),
+            ("resend", resend_line),
+        ] {
+            let g = ci_gate_golden(kind);
+            assert_eq!(
+                build(
+                    g["alias"].as_str().expect("alias"),
+                    g["chunk_id"].as_i64().expect("chunk_id")
+                ),
+                g["line"].as_str().expect("line"),
+                "{kind}"
+            );
+        }
+    }
+
+    /// #469: the CI ingest fault gate parses these two lines (golden file
+    /// `tests/ci/fixtures/vps_log_lines.json`).
+    #[test]
+    fn the_resend_decision_lines_end_with_alias_and_chunk_id() {
+        assert_eq!(
+            backup_carries_line("e2e rtmp", 2834),
+            "rtmp_push: the backup ingest carries the failed chunk at the same wire timestamps: \
+             no re-send, the primary resumes with the next chunk on its unchanged mapping \
+             (#467): alias=e2e rtmp chunk_id=2834"
+        );
+        assert_eq!(
+            resend_line("e2e rtmp", 2834),
+            "rtmp_push: re-sending the failed chunk on the fresh session (#368): \
+             alias=e2e rtmp chunk_id=2834"
         );
     }
 }

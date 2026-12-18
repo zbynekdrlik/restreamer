@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use rs_core::config::Config;
 use rs_core::models::{EndpointConfig, PusherKind};
 
 /// Build the per-endpoint JSON object embedded in the `/api/init` payload sent
@@ -32,19 +33,46 @@ pub(crate) fn build_endpoint_init_entry(
     })
 }
 
+/// The per-endpoint switches the host sends with every VPS endpoint entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VpsEndpointSwitches {
+    /// #368: the `delivery.youtube_backup_ingest` switch.
+    pub youtube_backup_ingest: bool,
+    /// #469: arm the VPS ingest fault hooks (the CI event only).
+    pub fault_injection: bool,
+}
+
+impl VpsEndpointSwitches {
+    /// The switches of an endpoint of event `event_name`.
+    pub(crate) fn for_event(config: &Config, event_name: &str) -> Self {
+        Self {
+            youtube_backup_ingest: config.delivery.youtube_backup_ingest,
+            fault_injection: fault_injection_enabled(event_name, &config.av_gate.event_name),
+        }
+    }
+}
+
+/// #469: an event's endpoints are severable only when it is the host's CI
+/// event (`av_gate.event_name`, "E2E-Test": immutable through
+/// `PATCH /api/v1/config`). Every church event never gets the hooks.
+pub(crate) fn fault_injection_enabled(event_name: &str, ci_event_name: &str) -> bool {
+    !ci_event_name.is_empty() && event_name == ci_event_name
+}
+
 /// #368: the per-endpoint VPS entry the host sends (`/api/init`,
 /// `/api/endpoints/add`): `build_endpoint_init_entry` plus
-/// `youtube_backup_ingest` (the `delivery.youtube_backup_ingest` switch).
-/// The VPS applies it to YouTube endpoints only (the others have no backup
-/// ingest).
+/// `youtube_backup_ingest` (the `delivery.youtube_backup_ingest` switch;
+/// the VPS applies it to YouTube endpoints only, the others have no backup
+/// ingest) and `fault_injection` (#469).
 pub(crate) fn build_vps_endpoint_entry(
     ep: &EndpointConfig,
     chunk_format: &str,
     start_chunk_id: i64,
-    youtube_backup_ingest: bool,
+    switches: VpsEndpointSwitches,
 ) -> serde_json::Value {
     let mut entry = build_endpoint_init_entry(ep, chunk_format, start_chunk_id);
-    entry["youtube_backup_ingest"] = serde_json::json!(youtube_backup_ingest);
+    entry["youtube_backup_ingest"] = serde_json::json!(switches.youtube_backup_ingest);
+    entry["fault_injection"] = serde_json::json!(switches.fault_injection);
     entry
 }
 
@@ -360,12 +388,50 @@ mod tests {
     fn vps_endpoint_entry_carries_the_youtube_backup_switch() {
         let ep = make_endpoint("e2e rtmp", PusherKind::Rust);
         for on in [true, false] {
-            let v = build_vps_endpoint_entry(&ep, "flv", 42, on);
+            let switches = VpsEndpointSwitches {
+                youtube_backup_ingest: on,
+                fault_injection: !on,
+            };
+            let v = build_vps_endpoint_entry(&ep, "flv", 42, switches);
             assert_eq!(v["youtube_backup_ingest"], on);
+            assert_eq!(
+                v["fault_injection"], !on,
+                "#469: the two switches stay apart"
+            );
             assert_eq!(v["pusher"], "rust", "the init entry is kept whole");
             assert_eq!(v["start_chunk_id"], 42);
             assert_eq!(v["alias"], "e2e rtmp");
         }
+    }
+
+    /// #469: only the host's CI event arms the VPS fault hooks.
+    #[test]
+    fn only_the_ci_event_arms_fault_injection() {
+        let mut config = Config::for_testing();
+        config.av_gate.event_name = "E2E-Test".to_string();
+        config.delivery.youtube_backup_ingest = true;
+        assert_eq!(
+            VpsEndpointSwitches::for_event(&config, "E2E-Test"),
+            VpsEndpointSwitches {
+                youtube_backup_ingest: true,
+                fault_injection: true
+            }
+        );
+        assert_eq!(
+            VpsEndpointSwitches::for_event(&config, "Nedeľa 10:00"),
+            VpsEndpointSwitches {
+                youtube_backup_ingest: true,
+                fault_injection: false
+            }
+        );
+        config.delivery.youtube_backup_ingest = false;
+        assert!(!VpsEndpointSwitches::for_event(&config, "E2E-Test").youtube_backup_ingest);
+        assert!(fault_injection_enabled("E2E-Test", "E2E-Test"));
+        assert!(!fault_injection_enabled("E2E-Test-2", "E2E-Test"));
+        assert!(
+            !fault_injection_enabled("", ""),
+            "an unset CI event name arms nothing"
+        );
     }
 
     /// #444: the custom server URL travels to the VPS on init AND add, and
@@ -375,7 +441,11 @@ mod tests {
         let mut ep = make_endpoint("castr", PusherKind::Rust);
         ep.service_type = "CUSTOM_RTMP".to_string();
         ep.rtmp_url = "rtmp://fr.castr.io/static".to_string();
-        let v = build_vps_endpoint_entry(&ep, "flv", 42, true);
+        let switches = VpsEndpointSwitches {
+            youtube_backup_ingest: true,
+            fault_injection: false,
+        };
+        let v = build_vps_endpoint_entry(&ep, "flv", 42, switches);
         assert_eq!(v["rtmp_url"], "rtmp://fr.castr.io/static");
         assert_eq!(v["service_type"], "CUSTOM_RTMP");
         assert_eq!(

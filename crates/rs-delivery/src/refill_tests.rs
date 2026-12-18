@@ -88,6 +88,7 @@ async fn run_consumer(deficit_secs: u64) -> ConsumerRun {
         start_chunk_id: None,
         pusher: PusherKind::Ffmpeg,
         youtube_backup_ingest: false,
+        fault_injection: false,
         rtmp_url: String::new(),
     };
     let buffer_state = Arc::new(BufferState::new());

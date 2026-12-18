@@ -37,13 +37,35 @@ pub async fn set_fast_delay(
     req: &SetFastDelayRequest,
     vps_port: u16,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
-    let instance = rs_core::db::get_delivery_instance_by_event(pool, req.event_id)
+    forward_to_event_vps(
+        pool,
+        req.event_id,
+        "/api/endpoints/fast_delay",
+        &serde_json::json!({ "alias": req.alias, "target_secs": req.target_secs }),
+        vps_port,
+    )
+    .await
+}
+
+/// POST `body` to `vps_path` on event `event_id`'s running delivery VPS
+/// (port `vps_port`, its bearer token) and return the VPS answer. A missing
+/// or inactive delivery is refused without a call (404 / 409); a VPS refusal
+/// maps through [`host_status_for_vps`]. Shared by the operator relays
+/// (#437 fast delay, #469 fault injection).
+pub(crate) async fn forward_to_event_vps(
+    pool: &SqlitePool,
+    event_id: i64,
+    vps_path: &str,
+    body: &serde_json::Value,
+    vps_port: u16,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let instance = rs_core::db::get_delivery_instance_by_event(pool, event_id)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| {
             (
                 StatusCode::NOT_FOUND,
-                format!("no delivery instance for event {}", req.event_id),
+                format!("no delivery instance for event {event_id}"),
             )
         })?;
     if !is_delivery_active(&instance.status) {
@@ -55,14 +77,11 @@ pub async fn set_fast_delay(
             ),
         ));
     }
-    let url = format!(
-        "http://{}:{vps_port}/api/endpoints/fast_delay",
-        instance.ipv4
-    );
+    let url = format!("http://{}:{vps_port}{vps_path}", instance.ipv4);
     let resp = reqwest::Client::new()
         .post(&url)
         .bearer_auth(&instance.auth_token)
-        .json(&serde_json::json!({ "alias": req.alias, "target_secs": req.target_secs }))
+        .json(body)
         .timeout(Duration::from_secs(10))
         .send()
         .await

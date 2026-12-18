@@ -34,6 +34,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/endpoints/fast_delay",
             post(crate::api_fast_delay::set_fast_delay),
         )
+        .route(
+            "/api/fault/sever_ingest",
+            post(crate::api_fault::sever_ingest),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     public.merge(protected).with_state(state)
@@ -123,6 +127,12 @@ pub struct EndpointConfig {
     /// fixed service types). The endpoint pushes to `<rtmp_url>/<stream_key>`.
     #[serde(default)]
     pub rtmp_url: String,
+    /// #469: arm the fault hooks of this endpoint's ingests, so the CI E2E
+    /// gate can sever one (`POST /api/fault/sever_ingest`). The host sets it
+    /// for its CI event only; a payload without it (every other event, an
+    /// older host) leaves the hooks off.
+    #[serde(default)]
+    pub fault_injection: bool,
 }
 
 fn default_chunk_format() -> String {

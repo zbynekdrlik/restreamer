@@ -88,6 +88,10 @@ pub struct Session {
     /// #368: upstream Acknowledgements + answered PingRequests, recorded by
     /// the read loop.
     signals: Arc<UpstreamSignals>,
+    /// #469: this session's registration on the pusher's fault hook (CI
+    /// event only). Dropped with the session, so the hook never keeps the
+    /// socket open after it.
+    _fault: Option<crate::fault::FaultRegistration>,
 }
 
 impl Session {
@@ -98,11 +102,13 @@ impl Session {
     /// `timeout_ms` is applied to the TCP connect step only; the full
     /// negotiate sequence has its own 30-second deadline. `peer` gets the
     /// resolved address as soon as it is known, so a failed dial names it too
-    /// (#449).
+    /// (#449). `fault` (#469, the CI event only) gets this session's socket,
+    /// so a fault-injection request can sever it.
     pub async fn connect(
         url: &str,
         timeout_ms: u64,
         peer: &mut Option<std::net::SocketAddr>,
+        fault: Option<&crate::fault::FaultHook>,
     ) -> Result<Self, PushError> {
         // --- 1. Parse URL ---------------------------------------------------
         let (scheme, host, port, app, stream_name) = parse_rtmp_url(url)?;
@@ -170,6 +176,16 @@ impl Session {
         }
 
         let send_queue = SendQueue::of(&tcp_stream);
+        // #469: register before the stream moves into its TcpIO/TlsIO; a
+        // failed handshake below drops the registration with the session.
+        let fault_registration = match fault.map(|hook| hook.register(&tcp_stream)) {
+            None => None,
+            Some(Ok(reg)) => Some(reg),
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, "fault hook: could not register the push socket (#469)");
+                None
+            }
+        };
         // Wrap the connected stream in either TcpIO (rtmp://) or TlsIO (rtmps://).
         // The negotiate / read-loop machinery below operates on Box<dyn TNetIO>
         // and is therefore transparent to wire encryption.
@@ -207,6 +223,7 @@ impl Session {
             signals,
             send_queue,
             stream_name: stream_name.clone(),
+            _fault: fault_registration,
         };
 
         // --- 7. Announce the stream via @setDataFrame onMetaData -------------

@@ -20,6 +20,7 @@ pub mod delivery_binary;
 pub mod delivery_endpoints;
 pub(crate) mod delivery_failed_reaper;
 pub mod delivery_fast_delay;
+pub mod delivery_fault;
 pub mod delivery_fb_health;
 pub mod delivery_handlers;
 pub(crate) mod delivery_helpers;

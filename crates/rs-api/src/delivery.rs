@@ -13,7 +13,7 @@ use rs_core::config::Config;
 use rs_core::db;
 
 pub(crate) use crate::delivery_helpers::{
-    build_vps_endpoint_entry, is_delivery_active, is_delivery_or_spawning,
+    VpsEndpointSwitches, build_vps_endpoint_entry, is_delivery_active, is_delivery_or_spawning,
     is_permanent_hetzner_error,
 };
 
@@ -750,7 +750,7 @@ impl DeliveryOrchestrator {
                     ep,
                     chunk_format,
                     ep_start,
-                    self.config.delivery.youtube_backup_ingest,
+                    VpsEndpointSwitches::for_event(&self.config, event_name),
                 )
             }).collect::<Vec<_>>(),
             "s3_config": {

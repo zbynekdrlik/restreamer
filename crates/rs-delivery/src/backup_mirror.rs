@@ -120,25 +120,40 @@ pub(crate) fn pusher_config(mirrored: bool) -> PusherConfig {
     }
 }
 
-/// THE one place a live or rescue pusher is built (#368): the primary to the
-/// endpoint URL, plus the backup mirror for a YouTube target. The mirror's
-/// state is published in the endpoint stats (`/api/status` `backup_ingest`).
-/// Nothing connects here: both pushers dial on their first chunk.
-pub(crate) async fn build_endpoint_pusher(target: &PushTarget, stats: &Stats) -> EndpointPusher {
+/// The primary and (for a YouTube target) backup `RtmpPusher` of `target`,
+/// with the endpoint's #469 fault hooks installed when it has them.
+fn endpoint_pushers(
+    target: &PushTarget,
+    faults: Option<&crate::ingest_fault::IngestFaults>,
+) -> (RtmpPusher, Option<RtmpPusher>) {
     let backup_url = backup_url_for(target);
     // #467: the two pushers of a mirrored endpoint keep their wire mapping
     // across a reconnect, so they stay in step with each other.
-    let primary = RtmpPusher::new(
+    let mut primary = RtmpPusher::new(
         build_rtmp_url(target.service_type, &target.stream_key),
         pusher_config(backup_url.is_some()),
     );
-    let backup = backup_url.map(|url| {
+    let mut backup = backup_url.map(|url| RtmpPusher::new(url, pusher_config(true)));
+    if let Some(faults) = faults {
+        primary.set_fault_hook(faults.hook(Ingest::Primary).clone());
+        if let Some(backup) = backup.as_mut() {
+            backup.set_fault_hook(faults.hook(Ingest::Backup).clone());
+        }
+    }
+    (primary, backup)
+}
+
+/// THE one place a live or rescue pusher is built (#368): the primary to the
+/// endpoint URL, plus the backup mirror for a YouTube target. The mirror's
+/// state is published in the endpoint stats (`/api/status` `backup_ingest`).
+/// Nothing connects here: both pushers dial on their first chunk. An
+/// endpoint of the host's CI event gets its fault hooks (#469).
+pub(crate) async fn build_endpoint_pusher(target: &PushTarget, stats: &Stats) -> EndpointPusher {
+    let faults = stats.lock().await.ingest_faults.clone();
+    let (primary, backup) = endpoint_pushers(target, faults.as_deref());
+    let backup = backup.map(|pusher| {
         tracing::info!(alias = %target.alias, "YouTube backup ingest mirror configured (#368)");
-        BackupMirror::spawn(
-            RtmpPusher::new(url, pusher_config(true)),
-            target.alias.clone(),
-            target.audit_ring.clone(),
-        )
+        BackupMirror::spawn(pusher, target.alias.clone(), target.audit_ring.clone())
     });
     stats.lock().await.backup_ingest = backup.as_ref().map(BackupMirror::state);
     TeePusher::new(primary, backup)
@@ -190,7 +205,7 @@ impl Default for BackupMirrorState {
 }
 
 impl BackupMirrorState {
-    fn note_pushed(&self, reconnect_count: u32, chunk_id: Option<i64>) {
+    pub(crate) fn note_pushed(&self, reconnect_count: u32, chunk_id: Option<i64>) {
         if let Some(id) = chunk_id {
             self.last_chunk_id.store(id, Ordering::Relaxed);
         }

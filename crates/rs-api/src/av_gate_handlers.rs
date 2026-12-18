@@ -7,6 +7,8 @@
 //! - `GET  /api/v1/av-gate/status` -> reconciled, holder, pending cleanups
 //! - `POST /api/v1/av-gate/session/{id}/clear-cleanup` -> the operator's
 //!   force-clear of a cleanup that can never succeed
+//! - `POST /api/v1/av-gate/session/{id}/fault` -> sever one ingest of the
+//!   session's event (#469, `delivery_fault.rs`)
 //!
 //! Auth, on top of the router-wide access gate: the request must come from the
 //! LAN (a tunneled request is refused even with a valid Cloudflare Access
@@ -44,7 +46,7 @@ use crate::state::AppState;
 /// A shorter token file is treated as not provisioned.
 pub const MIN_TOKEN_CHARS: usize = 32;
 
-type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
+pub(crate) type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
 
 #[derive(Debug, Deserialize)]
 struct CreateRequest {
@@ -91,7 +93,7 @@ pub(crate) fn tokens_match(given: &str, expected: &str) -> bool {
     Sha256::digest(given.as_bytes()) == Sha256::digest(expected.as_bytes())
 }
 
-fn error(status: StatusCode, code: &str, detail: impl Into<String>) -> Response {
+pub(crate) fn error(status: StatusCode, code: &str, detail: impl Into<String>) -> Response {
     (
         status,
         Json(json!({ "error": code, "detail": detail.into() })),
@@ -101,7 +103,7 @@ fn error(status: StatusCode, code: &str, detail: impl Into<String>) -> Response 
 
 /// Why a request was refused before it reached the session API.
 #[derive(Debug, PartialEq, Eq)]
-enum Denied {
+pub(crate) enum Denied {
     NotLan,
     NotProvisioned(String),
     Unauthorized,
@@ -132,8 +134,13 @@ impl IntoResponse for Denied {
     }
 }
 
-/// LAN origin + the bearer token.
-async fn authorize(state: &AppState, peer: &Peer, headers: &HeaderMap) -> Result<(), Denied> {
+/// LAN origin + the bearer token. Also guards the session's fault route
+/// (`delivery_fault::av_gate_session_fault`, #469).
+pub(crate) async fn authorize(
+    state: &AppState,
+    peer: &Peer,
+    headers: &HeaderMap,
+) -> Result<(), Denied> {
     let addr = peer.as_ref().map(|Extension(ConnectInfo(a))| a);
     if classify(addr, headers) != Origin::Local {
         warn!("av-gate: refused a non-LAN request");

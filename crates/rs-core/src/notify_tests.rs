@@ -111,6 +111,28 @@ fn classify_maps_outage_and_recovery_actions() {
     assert!(classify(Action::DiskCachePushSample).is_none());
 }
 
+/// #469: the CI gate severs `e2e rtmp`'s primary and backup ingest. Neither
+/// the injected deaths nor the fault rows themselves may page the owner,
+/// on any event: a push death is not a notifier signal, so the only real
+/// outage alert stays the outage it causes (none for a fast reconnect).
+#[test]
+fn an_injected_ingest_death_never_pages() {
+    for action in [
+        Action::FaultInjected,
+        Action::FaultInjectionRequested,
+        Action::EndpointRtmpPushDied,
+        Action::EndpointBackupPushDied,
+    ] {
+        assert!(classify(action).is_none(), "{action:?} must not page");
+        let mut n = notifier();
+        assert!(
+            n.observe(&row_ep(action, "e2e rtmp"), Some("Nedeľa"))
+                .is_none(),
+            "{action:?} on a church event must not page"
+        );
+    }
+}
+
 #[test]
 fn ingest_skew_onset_alerts_then_recovery_rearms() {
     let mut n = notifier();
