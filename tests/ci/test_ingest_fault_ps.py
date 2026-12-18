@@ -313,6 +313,39 @@ def unreadable_input_case(tmp: Path) -> None:
           and "FAILED: (#469) an audit answer was unreadable" in out, (code, out))
 
 
+def excuse_cases(tmp: Path) -> None:
+    """Get-StallExcusedStreams hands the sample's YouTube status to the gate script
+    and returns the titles it excused (#469: the stall window's starved stream)."""
+    d = tmp / "excuse"
+    d.mkdir()
+
+    def call(streams: object) -> tuple[int, str]:
+        doc = json.dumps(streams if isinstance(streams, dict) else {"streams": streams})
+        return run_ps(f"$yt = '{doc}' | ConvertFrom-Json\n"
+                      f"$t = @(Get-StallExcusedStreams -Status $yt -Alias '{fx.ALIAS}' "
+                      f"-Dir '{d}' -Sample 15)\n"
+                      "Write-Host \"titles=[$($t -join '|')] count=$($t.Count)\"")
+
+    starved = "videoIngestionStarved"
+    code, out = call([fx.yt_stream(fx.ALIAS, "bad", starved), fx.yt_stream("other", "good")])
+    check("excuse: the stalled endpoint's starved stream is excused and logged", code == 0
+          and "titles=[e2e rtmp] count=1" in out
+          and "sample 15: #469 excused: 'e2e rtmp' health=bad issues=videoIngestionStarved" in out,
+          (code, out))
+
+    code, out = call([fx.yt_stream(fx.ALIAS, "bad", starved, "bitrateLow")])
+    check("excuse: any other issue -> nothing excused", code == 0
+          and "titles=[] count=0" in out and "#469 excused" not in out, (code, out))
+
+    code, out = call([fx.yt_stream(fx.ALIAS, "good")])
+    check("excuse: a good stream -> nothing excused", code == 0
+          and "titles=[] count=0" in out, (code, out))
+
+    code, out = call({"items": []})
+    check("excuse: an unreadable YouTube status fails the gate", code != 0
+          and "FAILED: (#469) the stall excuse could not read" in out, (code, out))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -321,6 +354,7 @@ def main() -> int:
         log_cases(tmp)
         deaths_cases(tmp)
         unreadable_input_case(tmp)
+        excuse_cases(tmp)
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall ingest-fault.ps1 cases pass")
     return 1 if FAILS else 0
 

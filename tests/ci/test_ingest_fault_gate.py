@@ -38,11 +38,18 @@ def check(name: str, cond: bool, detail: object = "") -> None:
 
 # --- the rs-delivery line formats ----------------------------------------------
 
-def push(ingest: str, cid: int, first_ts: int, alias: str = ALIAS) -> tuple[str, str]:
-    """chunk_push_log.rs `chunk_push_line` (golden: `chunk_push`)."""
+# The wall clock of wire ts 0: a push paced in real time starts at T0 + first_ts.
+WALL0 = 1793139459000
+
+
+def push(ingest: str, cid: int, first_ts: int, alias: str = ALIAS,
+         late_ms: int = 0) -> tuple[str, str]:
+    """chunk_push_log.rs `chunk_push_line` (golden: `chunk_push`). The push starts
+    in real time, `late_ms` after it (a pause of the pusher before this chunk)."""
+    start = WALL0 + first_ts + late_ms
     return ("chunk_push", f"chunk_push alias={alias} ingest={ingest} chunk_id={cid} "
-            f"first_ts={first_ts} last_ts={first_ts + 1980} start_unix_ms=1793139500000 "
-            f"end_unix_ms=1793139500990")
+            f"first_ts={first_ts} last_ts={first_ts + 1980} start_unix_ms={start} "
+            f"end_unix_ms={start + 990}")
 
 
 def fault(ingest: str, last: int | str, alias: str = ALIAS) -> tuple[str, str]:
@@ -384,6 +391,121 @@ def stall_cases(tmp: Path) -> None:
     check("stall: a clip segment's drop line (chunk_id=-) names no jump", code == 0
           and out["dropped_after_stall"] == [35], (code, out, err))
 
+    # The primary must keep real time from the stall on: the gate excuses YouTube's
+    # videoIngestionStarved for the stalled endpoint over the same span, so a pause
+    # of the PRIMARY there would otherwise go unseen.
+    code, out, err = run_stall(tmp, stall_log())
+    check("stall: the primary kept real time -> its offset spread is reported",
+          code == 0 and (out or {}).get("primary_offset_spread_ms") == 0, (code, out, err))
+
+    def primary_late(lines, late: dict[int, int]):
+        """`lines` with the primary push of each chunk in `late` started that late."""
+        out = []
+        for x in lines:
+            c = chunk_of(x)
+            out.append(push("primary", c, ts(c), late_ms=late[c]) if c in late else x)
+        return out
+
+    paused = primary_late(stall_log(), {c: 1500 for c in range(33, 43)})
+    code, out, err = run_stall(tmp, paused)
+    check("stall: the primary paused 1.5 s after the stall -> fail", code == 1
+          and "the primary did not keep real time after the stall" in err
+          and (out or {}).get("primary_offset_spread_ms") == 1500, (code, out, err))
+
+    jitter = primary_late(stall_log(), {c: 300 * (c % 2) for c in range(25, 43)})
+    code, out, err = run_stall(tmp, jitter)
+    check("stall: 300 ms of push jitter is real time -> pass", code == 0
+          and (out or {}).get("primary_offset_spread_ms") == 300, (code, out, err))
+
+    early = primary_late(stall_log(), {c: (-1781 if c < 28 else 0) for c in range(25, 43)})
+    code, out, err = run_stall(tmp, early)
+    check("stall: a primary jump BEFORE the stall (a sever) is not this check's -> pass",
+          code == 0 and (out or {}).get("primary_offset_spread_ms") == 0, (code, out, err))
+
+    alone = stall_log()[:stall_log().index(stalled()) + 1]
+    code, _, err = run_stall(tmp, alone)
+    check("stall: no primary push after the stall -> fail", code == 1
+          and "no primary push after the stall" in err, (code, err))
+
+
+def chunk_of(line: tuple[str, str]) -> int | None:
+    """The chunk id of a primary `e2e rtmp` chunk_push fixture line, else None."""
+    m = gate.CHUNK_PUSH.match(line[1])
+    if m is None or m["alias"] != ALIAS or m["ingest"] != "primary" or m["id"] == "-":
+        return None
+    return int(m["id"])
+
+
+# --- the YouTube excuse inside the stall window ---------------------------------
+
+def yt_stream(title: str, health: str, *types: str, status: str = "active") -> dict:
+    """One stream of the host `/api/v1/youtube/status` answer (youtube.rs)."""
+    return {"title": title, "stream_status": status, "health_status": health,
+            "configuration_issues": [{"type": t, "severity": "error", "reason": t}
+                                     for t in types]}
+
+
+def excused(out: dict | None) -> list[dict] | None:
+    return (out or {}).get("excused")
+
+
+def titles(out: dict | None) -> list[str] | None:
+    got = excused(out)
+    return None if got is None else [e.get("title") for e in got]
+
+
+def run_starved(tmp: Path, streams, alias: str = ALIAS):
+    doc = streams if isinstance(streams, (dict, str)) else {"streams": streams}
+    return run(tmp, "starved", "--alias", alias, youtube=doc)
+
+
+def starved_cases(tmp: Path) -> None:
+    starved = "videoIngestionStarved"
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", starved),
+                                       yt_stream("Default stream key", "good")])
+    check("starved: the stalled endpoint's stream, starved only -> excused", code == 0
+          and titles(out) == [ALIAS]
+          and excused(out)[0].get("health") == "bad"
+          and excused(out)[0].get("issues") == [starved], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad")])
+    check("starved: bad health before YouTube lists the issue -> excused", code == 0
+          and titles(out) == [ALIAS], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "ok", starved)])
+    check("starved: the issue on a still-ok stream -> excused", code == 0
+          and titles(out) == [ALIAS], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "good")])
+    check("starved: a good stream without issues needs no excuse", code == 0
+          and excused(out) == [], (code, out, err))
+
+    for types, name in (((starved, "bitrateLow"), "starved + bitrateLow"),
+                        (("videoIngestionFasterThanRealtime",), "faster than real time"),
+                        (("videoResolutionMismatch",), "a primary/backup mismatch")):
+        code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", *types)])
+        check(f"starved: {name} is not the stall's hole -> not excused", code == 0
+              and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream("YT-BB-RTMP", "bad", starved)])
+    check("starved: another stream starved -> not excused", code == 0
+          and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", starved, status="inactive")])
+    check("starved: an inactive stream is not excused (no active stream fails apart)",
+          code == 0 and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [{"title": ALIAS, "stream_status": "active",
+                                        "health_status": "bad",
+                                        "configuration_issues": None}])
+    check("starved: configuration_issues null reads as none -> excused", code == 0
+          and titles(out) == [ALIAS], (code, out, err))
+
+    for doc, name in (({"items": []}, "no streams"), ("[]", "not an object"),
+                      ({"streams": ["x"]}, "a stream that is no object")):
+        code, _, err = run_starved(tmp, doc)
+        check(f"starved: {name} -> exit 2", code == 2 and "unreadable input" in err, (code, err))
+
 
 def golden_cases() -> None:
     g = json.loads(GOLDEN.read_text())
@@ -393,8 +515,9 @@ def golden_cases() -> None:
           and cp["last_ts"] == cp["first_ts"] + 1980, cp)
     m = gate.CHUNK_PUSH.match(cp["line"])
     check("golden: the gate parses the chunk_push line", m is not None
-          and (m["alias"], m["ingest"], m["id"], m["first"])
-          == (cp["alias"], cp["ingest"], str(cp["chunk_id"]), str(cp["first_ts"])), cp)
+          and (m["alias"], m["ingest"], m["id"], m["first"], m.groupdict().get("start"))
+          == (cp["alias"], cp["ingest"], str(cp["chunk_id"]), str(cp["first_ts"]),
+              str(cp["start_unix_ms"])), cp)
     check("golden: the fault_injected fixture is the Rust line",
           fault(fi["ingest"], fi["last_pushed_chunk_id"], fi["alias"])[1] == fi["line"], fi)
     m = gate.FAULT.match(fi["line"])
@@ -549,6 +672,7 @@ def main() -> int:
         log_cases(tmp)
         align_cases(tmp)
         stall_cases(tmp)
+        starved_cases(tmp)
         deaths_cases(tmp)
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall ingest fault gate cases pass")
     return 1 if FAILS else 0
