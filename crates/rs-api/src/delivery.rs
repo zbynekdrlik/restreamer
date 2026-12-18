@@ -12,6 +12,7 @@ use rs_core::audit::{Action, AuditRow, RateLimiter, Severity, Source};
 use rs_core::config::Config;
 use rs_core::db;
 
+use crate::delivery_helpers::{LiveEdgeStart, live_edge_start};
 pub(crate) use crate::delivery_helpers::{
     VpsEndpointSwitches, build_vps_endpoint_entry, is_delivery_active, is_delivery_or_spawning,
     is_permanent_hetzner_error,
@@ -716,20 +717,35 @@ impl DeliveryOrchestrator {
             start_chunk_id = db::compute_target_start_chunk(&self.pool, event_id).await?;
             // Orphan DB rows from prior s3_cleared can point at chunks
             // that no longer exist on S3; advance to the first chunk_id
-            // that actually exists or the producer hangs (#174).
+            // that actually exists or the producer hangs (#174). Only to a
+            // key of THIS session: an upload of a cleared session can land
+            // after the start's wipe, and its old number is no start (#472).
             if let Ok(s3) = rs_endpoint::s3::S3Client::new(&self.config.s3) {
                 let p = self.config.event_s3_prefix(event_name);
                 match s3.find_first_chunk_id_at_or_after(&p, start_chunk_id).await {
-                    Ok(Some(actual)) if actual != start_chunk_id => {
-                        info!(
-                            event_id,
-                            was = start_chunk_id,
-                            actual,
-                            "advanced to first S3 chunk"
-                        );
-                        start_chunk_id = actual;
+                    Ok(first) => {
+                        let session_max =
+                            db::get_latest_sequence_number_for_event(&self.pool, event_id).await?;
+                        match live_edge_start(start_chunk_id, first, session_max) {
+                            LiveEdgeStart::Target => {}
+                            LiveEdgeStart::Advance(actual) => {
+                                info!(
+                                    event_id,
+                                    was = start_chunk_id,
+                                    actual,
+                                    "advanced to first S3 chunk"
+                                );
+                                start_chunk_id = actual;
+                            }
+                            LiveEdgeStart::IgnoreStray(stray) => warn!(
+                                event_id,
+                                target = start_chunk_id,
+                                stray,
+                                ?session_max,
+                                "ignored an S3 chunk beyond this session (#472): a stray of a cleared session, not the start"
+                            ),
+                        }
                     }
-                    Ok(_) => {}
                     Err(e) => warn!(event_id, "S3 LIST validation failed: {e}"),
                 }
             }

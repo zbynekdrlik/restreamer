@@ -492,3 +492,35 @@ async fn compute_target_start_chunk_skips_unsent_chunks() {
         .unwrap();
     assert_eq!(start, 6, "latest sent=5 (unsent ignored): must return 6");
 }
+
+#[tokio::test]
+async fn record_upload_success_reports_a_row_cleared_under_the_put() {
+    // #472: a stream (re)start deletes the event's chunk rows while the
+    // uploader can still hold one of them in an S3 PUT. The uploader must
+    // learn that its row is gone, or the key it wrote stays in S3 as a stray.
+    let pool = db::create_memory_pool().await.unwrap();
+    db::run_migrations(&pool).await.unwrap();
+    db::upsert_client_profile(&pool, "test-uuid").await.unwrap();
+    let event_id = db::upsert_streaming_event(&pool, "evt").await.unwrap();
+
+    let kept = insert_chunk(&pool, event_id, "/tmp/k", 100, "m", 2000)
+        .await
+        .unwrap();
+    assert_eq!(
+        db::record_upload_success(&pool, kept, 1, 50).await.unwrap(),
+        1,
+        "an upload of a live row updates that row"
+    );
+
+    let cleared = insert_chunk(&pool, event_id, "/tmp/c", 100, "m", 2000)
+        .await
+        .unwrap();
+    db::delete_chunks_for_event(&pool, event_id).await.unwrap();
+    assert_eq!(
+        db::record_upload_success(&pool, cleared, 2, 50)
+            .await
+            .unwrap(),
+        0,
+        "an upload whose row was cleared under the PUT must report it"
+    );
+}

@@ -177,12 +177,16 @@ pub async fn pick_next_uploadable_chunk(
 /// stepback (`compute_live_stepback_start_chunk`) only counts chunks whose
 /// `sent_at` is inside the current delivery session. A NULL here made every
 /// mid-run add start at the live edge (#445).
+///
+/// Returns the rows it updated. 0 means the row is gone: a stream (re)start
+/// cleared the event's chunks while this upload was in flight, so the key it
+/// wrote belongs to no session (#472).
 pub async fn record_upload_success(
     pool: &SqlitePool,
     chunk_id: i64,
     completed_at_ms: i64,
     duration_ms: i64,
-) -> Result<()> {
+) -> Result<u64> {
     sqlx::query(
         "UPDATE chunk_records
          SET sent = 1,
@@ -198,7 +202,7 @@ pub async fn record_upload_success(
     .bind(duration_ms)
     .execute(pool)
     .await?;
-    Ok(())
+    Ok(1)
 }
 
 /// Reset abandoned in_process=1 claims left by prior runs/crashes.
