@@ -313,18 +313,20 @@ pub fn classify_s3_fetch_error(msg: &str) -> &'static str {
 /// `msg` with the digits of every `chunk <id>` replaced by `#` (#459 review).
 fn without_chunk_ids(msg: &str) -> String {
     const MARK: &str = "chunk ";
+    // One pass over the pieces between the marks: no hand-advanced cursor,
+    // so no mutant of the arithmetic can loop forever (a `find` + `split_at`
+    // loop hung as a TIMEOUT in the PR mutation gate, run 50181566896).
+    let mut pieces = msg.split(MARK);
     let mut out = String::with_capacity(msg.len());
-    let mut rest = msg;
-    while let Some(at) = rest.find(MARK) {
-        let (head, tail) = rest.split_at(at + MARK.len());
-        out.push_str(head);
-        let id_len = tail.len() - tail.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    out.push_str(pieces.next().unwrap_or_default());
+    for piece in pieces {
+        out.push_str(MARK);
+        let id_len = piece.len() - piece.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         if id_len > 0 {
             out.push('#');
         }
-        rest = &tail[id_len..];
+        out.push_str(&piece[id_len..]);
     }
-    out.push_str(rest);
     out
 }
 
