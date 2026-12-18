@@ -47,10 +47,16 @@ fn chunker_chunk(from: u32, to: u32) -> Vec<u8> {
 }
 
 /// A pusher whose session opened its first mapping (base 1) and set its
-/// pacing anchor, as `push_flv_bytes` does on the first connect.
+/// pacing anchor, as `push_flv_bytes` does on the first connect, 10 s ago:
+/// a backup only drops chunks it lags behind, so its pacing clock is ahead
+/// of everything these tests map.
 fn connected_pusher() -> RtmpPusher {
     let mut p = RtmpPusher::new("rtmp://x:1935/a/b".into(), PusherConfig::default());
-    p.state.pacing_anchor = Some(Instant::now());
+    p.state.pacing_anchor = Some(
+        Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .expect("the test host has been up for 10 s"),
+    );
     p.begin_new_mapping();
     p
 }
