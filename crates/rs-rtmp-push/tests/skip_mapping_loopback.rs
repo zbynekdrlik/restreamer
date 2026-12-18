@@ -3,8 +3,8 @@
 //!
 //! The YouTube backup ingest drops the stale chunks of its full queue when
 //! it falls behind (#437), and any push can die mid-chunk. Before #467 the
-//! backup then started a NEW mapping of its own (base = its own last output
-//! + 1) while the primary kept its mapping, and the two ingests carried
+//! backup then started a NEW mapping of its own (base: its own last output
+//! plus 1) while the primary kept its mapping, and the two ingests carried
 //! every later chunk at different wire ts. `RtmpPusher::skip_flv_bytes`
 //! (the dropped chunk's `timeline_skeleton`) and `RtmpPusher::skip_unsent`
 //! (the rest of a cut-off chunk) map those tags without sending them, so the
