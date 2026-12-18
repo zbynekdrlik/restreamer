@@ -122,7 +122,7 @@ pub(crate) fn pusher_config(mirrored: bool) -> PusherConfig {
 
 /// The primary and (for a YouTube target) backup `RtmpPusher` of `target`,
 /// with the endpoint's #469 fault hooks installed when it has them.
-pub(crate) fn endpoint_pushers(
+fn endpoint_pushers(
     target: &PushTarget,
     faults: Option<&crate::ingest_fault::IngestFaults>,
 ) -> (RtmpPusher, Option<RtmpPusher>) {

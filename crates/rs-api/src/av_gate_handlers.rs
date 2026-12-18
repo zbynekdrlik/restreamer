@@ -93,7 +93,7 @@ pub(crate) fn tokens_match(given: &str, expected: &str) -> bool {
     Sha256::digest(given.as_bytes()) == Sha256::digest(expected.as_bytes())
 }
 
-fn error(status: StatusCode, code: &str, detail: impl Into<String>) -> Response {
+pub(crate) fn error(status: StatusCode, code: &str, detail: impl Into<String>) -> Response {
     (
         status,
         Json(json!({ "error": code, "detail": detail.into() })),

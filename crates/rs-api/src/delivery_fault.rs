@@ -29,6 +29,7 @@ use serde::Deserialize;
 
 use crate::access::{Origin, classify};
 use crate::av_gate::SessionState;
+use crate::av_gate_handlers;
 use crate::delivery_fast_delay::{VPS_API_PORT, forward_to_event_vps};
 use crate::delivery_helpers::fault_injection_enabled;
 use crate::state::AppState;
@@ -190,29 +191,23 @@ struct SessionFaultRequest {
     ingest: String,
 }
 
-fn av_gate_error(status: StatusCode, code: &str, detail: impl Into<String>) -> Response {
-    (
-        status,
-        Json(serde_json::json!({ "error": code, "detail": detail.into() })),
-    )
-        .into_response()
-}
-
 /// `POST /api/v1/av-gate/session/{id}/fault` `{alias, ingest}`: the av-gate
 /// auth (LAN + token), then [`session_fault`].
 pub async fn av_gate_session_fault(
     State(state): State<AppState>,
-    peer: crate::av_gate_handlers::Peer,
+    peer: av_gate_handlers::Peer,
     headers: HeaderMap,
     UrlPath(id): UrlPath<String>,
     body: Bytes,
 ) -> Response {
-    if let Err(denied) = crate::av_gate_handlers::authorize(&state, &peer, &headers).await {
+    if let Err(denied) = av_gate_handlers::authorize(&state, &peer, &headers).await {
         return denied.into_response();
     }
     let req: SessionFaultRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
-        Err(e) => return av_gate_error(StatusCode::BAD_REQUEST, "bad_request", e.to_string()),
+        Err(e) => {
+            return av_gate_handlers::error(StatusCode::BAD_REQUEST, "bad_request", e.to_string());
+        }
     };
     session_fault(&state, &id, &req.alias, &req.ingest, VPS_API_PORT).await
 }
@@ -230,15 +225,19 @@ pub(crate) async fn session_fault(
 ) -> Response {
     let row = match store::get(&state.pool, id).await {
         Ok(Some(row)) => row,
-        Ok(None) => return av_gate_error(StatusCode::NOT_FOUND, "not_found", id),
+        Ok(None) => return av_gate_handlers::error(StatusCode::NOT_FOUND, "not_found", id),
         Err(e) => {
-            return av_gate_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string());
+            return av_gate_handlers::error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                e.to_string(),
+            );
         }
     };
     let event_id = match row.event_id {
         Some(event_id) if row.state == SessionState::Ready.as_str() => event_id,
         _ => {
-            return av_gate_error(
+            return av_gate_handlers::error(
                 StatusCode::CONFLICT,
                 "not_ready",
                 format!("session {id} is '{}'", row.state),
@@ -253,7 +252,7 @@ pub(crate) async fn session_fault(
     };
     match relay_sever(state, &target, vps_port).await {
         Ok(body) => Json(body).into_response(),
-        Err((status, msg)) => av_gate_error(status, "fault_refused", msg),
+        Err((status, msg)) => av_gate_handlers::error(status, "fault_refused", msg),
     }
 }
 
