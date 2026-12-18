@@ -127,6 +127,12 @@ baseline-relative, so none of them saw it.
     chunk whose id is not the previous live id + 1 (`ChunkContinuity`): a
     skipped 2 s chunk is a +2 s source step below the 30 s re-anchor bound,
     so without it `pace_tag` slept 2 s and YouTube froze (PP 25.11.2026).
+    Only the CONSUMER's gaps are gaps (#467): two twin pushers stay in step
+    only while they map the same tags in the same order, so a chunk one of
+    them does not send is still mapped (`skip_flv_bytes` with its
+    `timeline_skeleton`, `skip_unsent` for the rest of a cut-off push;
+    same `map_media_tag`, same outlier clamp and re-anchor, same per-track
+    bookkeeping `note_output`, but no send, no pacing, no wire span).
     Outputs advance PER TAG (#124), so a mid-chunk re-anchor never goes
     backward.
   - It re-pins the origin with `robust_pin`: the min remaining media ts

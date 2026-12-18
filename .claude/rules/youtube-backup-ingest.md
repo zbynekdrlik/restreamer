@@ -47,11 +47,29 @@ a ~2 s content hole. Three layers fix it; keep all three.
   (`MirrorQueue`, bounded at `BACKUP_QUEUE_CHUNKS` whole chunks). **Full =
   drop the STALE queued chunks, queue the new one, count the drops** (#437).
   Dropping the NEW chunk kept a backup that fell behind full for good: it
-  skipped one chunk every ~6 (PP 25.11.2026). The mirror task tracks its own
-  chunk-id continuity and starts a new pusher mapping at a gap, so a catch-up
-  is a clean cut, never a 2 s pacing pause. A hung, slow or dead backup can
-  never delay or fail the primary. The backup has its own pusher, 30 s write timeout and the
+  skipped one chunk every ~6 (PP 25.11.2026). **#467: a dropped chunk keeps
+  its place in the queue as its `rs_rtmp_push::timeline_skeleton`** (same
+  tags, bodies cut to 2 bytes: type, ts and the codec-header flag are all
+  the mapping reads; a 4K chunk is a few KB), and the mirror maps it with
+  `skip_flv_bytes` without sending it. Only full chunks count against the
+  bound. A failed backup push maps the rest of its chunk (`skip_unsent`)
+  before the close. So the backup maps every offered chunk in order, like
+  the primary, and its catch-up goes forward on its UNCHANGED mapping, to
+  the primary's wire ts. Before #467 the mirror took its own drop for a
+  chunk-id gap and started a mapping of its own (base = its own last
+  output + 1): from then on the two ingests carried every chunk at
+  different wire ts. Its chunk-id continuity now only sees the consumer's
+  shared gaps. A hung, slow or dead backup can never delay or fail the
+  primary. The backup has its own pusher, 30 s write timeout and the
   primary's `reconnect_delay_ms` policy over its own streak.
+- **Mapping without sending needs a timeline** (`RtmpPusher::map_unsent`): a
+  pusher with no pacing anchor yet (never connected) maps nothing, so its
+  first push opens mapping and anchor together. Mapped-but-unsent content
+  moves the wire ts ahead of what this pusher sent, so its pacing waits it
+  out unless it is behind (a lagging backup is). That is why every offer
+  must be a chunk the primary maps in full: **never restart a push the
+  backup was already offered** (the keepalive bridge did, once a second,
+  see below).
 - **`close()` closes ONLY the primary**: it is the primary's reconnect hook
   after a push error, and the backup must stay up exactly then.
   `shutdown()` closes both and awaits the backup task; the rescue paths use
@@ -161,9 +179,27 @@ that channel's archive in ~11 s cuts. So:
   `the_sequence_headers_after_a_reconnect_ride_at_the_twins_chunk_start`
   (AAC header only: xiu parses synthetic NALUs after an AVC config and drops
   the session).
-- A gap (#437) still rebases both pushers alike, because both see the same ids.
+- A gap (#437) still rebases both pushers alike, from the same base: both
+  see the same ids and map the same chunks (the backup's drops as
+  skeletons). `push_chunk` calls `skip_unsent` on the primary when the
+  backup carries the failed chunk, so a gap right after it starts from the
+  base the backup has (the primary pauses for the unsent rest the backup
+  sent, as on the kept mapping without a gap).
+- **The keepalive freeze push runs to its end** (`keepalive_until_chunk`):
+  the escalation tick re-checks its gates without dropping the push; a real
+  chunk or a push error that cuts it calls `skip_unsent`. Before, past the
+  escalation deadline (a trickling producer) the tick restarted the freeze
+  every second, and the backup was offered a whole freeze per second while
+  the primary sent one second of each.
 - Tests: `rs-rtmp-push/tests/aligned_reconnect_loopback.rs` (twin vs broken
-  pusher on real xiu) and `backup_mirror_aligned_tests.rs`.
+  pusher on real xiu), `rs-rtmp-push/tests/skip_mapping_loopback.rs` (a
+  pusher that skipped chunks, or was cut mid-chunk, against a twin that
+  sent everything; chunks short enough that the skipped hole stays < 2 s,
+  or xiu drops the idle publisher), `backup_mirror_aligned_tests.rs`,
+  `backup_mirror_skip_tests.rs`, `keepalive_twin_tests.rs`.
+- Residual edges (accepted): a pusher whose FIRST connect fails opens its
+  mapping later than its twin and never aligns; a double fault (no backup
+  in step, so the re-send) still starts a new primary mapping.
 
 ## 3. Fast first reconnect (`rs_rtmp_push::reconnect_delay_ms`)
 
