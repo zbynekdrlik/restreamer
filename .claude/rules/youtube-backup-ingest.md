@@ -226,10 +226,14 @@ does, and a #467-class regression turns it red.
   unclassified in the outage notifier, and a CI `E2E-*` event never pages
   anyway (`an_injected_ingest_death_never_pages`).
 - **The gate (ci.yml "GATE: Sustained YT health ...").** It dot-sources
-  `scripts/ci/ingest-fault.ps1` (three functions; every decision is in the
-  Python script, the pwsh only moves HTTP answers into files and checks exit
-  codes; tested in real pwsh against a mock host + VPS by
-  `tests/ci/test_ingest_fault_ps.py`). Sample 6 severs the primary of
+  `scripts/ci/ingest-fault.ps1` (three functions; every judgement is in the
+  Python script, the pwsh moves HTTP answers into files, checks exit codes and
+  makes one decision, the `no_live_session` retry; tested in real pwsh against
+  a mock host + VPS by `tests/ci/test_ingest_fault_ps.py`). Every throw starts
+  `FAILED: (#469)`: the step's catch blocks rethrow only `^FAILED:` and turn
+  anything else into a warning, so the severs and the log check also sit
+  outside any `try` (the guard pins both), and `$faultLogSample` must lie
+  inside the `$samples` window (a runtime throw). Sample 6 severs the primary of
   `e2e rtmp`, sample 8 (60 s later) its backup, both first in the sample so a
   tolerated YT blip's `continue` never skips them. A 409 `no_live_session`
   (the ingest is between two sessions) gets ONE retry 5 s later; any other
@@ -246,9 +250,12 @@ does, and a #467-class regression turns it red.
   logs its carries / re-send decision and the sever handler logs
   `fault_injected`, two tasks: the decision can land a moment BEFORE the
   fault line. So the carries line must name a chunk id greater than the
-  fault line's `last_pushed_chunk_id`, and a re-send of such an id fails
-  wherever it sits. Only a fault line without an id (`-`) falls back to the
-  line order.
+  fault line's `last_pushed_chunk_id`, at most `SEVERED_SPAN` (2) past it (a
+  push can complete between the handler's snapshot and the sever; a carries
+  line for a later chunk belongs to a later, real death), and a re-send of any
+  later id fails wherever it sits. Only a fault line without an id (`-`)
+  falls back to the line order. A `fault_injected` row without an endpoint
+  fails the deaths check.
 - **The death gate stays strict.** `ingest_fault_gate.py deaths` pairs each
   primary `fault_injected` row with ONE `endpoint_rtmp_push_died` row of its
   endpoint within [-5 s, +30 s] and prints the excused AND the net death

@@ -1652,6 +1652,7 @@ jobs:
             "\$faultAlias = 'e2e rtmp'" \
             "\$faultPlan = @{ 6 = 'primary'; 8 = 'backup' }" \
             '$faultLogSample = 11' \
+            'if ($faultLogSample -gt $samples) { throw "FAILED: (#469) the log check sample $faultLogSample lies past the $samples samples of the window" }' \
             'if ($faultPlan.ContainsKey($i)) { Invoke-IngestSever -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -Ingest $faultPlan[$i] }' \
             'if ($i -eq $faultLogSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check log }' \
             'Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check align' \
@@ -1663,11 +1664,12 @@ jobs:
             fi
           done
           # The severs and the log check open each sample, before any `continue` (a
-          # tolerated YT blip) could skip them; the alignment re-check follows the
-          # loop, and the death counts follow it.
-          order=$(awk '/for \(\$i = 1; \$i -le \$samples; \$i\+\+\)/{inloop=1} inloop && /Invoke-IngestSever -HostBase/{print "sever"} inloop && /-Check log }$/{print "log"} inloop && /^ *continue$/{print "continue"; exit}' <<<"$STEP" | tr '\n' ' ')
-          if [ "$order" != "sever log continue " ]; then
-            echo "ERROR (#469): the severs and the log check must open each sample, before the first continue (got: $order)."
+          # tolerated YT blip) could skip them and outside any `try` (whose catch
+          # would turn their failure into a warning); the alignment re-check
+          # follows the loop, and the death counts follow it.
+          order=$(awk '/for \(\$i = 1; \$i -le \$samples; \$i\+\+\)/{inloop=1} inloop && /Invoke-IngestSever -HostBase/{print "sever"} inloop && /-Check log }$/{print "log"} inloop && /^ *try \{$/{print "try"; exit} inloop && /^ *continue$/{print "continue"; exit}' <<<"$STEP" | tr '\n' ' ')
+          if [ "$order" != "sever log try " ]; then
+            echo "ERROR (#469): the severs and the log check must open each sample, before the first try / continue (got: $order)."
             fail=1
           fi
           tail_order=$(awk '/Write-Host "  sample \$i\/\$samples ok/{print "loop-end"} /-Check align$/{print "align"} /= Get-NetPushDeaths /{print "deaths"}' <<<"$STEP" | tr '\n' ' ')
@@ -5151,6 +5153,7 @@ jobs:
           $faultAlias = 'e2e rtmp'
           $faultPlan = @{ 6 = 'primary'; 8 = 'backup' }
           $faultLogSample = 11
+          if ($faultLogSample -gt $samples) { throw "FAILED: (#469) the log check sample $faultLogSample lies past the $samples samples of the window" }
           $faultDir = Join-Path $env:RUNNER_TEMP "ingest-fault-469"
           New-Item -ItemType Directory -Force -Path $faultDir | Out-Null
 

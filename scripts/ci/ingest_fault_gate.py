@@ -14,11 +14,12 @@ This script judges what the VPS did with it.
           - after each sever, at least --min-common chunk ids went out on both
             ingests (the check saw the ingests reconnect, not an empty window);
           - the backup carried the primary's failed chunk (the #467 decision
-            line) and no "re-sending the failed chunk" line names the
-            endpoint, both for chunk ids AFTER the one the primary had last
-            pushed when it was severed (the fault line's
-            `last_pushed_chunk_id`): the push task can log its decision a
-            moment before the handler logs the sever.
+            line, for one of the SEVERED_SPAN ids after the fault line's
+            `last_pushed_chunk_id`: a carries line for a later chunk belongs
+            to a later, real death), and no "re-sending the failed chunk"
+            line names the endpoint for any id after that one. Both are
+            keyed on chunk ids, not line order: the push task can log its
+            decision a moment before the handler logs the sever.
   align   The same log at the end of the window: every chunk id pushed on
           both ingests still has the same first_ts (no fault lines needed, so
           an evicted sever line cannot fail it).
@@ -168,6 +169,11 @@ def common_after(facts: LogFacts, index: int) -> int:
     return len(after["primary"] & after["backup"])
 
 
+# The severed chunk is the one after the ingest's last pushed id, or the one
+# after that when a push completed between the handler's snapshot and the sever.
+SEVERED_SPAN = 2
+
+
 def after_sever(lines: list[tuple[int, int]], at: int, last: int | None) -> list[int]:
     """The chunk ids of `lines` (index, id) that belong to the time after a sever:
     ids past the one the ingest had last pushed (wherever the line sits: the push
@@ -176,6 +182,14 @@ def after_sever(lines: list[tuple[int, int]], at: int, last: int | None) -> list
     if last is None:
         return [cid for i, cid in lines if i > at]
     return [cid for _, cid in lines if cid > last]
+
+
+def severed_chunk(carried: list[int], last: int | None) -> list[int]:
+    """The carried ids that can be the severed chunk itself; a later carries line
+    belongs to a later (real) death, which proves nothing about the injected one."""
+    if last is None:
+        return carried
+    return [cid for cid in carried if last < cid <= last + SEVERED_SPAN]
 
 
 def judge_align(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], dict]:
@@ -224,9 +238,9 @@ def judge_log(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], 
     resent = after_sever(facts.resends, primary_at, last)
     summary["carried_after_primary"] = carried
     summary["resent_after_primary"] = resent
-    if not carried:
-        fails.append("no \"the backup ingest carries the failed chunk\" line after the primary "
-                     "sever: the #467 decision never ran for the injected death")
+    if not severed_chunk(carried, last):
+        fails.append("no \"the backup ingest carries the failed chunk\" line for the chunk the "
+                     "primary sever killed: the #467 decision never ran for the injected death")
     if resent:
         fails.append(f"the primary re-sent chunk(s) {resent} after its sever although the "
                      "backup was in step (#467: the re-send shifts the primary)")
@@ -297,6 +311,11 @@ def match_deaths(faults: list[Row], deaths: list[Row], window: timedelta) -> tup
 def judge_deaths(faults: list[Row], primary_deaths: list[Row], backup_deaths: list[Row],
                  window: timedelta) -> tuple[list[str], dict]:
     fails: list[str] = []
+    nameless = [f for f in faults if not f.endpoint]
+    if nameless:
+        fails.append(f"{len(nameless)} fault_injected row(s) name no endpoint: their deaths "
+                     "cannot be told from a real one")
+        faults = [f for f in faults if f.endpoint]
     by_ingest = {ing: [f for f in faults if f.ingest == ing] for ing in INGESTS}
     odd = [f for f in faults if f.ingest not in INGESTS]
     if odd:

@@ -4,8 +4,12 @@
 # its backup ingest, through the host's LAN-only relay; the VPS shuts the live
 # socket of that ingest down, so its in-flight write fails like the 17.12.2026
 # Broken pipe. ingest_fault_gate.py (next to this file) judges the VPS log and
-# the injected deaths. Every decision lives in that tested Python script; this
-# file only moves HTTP answers into files and checks exit codes.
+# the injected deaths; every judgement lives in that tested Python script. This
+# file moves HTTP answers into files, checks exit codes, and makes one decision
+# of its own: a sever refused with `no_live_session` is retried once.
+#
+# Every failure throws a message starting `FAILED: (#469)`: the sustained step's
+# catch blocks rethrow only `^FAILED:` and turn anything else into a warning.
 #
 # Tested by tests/ci/test_ingest_fault_ps.py (mock host + VPS, real pwsh).
 
@@ -35,7 +39,7 @@ function Invoke-IngestSever {
         Start-Sleep -Seconds $RetryDelaySec
         continue
       }
-      throw "FAILED (#469): the $Ingest ingest of '$Alias' could not be severed: $($_.Exception.Message) $detail"
+      throw "FAILED: (#469) the $Ingest ingest of '$Alias' could not be severed: $($_.Exception.Message) $detail"
     }
   }
 }
@@ -52,10 +56,14 @@ function Test-IngestFaultLog {
     [Parameter(Mandatory = $true)][ValidateSet("log", "align")][string]$Check
   )
   $logFile = Join-Path $Dir "vps-log-$Check.json"
-  Invoke-WebRequest -Uri "$VpsBase/api/logs?limit=20000" -Headers $Headers -TimeoutSec 60 -OutFile $logFile
+  try {
+    Invoke-WebRequest -Uri "$VpsBase/api/logs?limit=20000" -Headers $Headers -TimeoutSec 60 -OutFile $logFile
+  } catch {
+    throw "FAILED: (#469) the VPS log could not be read for the '$Check' check: $($_.Exception.Message) $($_.ErrorDetails.Message)"
+  }
   python3 $script:IngestFaultGate $Check --log $logFile --alias $Alias
   if ($LASTEXITCODE -ne 0) {
-    throw "FAILED (#469): the VPS log check '$Check' of '$Alias' failed (exit $LASTEXITCODE, reasons above)"
+    throw "FAILED: (#469) the VPS log check '$Check' of '$Alias' failed (exit $LASTEXITCODE, reasons above)"
   }
   $global:LASTEXITCODE = 0
   Write-Host "#469 VPS log check '$Check' of '$Alias': pass"
@@ -75,9 +83,16 @@ function Get-NetPushDeaths {
   $files = @{}
   foreach ($action in @("endpoint_rtmp_push_died", "fault_injected", "endpoint_backup_push_died")) {
     $files[$action] = Join-Path $Dir "audit-$action.json"
-    Invoke-WebRequest -Uri "$HostBase/api/v1/audit?event_id=$EventId&action=$action&since=$Since&limit=10000" -TimeoutSec 30 -OutFile $files[$action]
+    try {
+      Invoke-WebRequest -Uri "$HostBase/api/v1/audit?event_id=$EventId&action=$action&since=$Since&limit=10000" -TimeoutSec 30 -OutFile $files[$action]
+    } catch {
+      throw "FAILED: (#469) the $action audit rows could not be read: $($_.Exception.Message) $($_.ErrorDetails.Message)"
+    }
   }
   $out = python3 $script:IngestFaultGate deaths --faults $files["fault_injected"] --deaths $files["endpoint_rtmp_push_died"] --backup-deaths $files["endpoint_backup_push_died"]
+  if ($LASTEXITCODE -eq 2) {
+    throw "FAILED: (#469) an audit answer was unreadable (exit 2, reasons above)"
+  }
   if ($LASTEXITCODE -ne 0) {
     throw "FAILED: (#469) the injected deaths do not match their fault_injected rows (exit $LASTEXITCODE, reasons above)"
   }
