@@ -78,7 +78,7 @@ may only START and STOP OBS streaming. CI never kills, relaunches, schedules, re
     the job's OWN lease (same run_id/run_url and `GITHUB_JOB`), or Start and Republish would wait
     on themselves. test-integrity's rig-lease step checks Acquire < Start, Release > Stop as an
     always() step, and the secret. Tested by `tests/ci/test_rig_lease_hold.py` (14 scenarios).
-    The OBS-streaming jobs run on the stream box (`[self-hosted, windows, stream-lan]`), never on
+    The OBS-streaming jobs run on the stream box (`[self-hosted, linux, stream-lan]` since #417), never on
     dev1.
   - **AssertNotStreaming**: read-only. It fails when OBS streams, and only warns when OBS is
     unreachable.
@@ -337,8 +337,8 @@ UNKNOWN or refuses: CI fails closed there. restreamer reads ONLY that verdict.
     other loop that must keep beating needs the same pattern.
   - On stream.lan, `dev1` resolves through LLMNR (link-local first, TTL 10 s), about 2 s per
     lookup.
-  - To prove a guard scenario RED on PS 5.1, copy `tests/ci/` + `scripts/ci/` to stream.lan
-    and run them there with `C:\Python311\python.exe`. pwsh 7 on Linux uses HttpClient and
-    would not reproduce the PS 5.1 behavior.
+  - The PS 5.1 notes above date from the Windows stream box. Since #417 both stream boxes
+    run pwsh 7 on Ubuntu, so the mock tests under dev1's portable pwsh reproduce what CI
+    runs; prove a scenario RED there.
   - `tests/ci/test_program_audio_guard.py "<name part>"` runs only the matching scenarios.
     Use it to prove a scenario RED on an older guard.

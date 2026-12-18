@@ -233,7 +233,12 @@ does, and a #467-class regression turns it red.
   `FAILED: (#469)`: the step's catch blocks rethrow only `^FAILED:` and turn
   anything else into a warning, so the severs and the log check also sit
   outside any `try` (the guard pins both), and `$faultLogSample` must lie
-  inside the `$samples` window (a runtime throw). Sample 6 severs the primary of
+  inside the `$samples` window (a runtime throw).
+- **Assert a pwsh error by a SHORT prefix in the harness tests.** pwsh 7 wraps
+  the exception display at the terminal width (`ingest-fault.ps1:97 ... faul …`
+  on the next line), so a long expected message never matches the captured
+  output; match `FAILED: (#469) the injected deaths do not match`, not the
+  whole sentence. Sample 6 severs the primary of
   `e2e rtmp`, sample 8 (60 s later) its backup, both first in the sample so a
   tolerated YT blip's `continue` never skips them. A 409 `no_live_session`
   (the ingest is between two sessions) gets ONE retry 5 s later; any other
