@@ -3,10 +3,12 @@
 # The gate severs the YouTube primary ingest of one endpoint, then ~60 s later
 # its backup ingest, through the host's LAN-only relay; the VPS shuts the live
 # socket of that ingest down, so its in-flight write fails like the 17.12.2026
-# Broken pipe. ingest_fault_gate.py (next to this file) judges the VPS log and
-# the injected deaths; every judgement lives in that tested Python script. This
-# file moves HTTP answers into files, checks exit codes, and makes one decision
-# of its own: a sever refused with `no_live_session` is retried once.
+# Broken pipe. Later it STALLS the backup ingest past its queue bound (its sends
+# wait, nothing is cut): the backup-only gap of #467. ingest_fault_gate.py (next
+# to this file) judges the VPS log and the injected deaths; every judgement
+# lives in that tested Python script. This file moves HTTP answers into files,
+# checks exit codes, and makes one decision of its own: a fault refused with
+# `no_live_session` is retried once.
 #
 # Every failure throws a message starting `FAILED: (#469)`: the sustained step's
 # catch blocks rethrow only `^FAILED:` and turn anything else into a warning.
@@ -15,9 +17,33 @@
 
 $script:IngestFaultGate = Join-Path $PSScriptRoot "ingest_fault_gate.py"
 
-# Sever one ingest of $Alias on event $EventId's VPS. A refusal fails the gate,
-# except ONE retry when the ingest is between two sessions (`no_live_session`:
-# a real reconnect is in flight, the sever has nothing to shut down yet).
+# POST one fault to the host relay. A refusal fails the gate, except ONE retry
+# when the ingest is between two sessions (`no_live_session`: a real reconnect
+# is in flight, the fault has no session to act on yet). Returns the answer.
+function Invoke-IngestFaultRequest {
+  param(
+    [Parameter(Mandatory = $true)][string]$Uri,
+    [Parameter(Mandatory = $true)][string]$Body,
+    [Parameter(Mandatory = $true)][string]$What,
+    [Parameter(Mandatory = $true)][ValidateSet("severed", "stalled")][string]$Done,
+    [Parameter(Mandatory = $true)][int]$RetryDelaySec
+  )
+  for ($try = 1; $try -le 2; $try++) {
+    try {
+      return Invoke-RestMethod -Method Post -Uri $Uri -ContentType "application/json" -Body $Body -TimeoutSec 20
+    } catch {
+      $detail = "$($_.ErrorDetails.Message)"
+      if ($try -eq 1 -and $detail -match "no_live_session") {
+        Write-Host "#469 $What is between sessions (no_live_session): one retry in ${RetryDelaySec}s"
+        Start-Sleep -Seconds $RetryDelaySec
+        continue
+      }
+      throw "FAILED: (#469) $What could not be ${Done}: $($_.Exception.Message) $detail"
+    }
+  }
+}
+
+# Sever one ingest of $Alias on event $EventId's VPS.
 function Invoke-IngestSever {
   param(
     [Parameter(Mandatory = $true)][string]$HostBase,
@@ -27,33 +53,36 @@ function Invoke-IngestSever {
     [int]$RetryDelaySec = 5
   )
   $body = @{ event_id = $EventId; alias = $Alias; ingest = $Ingest } | ConvertTo-Json -Compress
-  for ($try = 1; $try -le 2; $try++) {
-    try {
-      $r = Invoke-RestMethod -Method Post -Uri "$HostBase/api/v1/delivery/fault/sever-ingest" -ContentType "application/json" -Body $body -TimeoutSec 20
-      Write-Host "#469 severed the $Ingest ingest of '$Alias' (last pushed chunk $($r.last_pushed_chunk_id), unix_ms $($r.unix_ms))"
-      return
-    } catch {
-      $detail = "$($_.ErrorDetails.Message)"
-      if ($try -eq 1 -and $detail -match "no_live_session") {
-        Write-Host "#469 the $Ingest ingest of '$Alias' is between sessions (no_live_session): one retry in ${RetryDelaySec}s"
-        Start-Sleep -Seconds $RetryDelaySec
-        continue
-      }
-      throw "FAILED: (#469) the $Ingest ingest of '$Alias' could not be severed: $($_.Exception.Message) $detail"
-    }
-  }
+  $r = Invoke-IngestFaultRequest -Uri "$HostBase/api/v1/delivery/fault/sever-ingest" -Body $body -What "the $Ingest ingest of '$Alias'" -Done severed -RetryDelaySec $RetryDelaySec
+  Write-Host "#469 severed the $Ingest ingest of '$Alias' (last pushed chunk $($r.last_pushed_chunk_id), unix_ms $($r.unix_ms))"
+}
+
+# Stall the BACKUP ingest of $Alias for $StallMs: its sends wait, its session
+# stays up. The VPS refuses a length outside 1000..25000 ms (bad_stall_ms).
+function Invoke-IngestStall {
+  param(
+    [Parameter(Mandatory = $true)][string]$HostBase,
+    [Parameter(Mandatory = $true)][int64]$EventId,
+    [Parameter(Mandatory = $true)][string]$Alias,
+    [Parameter(Mandatory = $true)][int]$StallMs,
+    [int]$RetryDelaySec = 5
+  )
+  $body = @{ event_id = $EventId; alias = $Alias; ingest = "backup"; stall_ms = $StallMs } | ConvertTo-Json -Compress
+  $r = Invoke-IngestFaultRequest -Uri "$HostBase/api/v1/delivery/fault/stall-ingest" -Body $body -What "the backup ingest of '$Alias'" -Done stalled -RetryDelaySec $RetryDelaySec
+  Write-Host "#469 stalled the backup ingest of '$Alias' for $($r.stall_ms) ms (last pushed chunk $($r.last_pushed_chunk_id), unix_ms $($r.unix_ms))"
 }
 
 # Judge the VPS delivery log: -Check log after both severs (fault lines,
 # alignment, the backup carrying the failed chunk, no re-send), -Check align at
-# the end of the window (alignment only).
+# the end of the window (alignment only), -Check stall after the backup stall
+# (the backup fell past its queue bound and jumped forward in step).
 function Test-IngestFaultLog {
   param(
     [Parameter(Mandatory = $true)][string]$VpsBase,
     [Parameter(Mandatory = $true)][hashtable]$Headers,
     [Parameter(Mandatory = $true)][string]$Alias,
     [Parameter(Mandatory = $true)][string]$Dir,
-    [Parameter(Mandatory = $true)][ValidateSet("log", "align")][string]$Check
+    [Parameter(Mandatory = $true)][ValidateSet("log", "align", "stall")][string]$Check
   )
   $logFile = Join-Path $Dir "vps-log-$Check.json"
   try {

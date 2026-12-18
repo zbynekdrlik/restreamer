@@ -66,6 +66,20 @@ def resend(cid: int, alias: str = ALIAS) -> tuple[str, str]:
             f"alias={alias} chunk_id={cid}")
 
 
+def stalled(ingest: str = "backup", last: int | str = 30, alias: str = ALIAS) -> tuple[str, str]:
+    """ingest_fault.rs `fault_stalled_line` (golden: `fault_stalled`)."""
+    return ("rs_delivery::api_fault", f"fault_stalled alias={alias} ingest={ingest} "
+            f"stall_ms=14000 last_pushed_chunk_id={last} unix_ms=1793139612345 (#469)")
+
+
+def dropped(cid: int | str, n: int = 4, alias: str = ALIAS) -> tuple[str, str]:
+    """chunk_push_log.rs `backup_dropped_line` (golden: `backup_dropped`)."""
+    return ("rs_delivery::backup_mirror",
+            "backup ingest behind by a full queue: its stale chunks are mapped without being "
+            "sent, the backup goes on at the primary's wire timestamps (#437, #467): "
+            f"dropped={n} alias={alias} chunk_id={cid}")
+
+
 GAP = ("log_buffer::gap", "1234 log entries between the session start and the newest ones were evicted")
 
 
@@ -280,6 +294,97 @@ def align_cases(tmp: Path) -> None:
     check("align: --min-common is honoured", code == 0, (code, err))
 
 
+def stall_log() -> list[tuple[str, str]]:
+    """Chronological: steady 25..30, the backup stalled after 30; the primary
+    pushes 31..35 alone, the mirror maps 31..34 as skeletons (drop line naming
+    35, the chunk it jumps to), then both push 35..42 at the same ts."""
+    lines = both(range(25, 31))
+    lines += [stalled()]
+    lines += [push("primary", c, ts(c)) for c in range(31, 35)]
+    lines += [dropped(35)]
+    lines += both(range(35, 43))
+    return lines
+
+
+def run_stall(tmp: Path, lines, *extra: str):
+    return run(tmp, "stall", "--alias", ALIAS, *extra, log=as_api(lines))
+
+
+def stall_cases(tmp: Path) -> None:
+    code, out, err = run_stall(tmp, stall_log())
+    check("stall: the backup jumped forward in step -> pass", code == 0
+          and out["dropped_after_stall"] == [35] and out["common_from_jump"] == 8
+          and out["misaligned"] == 0, (code, out, err))
+
+    code, out, err = run_stall(tmp, [x for x in stall_log() if x != dropped(35)])
+    check("stall: no drop line (the stall never reached the queue bound) -> fail", code == 1
+          and "never fell past its queue bound" in err, (code, out, err))
+
+    lines = stall_log()
+    i = lines.index(stalled())
+    moved = [x for x in lines if x != dropped(35)]
+    code, _, err = run_stall(tmp, moved[:i] + [dropped(35)] + moved[i:])
+    check("stall: a drop line only BEFORE the stall (a real backlog) -> fail", code == 1
+          and "never fell past its queue bound" in err, (code, err))
+
+    code, _, err = run_stall(tmp, [x for x in stall_log() if x != stalled()])
+    check("stall: no fault_stalled line -> fail", code == 1
+          and f"no `fault_stalled alias={ALIAS}`" in err, (code, err))
+
+    code, _, err = run_stall(tmp, stall_log() + [stalled(last=42)])
+    check("stall: two stall lines -> fail", code == 1 and "exactly once" in err, (code, err))
+
+    swapped = [stalled("primary") if x == stalled() else x for x in stall_log()]
+    code, _, err = run_stall(tmp, swapped)
+    check("stall: the primary was stalled -> fail", code == 1
+          and "the primary ingest was stalled" in err, (code, err))
+
+    lines = stall_log()
+    j = lines.index(dropped(35))
+    code, _, err = run_stall(tmp, lines[:j] + [GAP] + lines[j:])
+    check("stall: an eviction gap after the stall -> fail", code == 1
+          and "eviction gap" in err, (code, err))
+    code, _, err = run_stall(tmp, [push("primary", 0, 5), GAP] + stall_log())
+    check("stall: an eviction gap before the stall -> pass", code == 0, (code, err))
+
+    shifted = both(range(25, 31)) + [stalled()]
+    shifted += [push("primary", c, ts(c)) for c in range(31, 35)] + [dropped(35)]
+    shifted += both(range(35, 43), backup_shift=-1400)
+    code, _, err = run_stall(tmp, shifted)
+    check("stall: the backup jumped onto its own mapping (1.4 s off) -> fail", code == 1
+          and "different wire timestamps" in err and "chunk 35:" in err, (code, err))
+
+    nojump = [x for x in stall_log() if x != push("backup", 35, ts(35))]
+    code, _, err = run_stall(tmp, nojump)
+    check("stall: the backup never pushed the chunk it jumped to -> fail", code == 1
+          and "never pushed chunk 35" in err, (code, err))
+
+    twice = stall_log()
+    k = twice.index(push("backup", 37, ts(37)))
+    twice = twice[:k] + [dropped(38)] + [x for x in twice[k:] if x != push("backup", 37, ts(37))]
+    code, out, err = run_stall(tmp, twice)
+    check("stall: a second drop: the backup must follow from the LAST jump -> pass",
+          code == 0 and out["dropped_after_stall"] == [35, 38]
+          and out["common_from_jump"] == 5, (code, out, err))
+
+    short = stall_log()[:stall_log().index(dropped(35)) + 1] + both(range(35, 39))
+    code, out, err = run_stall(tmp, short)
+    check("stall: the log ends 4 chunks after the jump -> fail", code == 1
+          and "did not follow the primary again" in err and out["common_from_jump"] == 4,
+          (code, out, err))
+    code, _, err = run_stall(tmp, short, "--min-common", "4")
+    check("stall: --min-common is honoured", code == 0, (code, err))
+
+    other = stall_log() + [stalled(alias="e2e fast"), dropped(77, alias="e2e fast")]
+    code, _, err = run_stall(tmp, other)
+    check("stall: another endpoint's stall and drop lines are not this one's", code == 0,
+          (code, err))
+    clip = stall_log() + [dropped("-")]
+    code, out, err = run_stall(tmp, clip)
+    check("stall: a clip segment's drop line (chunk_id=-) names no jump", code == 0
+          and out["dropped_after_stall"] == [35], (code, out, err))
+
+
 def golden_cases() -> None:
     g = json.loads(GOLDEN.read_text())
     cp, fi = g["chunk_push"], g["fault_injected"]
@@ -304,6 +409,21 @@ def golden_cases() -> None:
         m = regex.match(line["line"])
         check(f"golden: the gate parses the {key} line", m is not None
               and (m["alias"], m["id"]) == (line["alias"], str(line["chunk_id"])), line)
+    st = g["fault_stalled"]
+    check("golden: the fault_stalled fixture is the Rust line",
+          stalled(st["ingest"], st["last_pushed_chunk_id"], st["alias"])[1] == st["line"]
+          and st["stall_ms"] == 14000, st)
+    m = gate.STALLED.match(st["line"])
+    check("golden: the gate parses the fault_stalled line", m is not None
+          and (m["alias"], m["ingest"], m["id"], m["stall"])
+          == (st["alias"], st["ingest"], str(st["last_pushed_chunk_id"]), str(st["stall_ms"])), st)
+    dr = g["backup_dropped"]
+    check("golden: the backup_dropped fixture is the Rust line",
+          dropped(dr["chunk_id"], dr["dropped"], dr["alias"])[1] == dr["line"], dr)
+    m = gate.DROPPED.match(dr["line"])
+    check("golden: the gate parses the backup_dropped line", m is not None
+          and (m["alias"], m["n"], m["id"]) == (dr["alias"], str(dr["dropped"]),
+                                                str(dr["chunk_id"])), dr)
 
 
 # --- deaths ---------------------------------------------------------------------
@@ -428,6 +548,7 @@ def main() -> int:
         golden_cases()
         log_cases(tmp)
         align_cases(tmp)
+        stall_cases(tmp)
         deaths_cases(tmp)
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall ingest fault gate cases pass")
     return 1 if FAILS else 0

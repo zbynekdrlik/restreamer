@@ -23,6 +23,18 @@ This script judges what the VPS did with it.
   align   The same log at the end of the window: every chunk id pushed on
           both ingests still has the same first_ts (no fault lines needed, so
           an evicted sever line cannot fail it).
+  stall   The same log after the gate STALLED the backup ingest past its
+          queue bound (`POST /api/v1/delivery/fault/stall-ingest`, nothing
+          cut): the #467 backup-only gap.
+          - exactly one `fault_stalled` line for the endpoint, of the backup;
+          - after it, a "backup ingest behind by a full queue" line: the
+            backup fell past its bound and its stale chunks became timeline
+            skeletons (the stall reached the case it exists for);
+          - no eviction gap after the stall line;
+          - the backup pushed the chunk it jumped to (the last such line's
+            id) and >= --min-common ids from there on went out on BOTH
+            ingests;
+          - every chunk id pushed on both ingests has the same first_ts.
   deaths  The host audit rows: each primary `fault_injected` row EXCUSES the
           one `endpoint_rtmp_push_died` row of its endpoint that it caused,
           and each backup one must match an `endpoint_backup_push_died` row
@@ -65,6 +77,18 @@ RESEND = re.compile(
     r"^rtmp_push: re-sending the failed chunk on the fresh session \(#368\): "
     r"alias=(?P<alias>.+) chunk_id=(?P<id>-?\d+)$"
 )
+# rs-delivery ingest_fault.rs `fault_stalled_line`.
+STALLED = re.compile(
+    r"^fault_stalled alias=(?P<alias>.+?) ingest=(?P<ingest>primary|backup) "
+    r"stall_ms=(?P<stall>\d+) last_pushed_chunk_id=(?P<id>-?\d+|-) "
+    r"unix_ms=(?P<ms>\d+) \(#469\)$"
+)
+# rs-delivery chunk_push_log.rs `backup_dropped_line`; the id is the chunk the
+# backup jumps to (`-` for a clip segment).
+DROPPED = re.compile(
+    r"^backup ingest behind by a full queue: .*"
+    r": dropped=(?P<n>\d+) alias=(?P<alias>.+) chunk_id=(?P<id>-?\d+|-)$"
+)
 # A primary death is written when the failed push returns, which can race the
 # handler's `fault_injected` row by a moment either way.
 DEATH_SLACK = timedelta(seconds=5)
@@ -86,6 +110,8 @@ class LogFacts:
     carries: list[tuple[int, int]] = field(default_factory=list)  # (index, chunk id)
     resends: list[tuple[int, int]] = field(default_factory=list)
     gaps: list[int] = field(default_factory=list)  # index of evicted-entries lines
+    stalls: list[tuple[int, str]] = field(default_factory=list)  # (index, ingest)
+    drops: list[tuple[int, int]] = field(default_factory=list)  # (index, jumped-to id)
 
 
 def read_json(path: str) -> object:
@@ -136,8 +162,18 @@ def collect(messages: list[tuple[str, str]], alias: str) -> LogFacts:
                 facts.carries.append((i, int(m["id"])))
             continue
         m = RESEND.match(msg)
-        if m and m["alias"] == alias:
-            facts.resends.append((i, int(m["id"])))
+        if m:
+            if m["alias"] == alias:
+                facts.resends.append((i, int(m["id"])))
+            continue
+        m = STALLED.match(msg)
+        if m:
+            if m["alias"] == alias:
+                facts.stalls.append((i, m["ingest"]))
+            continue
+        m = DROPPED.match(msg)
+        if m and m["alias"] == alias and m["id"] != "-":
+            facts.drops.append((i, int(m["id"])))
     return facts
 
 
@@ -244,6 +280,48 @@ def judge_log(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], 
     if resent:
         fails.append(f"the primary re-sent chunk(s) {resent} after its sever although the "
                      "backup was in step (#467: the re-send shifts the primary)")
+    return fails, summary
+
+
+def common_from(facts: LogFacts, first_id: int) -> int:
+    """Chunk ids >= `first_id` pushed on BOTH ingests."""
+    ids = {ing: {cid for (i_ing, cid) in facts.pushes if i_ing == ing and cid >= first_id}
+           for ing in INGESTS}
+    return len(ids["primary"] & ids["backup"])
+
+
+def judge_stall(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], dict]:
+    fails: list[str] = []
+    align_fails, summary = judge_align(facts, alias, 0)
+    fails += align_fails
+    if not facts.stalls:
+        fails.append(f"no `fault_stalled alias={alias}` line in the VPS log: the stall never "
+                     "reached the VPS, or its line was evicted")
+        return fails, summary
+    if len(facts.stalls) > 1:
+        fails.append(f"{len(facts.stalls)} `fault_stalled` lines: the gate stalls the backup "
+                     "exactly once")
+    at, ingest = facts.stalls[0]
+    if ingest != "backup":
+        fails.append(f"the {ingest} ingest was stalled: the gate stalls the backup")
+    if any(g > at for g in facts.gaps):
+        fails.append("the VPS log lost entries after the stall (eviction gap): the window "
+                     "after it is incomplete, so nothing after it can be judged")
+    drops = [cid for i, cid in facts.drops if i > at]
+    summary["dropped_after_stall"] = drops
+    if not drops:
+        fails.append("no \"backup ingest behind by a full queue\" line after the stall: the "
+                     "backup never fell past its queue bound, so the backup-only gap (#467) "
+                     "was not exercised")
+        return fails, summary
+    target = drops[-1]
+    if ("backup", target) not in facts.pushes:
+        fails.append(f"the backup never pushed chunk {target}, the one it jumped to")
+    n = common_from(facts, target)
+    summary["common_from_jump"] = n
+    if n < min_common:
+        fails.append(f"only {n} chunk id(s) from chunk {target} on went out on both ingests "
+                     f"(need >= {min_common}): the backup did not follow the primary again")
     return fails, summary
 
 
@@ -360,6 +438,10 @@ def main(argv: list[str] | None = None) -> int:
     al.add_argument("--log", required=True, help="the VPS /api/logs JSON")
     al.add_argument("--alias", required=True, help="the severed endpoint")
     al.add_argument("--min-common", type=int, default=5)
+    st = sub.add_parser("stall", help="judge the backup's jump after the stall")
+    st.add_argument("--log", required=True, help="the VPS /api/logs JSON")
+    st.add_argument("--alias", required=True, help="the stalled endpoint")
+    st.add_argument("--min-common", type=int, default=5)
     de = sub.add_parser("deaths", help="match the injected deaths, print the excused counts")
     de.add_argument("--faults", required=True, help="host audit JSON, action fault_injected")
     de.add_argument("--deaths", required=True, help="host audit JSON, endpoint_rtmp_push_died")
@@ -368,9 +450,9 @@ def main(argv: list[str] | None = None) -> int:
     de.add_argument("--window-s", type=int, default=30)
     args = ap.parse_args(argv)
     try:
-        if args.cmd in ("log", "align"):
+        if args.cmd in ("log", "align", "stall"):
             facts = collect(log_messages(read_json(args.log)), args.alias)
-            judge = judge_log if args.cmd == "log" else judge_align
+            judge = {"log": judge_log, "align": judge_align, "stall": judge_stall}[args.cmd]
             return report(*judge(facts, args.alias, args.min_common))
         faults = audit_rows(read_json(args.faults), "fault_injected")
         primary = audit_rows(read_json(args.deaths), "endpoint_rtmp_push_died")
