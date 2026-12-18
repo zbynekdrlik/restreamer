@@ -751,6 +751,15 @@ impl RtmpPusher {
 
             let skip = self.skip_repeated_seq_header(tag.tag_type, is_seq_header);
             self.pace_tag(anchor, tag.tag_type, output_ts_u64).await;
+            // #469: an injected stall (CI event only) holds the send like a
+            // socket that stopped draining; nothing is cut.
+            if let Some(until) = self
+                .fault
+                .as_ref()
+                .and_then(crate::FaultHook::stall_deadline)
+            {
+                tokio::time::sleep_until(until).await;
+            }
 
             let session = self.session.as_mut().expect("session was just set");
             let send_result = if skip {

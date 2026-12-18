@@ -252,3 +252,36 @@ async fn a_closed_session_unregisters_and_its_socket_really_closes() {
         .expect("the closed session's socket stayed open for 5 s (a kept dup?)")
         .expect("the relay task died");
 }
+
+/// The chunk right after A, on the same chunker session.
+const A_NEXT: (u32, u32) = (500, 980);
+const STALL: Duration = Duration::from_millis(1_500);
+
+/// #469: a stall holds the live session's next send until it ends, cuts
+/// nothing (no error, no reconnect, every tag arrives) and leaves the session
+/// severable. That is what makes the YouTube backup fall past its queue bound
+/// in the CI gate while it stays up.
+#[tokio::test]
+async fn a_stalled_session_holds_its_sends_until_the_stall_ends_and_cuts_nothing() {
+    let (url, recorded, _server, sub_ready) = spawn_recording_xiu_server().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let hook = FaultHook::new();
+    let mut pusher = RtmpPusher::new(url, twin_config());
+    pusher.set_fault_hook(hook.clone());
+    handshake(&mut pusher, sub_ready).await;
+    push_within(&mut pusher, &chunk(A), "stalled: A").await;
+
+    hook.stall(STALL).expect("stall the live session");
+    let held_from = std::time::Instant::now();
+    push_within(&mut pusher, &chunk(A_NEXT), "stalled: the chunk after A").await;
+    let held = held_from.elapsed();
+
+    assert!(
+        held >= STALL - Duration::from_millis(50),
+        "the push must wait out the stall, it took {held:?}"
+    );
+    wait_recorded(&recorded, tags_of(A) + tags_of(A_NEXT)).await;
+    assert_eq!(pusher.reconnect_count(), 0, "a stall kills nothing");
+    assert!(hook.is_armed(), "the stalled session stays severable");
+    assert_eq!(hook.stall_deadline(), None, "the ended stall is gone");
+}
