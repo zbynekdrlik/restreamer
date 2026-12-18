@@ -134,7 +134,9 @@ baseline-relative, so none of them saw it.
     same `map_media_tag`, same outlier clamp and re-anchor, same per-track
     bookkeeping `note_output`, but no send, no pacing, no wire span). Every
     dropped chunk maps, even ahead of the pacing clock (a look-ahead chunk):
-    the next push waits for real time on the twin's timeline. What keeps
+    the next push waits for real time on the twin's timeline. The twins
+    pace on ONE clock (`SharedPacingClock`, the first to anchor fixes it),
+    so a wire ts falls due at the same instant on both. What keeps
     the mapping on real time is the offers: a loop that re-pushes after a
     failed push waits for `RtmpPusher::timeline_end_at`.
     Outputs advance PER TAG (#124), so a mid-chunk re-anchor never goes
