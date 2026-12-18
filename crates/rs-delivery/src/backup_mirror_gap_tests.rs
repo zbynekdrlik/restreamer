@@ -18,11 +18,13 @@ fn log_of(log: &Log) -> Vec<Event> {
 }
 
 /// The events of `log` with every push reduced to its chunk byte (see
-/// `chunk`), so a sequence reads `[P(1), M, P(3)]`.
+/// `chunk`), so a sequence reads `[P(1), M, P(3)]`; `S` is a chunk the
+/// backup mapped without sending it (#467).
 #[derive(Debug, PartialEq, Eq)]
 enum Seen {
     P(u8),
     M,
+    S,
 }
 
 fn seen(log: &Log) -> Vec<Seen> {
@@ -31,7 +33,8 @@ fn seen(log: &Log) -> Vec<Seen> {
         .filter_map(|e| match e {
             Event::Push(d) => Some(Seen::P(d[3])),
             Event::NewMapping => Some(Seen::M),
-            Event::Close | Event::Finish => None,
+            Event::Skip(_) => Some(Seen::S),
+            Event::Close | Event::Finish | Event::SkipUnsent(_) => None,
         })
         .collect()
 }
@@ -142,12 +145,15 @@ async fn a_full_backup_queue_drops_the_stale_chunks_and_catches_up() {
 
     gate.add_permits(10);
     settle(100, || pushes(&backup_log).len() == 2).await;
+    let mut want = vec![Seen::P(1)];
+    want.extend((0..BACKUP_QUEUE_CHUNKS).map(|_| Seen::S));
+    want.push(Seen::P(newest));
     assert_eq!(
         seen(&backup_log),
-        vec![Seen::P(1), Seen::P(newest)],
+        want,
         "the backup jumps to the newest chunk on its UNCHANGED mapping (#467): a lag \
          past the queue bound is no gap of the shared timeline, so it must never \
-         start a mapping of its own"
+         start a mapping of its own; the dropped chunks are mapped, not sent"
     );
     let s = state.snapshot();
     assert_eq!(s.last_chunk_id, Some(i64::from(newest)));
@@ -188,9 +194,12 @@ async fn a_shared_gap_while_the_backup_lags_rebases_both_at_the_same_chunk() {
 
     gate.add_permits(10);
     settle(100, || pushes(&backup_log).len() == 3).await;
+    let mut want = vec![Seen::P(1)];
+    want.extend((0..BACKUP_QUEUE_CHUNKS).map(|_| Seen::S));
+    want.extend([Seen::P(newest), Seen::M, Seen::P(after_gap)]);
     assert_eq!(
         seen(&backup_log),
-        vec![Seen::P(1), Seen::P(newest), Seen::M, Seen::P(after_gap)],
+        want,
         "the backup rebases at the shared gap only, never at its own drop"
     );
     let mut primary_seen: Vec<Seen> = (1..=newest).map(Seen::P).collect();
