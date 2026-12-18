@@ -21,7 +21,7 @@ use av_flv::*;
 use rs_rtmp_push::{FaultHook, PushError, PusherConfig, RtmpPusher, WireSpan, may_lose_chunk};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Mutex;
 
 /// Content ts in ms of the scenario's chunks (one chunker session).
@@ -91,7 +91,6 @@ struct Severed {
     err: PushError,
     recorded_before_reconnect: usize,
     armed_after_sever: bool,
-    armed_after_close: bool,
     armed_after_reconnect: bool,
     c: WireSpan,
     c_key_on_wire: u32,
@@ -137,7 +136,6 @@ async fn severed() -> Severed {
     // The consumer closes the dead session; the next chunk reconnects (a new
     // server on the same port takes the publish).
     pusher.close().await;
-    let armed_after_close = hook.is_armed();
     server_a.abort();
     tokio::time::sleep(Duration::from_millis(400)).await;
     let (rec_b, _server_b, sub_ready_b) = spawn_recording_xiu_server_at(addr).await;
@@ -152,7 +150,6 @@ async fn severed() -> Severed {
         err,
         recorded_before_reconnect,
         armed_after_sever,
-        armed_after_close,
         armed_after_reconnect,
         c,
         c_key_on_wire,
@@ -189,10 +186,6 @@ async fn a_severed_session_dies_mid_chunk_like_the_network_and_the_twin_stays_al
         "a severed session is not severable again"
     );
     assert!(
-        !got.armed_after_close,
-        "a closed pusher leaves nothing registered"
-    );
-    assert!(
         got.armed_after_reconnect,
         "the reconnected session registers on the same hook"
     );
@@ -203,4 +196,59 @@ async fn a_severed_session_dies_mid_chunk_like_the_network_and_the_twin_stays_al
     );
     assert_eq!(u64::from(got.c_key_on_wire), got.c.first_ts_ms);
     assert_eq!(got.av_violations, 0, "the A/V invariant guard stays silent");
+}
+
+/// A TCP relay between the pusher and the server at `upstream`: answers the
+/// relay's address and a receiver that fires when the pusher's side of the
+/// connection reaches EOF (its socket was closed, not just its fd).
+async fn eof_watching_relay(
+    upstream: std::net::SocketAddr,
+) -> (std::net::SocketAddr, tokio::sync::oneshot::Receiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+    let addr = listener.local_addr().expect("relay addr");
+    let (eof_tx, eof_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.expect("relay accept");
+        let server = TcpStream::connect(upstream).await.expect("relay connect");
+        let (mut client_rd, mut client_wr) = client.into_split();
+        let (mut server_rd, mut server_wr) = server.into_split();
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut server_rd, &mut client_wr).await;
+        });
+        // Returns on the pusher's EOF (or an error once its socket is gone).
+        let _ = tokio::io::copy(&mut client_rd, &mut server_wr).await;
+        let _ = eof_tx.send(());
+    });
+    (addr, eof_rx)
+}
+
+/// #469 review: a pusher closed WITHOUT a sever leaves nothing registered,
+/// and the hook's dup does not keep the session's socket open (the session
+/// is dropped, not shut down, so only a released dup lets the peer see EOF).
+#[tokio::test]
+async fn a_closed_session_unregisters_and_its_socket_really_closes() {
+    let server_addr = free_addr().await;
+    let (_rec, _server, sub_ready) = spawn_recording_xiu_server_at(server_addr).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (relay, eof) = eof_watching_relay(server_addr).await;
+    let hook = FaultHook::new();
+    let mut pusher = RtmpPusher::new(format!("rtmp://{relay}/live/closed"), twin_config());
+    pusher.set_fault_hook(hook.clone());
+    handshake(&mut pusher, sub_ready).await;
+    push_within(&mut pusher, &chunk(A), "closed: A").await;
+    assert!(hook.is_armed(), "the live session is registered");
+
+    pusher.close().await;
+    assert!(
+        !hook.is_armed(),
+        "a closed pusher leaves nothing registered"
+    );
+    assert!(
+        matches!(hook.sever(), Err(rs_rtmp_push::SeverError::NoSession)),
+        "nothing is left to sever"
+    );
+    tokio::time::timeout(Duration::from_secs(5), eof)
+        .await
+        .expect("the closed session's socket stayed open for 5 s (a kept dup?)")
+        .expect("the relay task died");
 }

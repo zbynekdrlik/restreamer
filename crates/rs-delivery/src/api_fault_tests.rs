@@ -3,12 +3,10 @@
 //! unknown, unarmed or unconnected endpoint without an audit row.
 
 use super::*;
+use crate::ingest_fault::test_sockets::{pair, reads_eof};
 use axum::body::Body;
 use axum::http::Request;
 use rs_core::audit::Action;
-use std::time::Duration;
-use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::RwLock;
 use tower::ServiceExt;
 
@@ -51,22 +49,6 @@ async fn post(
         .unwrap();
     let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     (status, json)
-}
-
-async fn pair() -> (TcpStream, TcpStream) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("local addr");
-    let client = TcpStream::connect(addr).await.expect("connect");
-    let (server, _) = listener.accept().await.expect("accept");
-    (client, server)
-}
-
-async fn reads_eof(server: &mut TcpStream) -> bool {
-    let mut buf = [0u8; 8];
-    matches!(
-        tokio::time::timeout(Duration::from_secs(5), server.read(&mut buf)).await,
-        Ok(Ok(0))
-    )
 }
 
 async fn stats_of(state: &AppState, alias: &str) -> crate::endpoint_stats::Stats {

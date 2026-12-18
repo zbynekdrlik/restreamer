@@ -110,6 +110,33 @@ pub(crate) fn fault_injected_line(
     )
 }
 
+/// Real loopback sockets for the fault tests of this module and of
+/// `api_fault` (one copy, #469).
+#[cfg(test)]
+pub(crate) mod test_sockets {
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// A connected (client, server) pair on 127.0.0.1.
+    pub(crate) async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+        let client = TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        (client, server)
+    }
+
+    /// The peer of a severed socket reads EOF within 5 s.
+    pub(crate) async fn reads_eof(server: &mut TcpStream) -> bool {
+        let mut buf = [0u8; 8];
+        matches!(
+            tokio::time::timeout(Duration::from_secs(5), server.read(&mut buf)).await,
+            Ok(Ok(0))
+        )
+    }
+}
+
 #[cfg(test)]
 #[path = "ingest_fault_tests.rs"]
 mod tests;

@@ -284,6 +284,46 @@ mod tests {
         }
     }
 
+    /// #469: a spawned endpoint of the host's CI event (`fault_injection`)
+    /// gets severable ingests; every other endpoint has none.
+    #[tokio::test]
+    async fn spawn_arms_the_fault_hooks_only_for_a_fault_injection_endpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            crate::disk_cache::DiskCache::new(
+                crate::disk_cache::DiskCacheConfig {
+                    cache_dir: tmp.path().to_path_buf(),
+                    eviction_interval_secs: 3600,
+                    ..Default::default()
+                },
+                Arc::new(NoS3),
+                "evt".to_string(),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        for armed in [true, false] {
+            let mut cfg = EndpointHandle::stub_for_test(1).cfg;
+            cfg.fault_injection = armed;
+            let h = EndpointHandle::spawn(
+                cfg,
+                1,
+                120_000,
+                None,
+                None,
+                Arc::clone(&cache),
+                crate::warmup_gate::StartKind::EventStart,
+            );
+            assert_eq!(
+                h.stats().await.ingest_faults.is_some(),
+                armed,
+                "armed={armed}"
+            );
+            h.stop().await;
+        }
+    }
+
     fn fast_stub() -> EndpointHandle {
         let mut cfg = EndpointHandle::stub_for_test(1).cfg;
         cfg.is_fast = true;
