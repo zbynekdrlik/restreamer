@@ -7,7 +7,7 @@ use tokio::time::Instant;
 /// (`consecutive_errors`, `last_error_class`) lives in the *caller*
 /// (`endpoint_task`) — same boundary as today's split between `FfmpegProcess`
 /// and `EndpointRestartState`.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PusherState {
     /// Highest output timestamp seen across all tracks. Used by the consumer
     /// task as the "reconnect-count" companion metric and to decide whether

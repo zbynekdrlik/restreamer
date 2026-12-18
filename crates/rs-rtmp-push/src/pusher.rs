@@ -43,10 +43,15 @@ pub struct RtmpPusher {
     fault: Option<crate::FaultHook>,
     /// #467: the index of the first tag of the latest `push_flv_bytes` chunk
     /// that is not known to be on the wire: 0 when the push starts, the tag
-    /// being mapped or sent while it runs, the tag count once it sent them
-    /// all. `skip_unsent` maps the chunk from here when the push failed or
-    /// was cut off.
+    /// being mapped or sent while it runs. `usize::MAX` (nothing unsent)
+    /// before any push, once a push sent every tag, and after `skip_unsent`:
+    /// a push future dropped before its first poll never started, so it
+    /// leaves nothing to map. `skip_unsent` maps the chunk from here when the
+    /// push failed or was cut off.
     unsent_from: usize,
+    /// #467: when the latest `push_flv_bytes` started. A `skip_unsent` on a
+    /// pusher whose first connect failed opens its timeline there.
+    attempt_started_at: Option<Instant>,
 }
 
 /// Catch-up factor expressed as percent of real-time. 120 = at most 1.2×
@@ -214,7 +219,8 @@ impl RtmpPusher {
             peer_addr: None,
             connected_peer: None,
             fault: None,
-            unsent_from: 0,
+            unsent_from: usize::MAX,
+            attempt_started_at: None,
         }
     }
 
@@ -638,6 +644,7 @@ impl RtmpPusher {
         self.last_wire_span = None;
         self.attempt_wire_span = None;
         self.unsent_from = 0;
+        self.attempt_started_at = Some(Instant::now());
         // Lazy connect.
         if self.session.is_none() {
             let is_reconnect = self.state.last_output_ts_ms > 0;
@@ -783,7 +790,7 @@ impl RtmpPusher {
                 crate::WireSpan::note(&mut self.attempt_wire_span, output_ts_u64);
             }
         }
-        self.unsent_from = tags.len();
+        self.unsent_from = usize::MAX;
 
         // Advance per-track bookkeeping with the highest output_ts we
         // actually sent on each track in this chunk. `last_output_ts_ms`
@@ -899,7 +906,7 @@ impl RtmpPusher {
 
 #[path = "pusher_skip.rs"]
 mod skip;
-pub use skip::timeline_skeleton;
+pub use skip::{flv_media_span, timeline_skeleton};
 
 #[cfg(test)]
 #[path = "pusher_tests.rs"]

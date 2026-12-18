@@ -767,7 +767,19 @@ impl<P: Pushable + Send> Pushable for TeePusher<P> {
     }
 
     fn skip_unsent(&mut self, data: &[u8]) {
-        self.primary.skip_unsent(data);
+        // Without a twin there is no timeline to keep in step: mapping the
+        // unsent rest would only move the primary's wire ahead.
+        if TeePusher::mirrors(self) {
+            self.primary.skip_unsent(data);
+        }
+    }
+
+    fn mirrors(&self) -> bool {
+        TeePusher::mirrors(self)
+    }
+
+    fn timeline_end_at(&self) -> Option<tokio::time::Instant> {
+        self.primary.timeline_end_at()
     }
 
     async fn close(&mut self) {

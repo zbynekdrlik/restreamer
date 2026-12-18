@@ -251,6 +251,7 @@ pub(crate) async fn rescue_push_loop<P: crate::pushable::Pushable>(
         // between whole segments — see rescue_segments module docs.
         let segment = source.pick(mode, refilling, eta);
         let start_unix_ms = crate::endpoint_stats::unix_ms_now();
+        let started = Instant::now();
         tokio::select! {
             res = pusher.push_flv_bytes(segment) => {
                 let push_ok = res.is_ok();
@@ -267,11 +268,22 @@ pub(crate) async fn rescue_push_loop<P: crate::pushable::Pushable>(
                     tracing::info!(target: "chunk_push", "{line}");
                 }
                 if let Err(e) = res {
+                    // #467: on a mirrored endpoint the backup carries the
+                    // whole segment: map its unsent rest, and retry no
+                    // faster than real time (a no-op / the plain backoff
+                    // without a backup).
+                    pusher.skip_unsent(segment);
+                    let retry_at = crate::pushable::retry_not_before(
+                        &*pusher,
+                        started,
+                        segment,
+                        ERROR_BACKOFF,
+                    );
                     tracing::warn!(alias, "rust_rescue_push: push error: {e}; backing off");
                     // Backoff but observe stop signal so shutdown latency
                     // stays bounded by the awaited future, not 500ms.
                     tokio::select! {
-                        _ = tokio::time::sleep(ERROR_BACKOFF) => {}
+                        _ = tokio::time::sleep_until(retry_at) => {}
                         _ = stop_rx.changed() => {
                             if *stop_rx.borrow() { return true; }
                         }

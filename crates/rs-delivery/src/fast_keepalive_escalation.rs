@@ -84,6 +84,10 @@ pub(crate) fn next_escalation_tick(
 /// reflects the keepalive gap instead of showing stale `"normal"` state.
 /// On `EscalateToRescue` it leaves `delivery_mode = "rescue"` because
 /// `run_outage_rescue` owns it from there.
+/// The pause before a failed freeze push is retried (on a mirrored endpoint
+/// also no earlier than the freeze's slot, `retry_not_before`).
+const FREEZE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
     pusher: &mut P,
@@ -199,46 +203,96 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
         // ESCALATION_POLL offered the YouTube backup ingest a whole freeze
         // per second while the primary sent one second of each, so the two
         // ingests mapped different timelines (and the backup, mapping every
-        // offered chunk, would run ahead of real time). When a real chunk or
-        // an error cuts the push, the primary maps the unsent rest of the
-        // freeze (`skip_unsent`), as the backup sends all of it.
-        Some(bytes) => loop {
-            if let Some(end) = ended() {
-                finish!(source_end end);
-            }
-            if should_escalate(buffer_state) {
-                finish!(escalate);
-            }
-            let mut push = Box::pin(pusher.push_flv_bytes(bytes));
-            let res = loop {
-                tokio::select! {
-                    maybe = rx.recv() => {
-                        drop(push);
-                        pusher.skip_unsent(bytes);
-                        finish!(resume maybe)
-                    }
-                    res = &mut push => break res,
-                    _ = tokio::time::sleep_until(next_tick()) => {
-                        // Fires AT the deadline (precise), then every
-                        // ESCALATION_POLL; the push goes on.
-                        if let Some(end) = ended() {
-                            finish!(source_end end);
-                        }
-                        if should_escalate(buffer_state) {
-                            finish!(escalate);
-                        }
-                    }
-                    _ = stop_rx.changed() => { if *stop_rx.borrow() { finish!(stop); } }
+        // offered chunk, would run ahead of real time).
+        //
+        // On a mirrored endpoint the backup sends every freeze it was offered
+        // whole, so a real chunk does not cut the freeze either: it waits for
+        // the push to end and then resumes at the backup's wire ts, with
+        // freeze frames on the wire instead of a pacing pause. Without a
+        // backup a real chunk cuts the freeze at once. A failed push maps
+        // its unsent rest (`skip_unsent`, a no-op without a backup) and is
+        // retried no faster than real time (`retry_not_before`).
+        Some(bytes) => {
+            let mirrored = pusher.mirrors();
+            let mut retry_at: Option<tokio::time::Instant> = None;
+            loop {
+                if let Some(end) = ended() {
+                    finish!(source_end end);
                 }
-            };
-            drop(push);
-            if let Err(e) = res {
-                pusher.skip_unsent(bytes);
-                tracing::warn!(alias = %alias, "keepalive push error: {e}; will reconnect on next push");
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if should_escalate(buffer_state) {
+                    finish!(escalate);
+                }
+                if let Some(at) = retry_at.take() {
+                    // Wait out the failed attempt's slot; a real chunk, a
+                    // stop, the source end or an escalation still ends it.
+                    loop {
+                        tokio::select! {
+                            maybe = rx.recv() => finish!(resume maybe),
+                            _ = tokio::time::sleep_until(at.min(next_tick())) => {
+                                if tokio::time::Instant::now() >= at {
+                                    break;
+                                }
+                                if let Some(end) = ended() {
+                                    finish!(source_end end);
+                                }
+                                if should_escalate(buffer_state) {
+                                    finish!(escalate);
+                                }
+                            }
+                            _ = stop_rx.changed() => { if *stop_rx.borrow() { finish!(stop); } }
+                        }
+                    }
+                    continue;
+                }
+                let started_at = tokio::time::Instant::now();
+                let mut push = Box::pin(pusher.push_flv_bytes(bytes));
+                // A real chunk that waits for a mirrored freeze to run out.
+                let mut held: Option<PrefetchedChunk> = None;
+                let res = loop {
+                    tokio::select! {
+                        maybe = rx.recv(), if held.is_none() => match maybe {
+                            Some(chunk) if mirrored => held = Some(chunk),
+                            maybe => {
+                                drop(push);
+                                pusher.skip_unsent(bytes);
+                                finish!(resume maybe)
+                            }
+                        },
+                        res = &mut push => break res,
+                        _ = tokio::time::sleep_until(next_tick()), if held.is_none() => {
+                            // Fires AT the deadline (precise), then every
+                            // ESCALATION_POLL; the push goes on.
+                            if let Some(end) = ended() {
+                                finish!(source_end end);
+                            }
+                            if should_escalate(buffer_state) {
+                                finish!(escalate);
+                            }
+                        }
+                        _ = stop_rx.changed() => { if *stop_rx.borrow() { finish!(stop); } }
+                    }
+                };
+                drop(push);
+                if let Err(e) = res {
+                    pusher.skip_unsent(bytes);
+                    retry_at = Some(crate::pushable::retry_not_before(
+                        &*pusher,
+                        started_at,
+                        bytes,
+                        FREEZE_RETRY_BACKOFF,
+                    ));
+                    tracing::warn!(
+                        alias = %alias,
+                        mirrored,
+                        "keepalive push error: {e}; will reconnect on next push"
+                    );
+                }
+                if let Some(chunk) = held {
+                    finish!(resume Some(chunk));
+                }
+                // push_flv_bytes self-paces ~1x; loop to push the next freeze.
             }
-            // push_flv_bytes self-paces ~1x; loop to push the next freeze.
-        },
+        }
         // No chunk delivered yet: nothing codec-safe to push. Pure wait for the
         // first real chunk (or stop), with the same outage-escalation gate so a
         // session that starves BEFORE its first chunk still reaches rescue

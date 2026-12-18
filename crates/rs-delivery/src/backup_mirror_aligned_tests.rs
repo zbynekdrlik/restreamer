@@ -254,3 +254,22 @@ async fn the_built_pusher_uses_the_hooks_in_the_endpoint_stats() {
     let plain = build_endpoint_pusher(&target(ServiceType::YtRtmp, true), &plain_stats).await;
     assert!(plain.primary.fault_hook().is_none());
 }
+
+/// The mapped timeline's end reaches the re-pushing loops through
+/// `Pushable` on the real pusher and through the tee.
+#[tokio::test]
+async fn the_timeline_end_reaches_the_loops_through_the_tee() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe port");
+    let addr = listener.local_addr().expect("probe addr");
+    drop(listener);
+    let mut pusher = RtmpPusher::new(format!("rtmp://{addr}/live/x"), PusherConfig::default());
+    assert_eq!(Pushable::timeline_end_at(&pusher), None, "no timeline yet");
+    let first = video_chunk(0);
+    assert!(pusher.push_flv_bytes(&first).await.is_err());
+    pusher.skip_unsent(&first);
+    let end = pusher.timeline_end_at();
+    assert!(end.is_some(), "the refused push opened a timeline");
+    assert_eq!(Pushable::timeline_end_at(&pusher), end);
+    let tee = TeePusher::new(pusher, None);
+    assert_eq!(Pushable::timeline_end_at(&tee), end);
+}

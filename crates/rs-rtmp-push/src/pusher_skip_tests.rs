@@ -323,3 +323,52 @@ fn a_push_dropped_before_it_started_leaves_nothing_unsent() {
         "no push ran, so no tag of it is mapped"
     );
 }
+
+#[test]
+fn a_dropped_chunk_maps_on_time_up_to_the_pacing_clock() {
+    assert!(maps_on_time(980, 981), "behind the clock");
+    assert!(
+        maps_on_time(981, 981),
+        "exactly at the clock: no pacing sleep"
+    );
+    assert!(!maps_on_time(982, 981), "1 ms ahead: a pacing sleep");
+}
+
+#[test]
+fn the_media_span_runs_from_the_first_to_the_last_media_tag() {
+    // The AAC header at ts 0 and a script tag at ts 9_000 never move a
+    // mapping; the media runs 100..=580.
+    let mut tags = vec![
+        (FLV_TAG_AUDIO, 0, vec![0xAF, 0x00, 0x12, 0x10]),
+        (FLV_TAG_SCRIPT, 9_000, vec![0x02, 0x00]),
+    ];
+    tags.extend([video(100), audio(120), audio(580), video(540)]);
+    assert_eq!(
+        flv_media_span(&flv(&tags)),
+        std::time::Duration::from_millis(480)
+    );
+    assert_eq!(
+        flv_media_span(&flv(&[video(300)])),
+        std::time::Duration::ZERO,
+        "one media tag spans nothing"
+    );
+    assert_eq!(
+        flv_media_span(&flv(&[(FLV_TAG_AUDIO, 0, vec![0xAF, 0x00])])),
+        std::time::Duration::ZERO,
+        "no media at all"
+    );
+    assert_eq!(flv_media_span(b"XYZ"), std::time::Duration::ZERO, "not FLV");
+}
+
+#[test]
+fn the_timeline_ends_where_the_pacing_clock_reaches_the_last_output() {
+    let mut p = connected_pusher();
+    let anchor = p.state.pacing_anchor.expect("anchored");
+    p.skip_flv_bytes(&chunker_chunk(0, 480));
+    assert_eq!(
+        p.timeline_end_at(),
+        Some(anchor + std::time::Duration::from_millis(481))
+    );
+    let fresh = RtmpPusher::new("rtmp://x:1935/a/b".into(), PusherConfig::default());
+    assert_eq!(fresh.timeline_end_at(), None, "no timeline yet");
+}

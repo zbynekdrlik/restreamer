@@ -20,9 +20,19 @@
 //! (`map_media_tag`, same outlier clamp, same content re-anchor, same origin
 //! pin, same bookkeeping) but send nothing: no session, no pacing, no codec
 //! header dedupe, no wire span, no chunk-end checks.
+//!
+//! Mapping without sending must never put the wire ahead of the pacing
+//! clock, or the next push sleeps the surplus out (a pause on the wire). A
+//! dropped chunk that would is not mapped (a new mapping instead), and a
+//! loop that re-pushes after a failed push waits until
+//! [`RtmpPusher::timeline_end_at`] and the payload's [`flv_media_span`].
+
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use super::{RtmpPusher, is_media, track_of};
-use crate::flv::FlvTagIter;
+use crate::flv::{FlvTag, FlvTagIter};
 
 /// Body bytes a timeline skeleton keeps per tag: `body[1]` is the codec
 /// sequence-header flag (`is_media_seq_header`), the only body byte the
@@ -61,49 +71,113 @@ pub fn timeline_skeleton(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// #467: how far mapping FLV chunk `bytes` moves a wire mapping at least:
+/// from its first to its last media tag (codec headers and script tags
+/// excluded). Zero for an unparsable chunk or one with fewer than two media
+/// tags. A loop that re-pushes a payload after a failed push (keepalive
+/// freeze, rescue clip) waits at least this long from the attempt's start,
+/// so its twin ingest is never offered payloads faster than real time.
+pub fn flv_media_span(bytes: &[u8]) -> Duration {
+    let Ok(tags) = FlvTagIter::new(bytes) else {
+        return Duration::ZERO;
+    };
+    let (mut first, mut last) = (u32::MAX, 0);
+    for tag in tags.filter(is_media) {
+        first = first.min(tag.timestamp_ms);
+        last = last.max(tag.timestamp_ms);
+    }
+    Duration::from_millis(u64::from(last.saturating_sub(first)))
+}
+
+/// #467: a dropped chunk keeps the pusher on its pacing clock when the
+/// mapping it leaves ends at or before `due_ms`, the clock's elapsed time.
+fn maps_on_time(last_output_ms: u64, due_ms: u64) -> bool {
+    last_output_ms <= due_ms
+}
+
 impl RtmpPusher {
-    /// #467: map a chunk this pusher does NOT send (a backup that dropped it
-    /// from its full queue; a [`timeline_skeleton`] is enough) onto its wire
-    /// timeline, exactly as a push would. The next chunk it does send then
-    /// goes out where its twin ingest has it.
+    /// #467: map a chunk this pusher did NOT try to send (a backup that
+    /// dropped it from its full queue; a [`timeline_skeleton`] is enough)
+    /// onto its wire timeline, exactly as a push would, so the next chunk it
+    /// sends goes out where its twin ingest has it.
+    ///
+    /// A backup drops only chunks it lags behind, so this normally keeps the
+    /// mapping behind its pacing clock. A chunk whose mapping would end ahead
+    /// of the clock (offered faster than real time) is not mapped: the pusher
+    /// starts a new mapping at its last output + 1 instead and leaves its
+    /// twin's timeline, rather than sleep the surplus out in pacing (no
+    /// pacing pause, ever). A pusher with no timeline yet maps nothing: its
+    /// first push opens its mapping and its pacing clock together.
     pub fn skip_flv_bytes(&mut self, chunk: &[u8]) {
-        self.map_unsent(chunk, 0);
+        let Some(anchor) = self.state.pacing_anchor else {
+            tracing::info!("rtmp_push: no wire timeline yet, a dropped chunk maps nothing (#467)");
+            return;
+        };
+        let Ok(tags) = FlvTagIter::new(chunk) else {
+            return;
+        };
+        let tags: Vec<_> = tags.collect();
+        let before = self.state.clone();
+        self.map_tags(&tags, 0, "a dropped chunk");
+        let due_ms = anchor.elapsed().as_millis() as u64;
+        if !maps_on_time(self.state.last_output_ts_ms, due_ms) {
+            tracing::warn!(
+                would_end_at_ms = self.state.last_output_ts_ms,
+                due_ms,
+                "rtmp_push: a dropped chunk would run the wire ahead of real time; a new \
+                 mapping instead, off the twin ingest's timeline (#467)"
+            );
+            self.state = before;
+            self.begin_new_mapping();
+        }
     }
 
     /// #467: map the rest of `chunk`, the chunk of the latest
     /// [`RtmpPusher::push_flv_bytes`], after that push failed or was cut off:
     /// from the tag it did not get on the wire. The pusher's mapping then
     /// holds what a full push of the chunk would leave, as its twin's does.
-    /// A second call maps nothing.
+    ///
+    /// A pusher whose first connect failed has no timeline yet: it opens one
+    /// at the start of that attempt, with the base a first session takes
+    /// (1), so it stays on the timeline of the twin that carried the chunk.
+    /// A second call maps nothing, and so does a call with no push started.
     pub fn skip_unsent(&mut self, chunk: &[u8]) {
         let from = std::mem::replace(&mut self.unsent_from, usize::MAX);
-        self.map_unsent(chunk, from);
-    }
-
-    /// Map the media tags of `chunk` from index `from` without sending them.
-    ///
-    /// A pusher that has no timeline yet (never connected, so no pacing
-    /// anchor) maps nothing: its first real push opens its mapping and its
-    /// anchor together. Mapping skipped chunks first would set the anchor
-    /// at that push with the output ts already far ahead, and the pusher
-    /// would sleep out the skipped duration.
-    fn map_unsent(&mut self, chunk: &[u8], from: usize) {
-        if self.state.pacing_anchor.is_none() {
-            tracing::info!("rtmp_push: no wire timeline yet, the skipped tags open nothing (#467)");
-            return;
-        }
         let Ok(tags) = FlvTagIter::new(chunk) else {
             return;
         };
         let tags: Vec<_> = tags.collect();
+        if !tags.iter().skip(from).any(is_media) {
+            return;
+        }
+        if self.state.pacing_anchor.is_none() {
+            self.state.pacing_anchor = self.attempt_started_at;
+            self.state.begin_new_mapping();
+        }
+        self.map_tags(&tags, from, "the unsent rest of a failed push");
+    }
+
+    /// #467: when this pusher's pacing clock reaches the end of its mapped
+    /// timeline (its last output). After a failed push mapped its unsent
+    /// rest, the next push of a re-pushing loop starts no earlier. `None`
+    /// without a timeline.
+    pub fn timeline_end_at(&self) -> Option<Instant> {
+        self.state
+            .pacing_anchor
+            .map(|anchor| anchor + Duration::from_millis(self.state.last_output_ts_ms))
+    }
+
+    /// Map the media tags `tags[from..]` without sending them.
+    fn map_tags(&mut self, tags: &[FlvTag<'_>], from: usize, what: &str) {
         // Codec headers and script tags never move the mapping.
         for i in from..tags.len() {
             if is_media(&tags[i]) {
-                let output_ts = self.map_media_tag(&tags, i, false);
+                let output_ts = self.map_media_tag(tags, i, false);
                 self.note_output(track_of(tags[i].tag_type), output_ts);
             }
         }
         tracing::info!(
+            what,
             from,
             tags = tags.len(),
             last_output_ts_ms = self.state.last_output_ts_ms,
