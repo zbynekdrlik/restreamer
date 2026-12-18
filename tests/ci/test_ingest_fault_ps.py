@@ -346,6 +346,33 @@ def excuse_cases(tmp: Path) -> None:
           and "FAILED: (#469) the stall excuse could not read" in out, (code, out))
 
 
+def recovery_cases() -> None:
+    """Get-PostStallBlips counts the bad samples after the stall window (#469): one is
+    the general YouTube jitter allowance, a second one means YouTube never recovered,
+    even with good samples between them."""
+    def run(samples: list[tuple[int, str]]) -> tuple[int, str]:
+        body = ["$n = 0"]
+        for i, blip in samples:
+            body.append(f"$n = Get-PostStallBlips -Count $n -Sample {i} "
+                        f"-StallCheckSample 25 -Blip '{blip}'")
+        body.append('Write-Host "post=$n"')
+        return run_ps("\n".join(body))
+
+    code, out = run([(14, "health=e2e rtmp:bad"), (20, "health=e2e rtmp:bad"),
+                     (25, "health=e2e rtmp:bad")])
+    check("recovery: bad samples inside the window are not counted", code == 0
+          and "post=0" in out, (code, out))
+
+    code, out = run([(26, ""), (27, "health=e2e rtmp:bad"), (28, ""), (29, "")])
+    check("recovery: one bad sample after the window is tolerated", code == 0
+          and "post=1" in out, (code, out))
+
+    code, out = run([(26, "health=e2e rtmp:bad"), (27, ""), (28, "health=e2e rtmp:bad")])
+    check("recovery: a second bad sample after the window fails, good ones between or not",
+          code != 0 and "FAILED: (#469) YouTube did not recover after the stall" in out
+          and "sample 28" in out, (code, out))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -355,6 +382,7 @@ def main() -> int:
         deaths_cases(tmp)
         unreadable_input_case(tmp)
         excuse_cases(tmp)
+        recovery_cases()
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall ingest-fault.ps1 cases pass")
     return 1 if FAILS else 0
 

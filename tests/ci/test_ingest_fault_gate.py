@@ -469,8 +469,23 @@ def starved_cases(tmp: Path) -> None:
           and excused(out)[0].get("issues") == [starved], (code, out, err))
 
     code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad")])
-    check("starved: bad health before YouTube lists the issue -> excused", code == 0
-          and titles(out) == [ALIAS], (code, out, err))
+    check("starved: bad health with no issue is no proof of the stall's hole -> not excused",
+          code == 0 and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "noData")])
+    check("starved: noData with no issue -> not excused", code == 0
+          and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", starved),
+                                       yt_stream(ALIAS, "bad", "bitrateLow")])
+    check("starved: two active streams share the title and one is not starved-only"
+          " -> nothing excused (the caller drops by title)", code == 0
+          and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", starved),
+                                       yt_stream(ALIAS, "ok", starved)])
+    check("starved: two active streams share the title, both starved-only -> both excused",
+          code == 0 and titles(out) == [ALIAS, ALIAS], (code, out, err))
 
     code, out, err = run_starved(tmp, [yt_stream(ALIAS, "ok", starved)])
     check("starved: the issue on a still-ok stream -> excused", code == 0
@@ -498,8 +513,8 @@ def starved_cases(tmp: Path) -> None:
     code, out, err = run_starved(tmp, [{"title": ALIAS, "stream_status": "active",
                                         "health_status": "bad",
                                         "configuration_issues": None}])
-    check("starved: configuration_issues null reads as none -> excused", code == 0
-          and titles(out) == [ALIAS], (code, out, err))
+    check("starved: configuration_issues null reads as none -> not excused", code == 0
+          and excused(out) == [], (code, out, err))
 
     for doc, name in (({"items": []}, "no streams"), ("[]", "not an object"),
                       ({"streams": ["x"]}, "a stream that is no object")):
