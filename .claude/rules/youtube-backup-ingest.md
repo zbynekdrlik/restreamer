@@ -62,28 +62,32 @@ a ~2 s content hole. Three layers fix it; keep all three.
   shared gaps. A hung, slow or dead backup can never delay or fail the
   primary. The backup has its own pusher, 30 s write timeout and the
   primary's `reconnect_delay_ms` policy over its own streak.
-- **Mapping without sending must stay on the pacing clock.** Mapped but
-  unsent content moves the wire ts ahead of what this pusher sent, and its
-  next push sleeps that out unless it lags (a backup that drops chunks
-  does). So (`pusher_skip.rs`):
-  - `skip_flv_bytes` maps a dropped chunk only while the mapping ends at or
-    before the pusher's pacing clock (`maps_on_time`). A chunk that would
-    run it ahead restores the state and starts a new mapping at the last
-    output + 1 (warn `would run the wire ahead of real time`): off the
-    twin's timeline, but no pause. No timeline yet (never connected) maps
-    nothing.
+- **Mapping without sending runs at real time only if the OFFERS do.**
+  Mapped but unsent content moves the wire ts ahead of what this pusher
+  sent, and its next push waits that out in pacing: at real time, on the
+  twin's timeline. So (`pusher_skip.rs`):
+  - `skip_flv_bytes` maps EVERY dropped chunk (no timeline yet, never
+    connected: nothing). Never refuse one that maps ahead of the pacing
+    clock: the consumer offers the backup each chunk up to a chunk before
+    the primary starts it (`feed_backup_ahead`), and the backup's clock
+    starts after its own connect, so the skeleton of the chunk in flight
+    maps ahead legitimately. A guard that refused it (second review round
+    of #467) put the backup a chunk off the primary for the rest of the
+    event.
   - `skip_unsent` after a push whose FIRST connect was refused opens the
     timeline at that attempt's start, with a first session's base (1), so
-    the primary stays on the timeline of the backup that carried the chunk.
-    The tee forwards `skip_unsent` only when it has a backup.
+    the primary stays on the timeline of the backup that carried the chunk
+    (exact when it is the twin's first chunk too). The tee forwards
+    `skip_unsent` only when it has a backup.
   - A loop that re-pushes after a failed push (keepalive freeze, rescue
     clip) retries no earlier than `pushable::retry_not_before`: the error
-    backoff and, on a mirrored endpoint, the end of the payload's slot
-    (start + `rs_rtmp_push::flv_media_span`: the tee offered the backup the
-    whole payload at the start) and the primary's `timeline_end_at`. A
-    retry every 500 ms under refused connects offered the backup a 2 s
-    payload per 0.5 s and ran both mappings ahead of real time (review of
-    #467).
+    backoff and, on a mirrored endpoint, the end of the primary's MAPPED
+    timeline (`timeline_end_at`), never the payload's raw ts span (the
+    mapping clamps a glitched ts). A retry every 500 ms under refused
+    connects offered the backup a 2 s payload per 0.5 s and ran both
+    mappings ahead of real time (review of #467). The cost: a refused
+    rescue or warmup segment (~5.06 s assets) reconnects ~5 s later, not
+    0.5 s; viewers keep the backup's copy meanwhile.
   - **Never restart a push the backup was already offered** (the keepalive
     bridge did, once a second, see below).
   - The unsent cursor is `usize::MAX` outside a push: a push future dropped
@@ -211,22 +215,29 @@ that channel's archive in ~11 s cuts. So:
   chunk waits for the freeze to run out as well: the backup sends all of
   it, and a cut would make the primary sleep the mapped rest out (up to
   ~2 s with no data, the 25.11 pause). Without a backup the chunk cuts the
-  freeze at once. A push error maps the unsent rest (`skip_unsent`) and
-  waits `retry_not_before`, as does a failed rescue segment.
+  freeze at once. The producer's gap (`starvation_gap_ms`, read by the fast
+  read-delay controller) ends when the chunk ARRIVES, held or not. A push
+  error maps the unsent rest (`skip_unsent`) and waits `retry_not_before`,
+  as does a failed rescue segment; a real chunk, a stop, the source end or
+  an escalation ends that wait (without a backup too: it used to be a blind
+  500 ms sleep).
 - Tests: `rs-rtmp-push/tests/aligned_reconnect_loopback.rs` (twin vs broken
   pusher on real xiu), `rs-rtmp-push/tests/skip_mapping_loopback.rs` (a
   pusher that skipped chunks, or was cut mid-chunk, against a twin that
-  sent everything; the skipper lags the dropped chunks' wall time first,
-  as a backup does, and stays idle < 2 s, or xiu drops the publisher),
+  sent everything; the skipped chunks map ahead of the skipper's clock, as
+  a look-ahead backup's do, and its idle wait stays < 2 s, or xiu drops
+  the publisher),
   `pusher_skip_tests.rs`, `backup_mirror_aligned_tests.rs`,
   `backup_mirror_skip_tests.rs`, `keepalive_twin_tests.rs` (mirrored
   bridge and rescue clip under refused connects, freeze run-out).
 - Residual edges (accepted): a double fault (no backup in step, so the
-  re-send) still starts a new primary mapping; a backup that refused a
-  skeleton as ahead of real time stays off the twin's timeline (it keeps
-  its mapping across reconnects). Both pushers' pacing clocks start at
-  their own first attempt, so their wire timelines match while their
-  send times may differ by the offer delay.
+  re-send) still starts a new primary mapping. Each pusher's pacing clock
+  starts at its own first push, after its connect (at the attempt when
+  that connect was refused), so the wire timelines match while the send
+  times may differ by the offer and connect delays. A held keepalive chunk
+  reaches the backup only after the freeze push ends (the push holds the
+  pusher), so a primary freeze stuck in a 30 s write timeout starves the
+  backup like the limit below.
 
 ## 3. Fast first reconnect (`rs_rtmp_push::reconnect_delay_ms`)
 
