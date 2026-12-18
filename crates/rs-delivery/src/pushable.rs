@@ -89,6 +89,15 @@ pub(crate) trait Pushable {
     fn mirror_carries(&self, _chunk_id: i64) -> bool {
         false
     }
+    /// #467: map a chunk this pusher does NOT send onto its wire timeline,
+    /// exactly as a push would: a backup that dropped it from its full queue
+    /// gets its timeline skeleton (`rs_rtmp_push::timeline_skeleton`), so it
+    /// stays in step with the primary that pushed it. A mock ignores it.
+    fn skip_flv_bytes(&mut self, _skeleton: &[u8]) {}
+    /// #467: map the rest of `data`, the payload of the latest push, after
+    /// that push failed or was cut off, so a later new mapping starts where
+    /// the twin ingest's does (it sent the whole chunk). A mock ignores it.
+    fn skip_unsent(&mut self, _data: &[u8]) {}
 }
 
 impl Pushable for RtmpPusher {
@@ -138,6 +147,14 @@ impl Pushable for RtmpPusher {
 
     fn begin_new_mapping(&mut self) {
         RtmpPusher::begin_new_mapping(self)
+    }
+
+    fn skip_flv_bytes(&mut self, skeleton: &[u8]) {
+        RtmpPusher::skip_flv_bytes(self, skeleton)
+    }
+
+    fn skip_unsent(&mut self, data: &[u8]) {
+        RtmpPusher::skip_unsent(self, data)
     }
 }
 
