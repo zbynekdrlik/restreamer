@@ -156,9 +156,17 @@ pub enum Action {
     /// `endpoint_rtmp_push_died` row per primary sever. Severity::Warn. Detail
     /// JSON: {alias, ingest, last_pushed_chunk_id, unix_ms}.
     FaultInjected,
+    /// VPS-side (#469): the CI fault hook stalled one ingest's live push
+    /// session for `stall_ms` (`POST /api/fault/stall_ingest`, the CI event
+    /// only): its sends wait, nothing is cut, so no death follows. The gate
+    /// uses it to put the YouTube backup past its queue bound (the #467
+    /// backup-only gap). Severity::Warn. Detail JSON: {alias, ingest,
+    /// stall_ms, last_pushed_chunk_id, unix_ms}.
+    FaultStalled,
     /// Host-side (#469): a fault-injection request was relayed to the event's
-    /// VPS (`/api/v1/delivery/fault/sever-ingest` or the av-gate session's
-    /// `/fault`). Detail JSON: {event_id, alias, ingest, requester, status}.
+    /// VPS (`/api/v1/delivery/fault/sever-ingest`, `.../stall-ingest` or the
+    /// av-gate session's `/fault`). Detail JSON: {event_id, alias, ingest,
+    /// requester, status, fault ("sever" | "stall"), stall_ms}.
     FaultInjectionRequested,
     /// A mutating request arrived from the internet and was allowed because it
     /// carried a valid Cloudflare Access assertion. Detail JSON:
@@ -709,6 +717,7 @@ mod tests {
             (Action::AvGateSessionReaped, "av_gate_session_reaped"),
             // #469: the CI death gate reads `fault_injected` rows.
             (Action::FaultInjected, "fault_injected"),
+            (Action::FaultStalled, "fault_stalled"),
             (Action::FaultInjectionRequested, "fault_injection_requested"),
         ] {
             assert_eq!(

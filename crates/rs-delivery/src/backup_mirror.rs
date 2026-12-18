@@ -64,7 +64,7 @@ pub const BACKUP_QUEUE_CHUNKS: usize = 4;
 
 /// One backup chunk push may take at most this long (the primary's
 /// `WRITE_TIMEOUT_SECS`); a hung backup session is then reconnected.
-const BACKUP_WRITE_TIMEOUT: Duration =
+pub(crate) const BACKUP_WRITE_TIMEOUT: Duration =
     Duration::from_secs(crate::endpoint_task::WRITE_TIMEOUT_SECS);
 
 /// The pusher every rust-push path uses: the primary plus, for YouTube, the
@@ -553,6 +553,8 @@ pub(crate) struct BackupMirror {
     queue: Arc<MirrorQueue>,
     state: Arc<BackupMirrorState>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// The endpoint, for the queue-drop line the CI stall check reads (#469).
+    alias: String,
 }
 
 impl BackupMirror {
@@ -567,13 +569,14 @@ impl BackupMirror {
             pusher,
             Arc::clone(&queue),
             Arc::clone(&state),
-            alias,
+            alias.clone(),
             audit_ring,
         ));
         Self {
             queue,
             state,
             task: Some(task),
+            alias,
         }
     }
 
@@ -589,11 +592,8 @@ impl BackupMirror {
             Offered::DroppedStale(dropped) => {
                 self.state.note_dropped(dropped);
                 tracing::warn!(
-                    dropped,
-                    chunk_id,
-                    "backup ingest behind by a full queue: dropped the stale chunks, \
-                     the backup jumps to the current one (#437) on its unchanged \
-                     mapping, in step with the primary (#467)"
+                    "{}",
+                    crate::chunk_push_log::backup_dropped_line(&self.alias, dropped, chunk_id)
                 );
             }
             // The backup stopped for good (its death is already audited):

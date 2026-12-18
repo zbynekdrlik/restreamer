@@ -94,6 +94,20 @@ pub(crate) fn resend_line(alias: &str, chunk_id: i64) -> String {
 /// (`scripts/ci/ingest_fault_gate.py`) parses. The Python suite asserts its
 /// fixtures and regexes agree with the same file, so a format change here
 /// fails both sides until they agree again.
+/// #467/#469: the backup's queue was full, so its stale chunks became
+/// timeline skeletons: mapped, never sent. The CI gate's stall check reads it,
+/// so the alias and ids sit in the MESSAGE (the VPS log capture keeps only the
+/// message) and the line ends with `alias=<a> chunk_id=<id>` like the other
+/// decision lines.
+pub(crate) fn backup_dropped_line(alias: &str, dropped: usize, chunk_id: Option<i64>) -> String {
+    let chunk = chunk_id.map_or_else(|| "-".to_string(), |id| id.to_string());
+    format!(
+        "backup ingest behind by a full queue: its stale chunks are mapped without being sent, \
+         the backup goes on at the primary's wire timestamps (#437, #467): \
+         dropped={dropped} alias={alias} chunk_id={chunk}"
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn ci_gate_golden(kind: &str) -> serde_json::Value {
     let all: serde_json::Value = serde_json::from_str(include_str!(concat!(
@@ -206,6 +220,25 @@ mod tests {
                 "{kind}"
             );
         }
+    }
+
+    /// #469: the CI gate's stall check reads the queue-drop line (golden
+    /// file `tests/ci/fixtures/vps_log_lines.json`).
+    #[test]
+    fn the_ci_gate_golden_drop_line_is_what_the_mirror_writes() {
+        let g = ci_gate_golden("backup_dropped");
+        assert_eq!(
+            backup_dropped_line(
+                g["alias"].as_str().expect("alias"),
+                g["dropped"].as_u64().expect("dropped") as usize,
+                g["chunk_id"].as_i64(),
+            ),
+            g["line"].as_str().expect("line")
+        );
+        assert!(
+            backup_dropped_line("yt", 1, None).ends_with("dropped=1 alias=yt chunk_id=-"),
+            "a clip segment has no chunk id"
+        );
     }
 
     /// #469: the CI ingest fault gate parses these two lines (golden file

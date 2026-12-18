@@ -47,34 +47,92 @@ pub(crate) fn faults_for(cfg: &crate::api::EndpointConfig) -> Option<Arc<IngestF
         .then(|| Arc::new(IngestFaults::default()))
 }
 
-/// What a sever request did.
+/// What a sever or stall request did.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SeverOutcome {
-    /// The ingest's live session was shut down.
-    Severed,
+pub(crate) enum FaultOutcome {
+    /// The ingest's live session was shut down, or its sends are held.
+    Injected,
     /// The endpoint has no fault hooks (not the CI event).
     Disabled,
     /// No live session of that ingest (not connected yet, between sessions,
     /// a ffmpeg / TEST_FILE endpoint, or no backup).
     NoLiveSession,
-    /// The shutdown call itself failed.
+    /// The shutdown call itself failed (a sever only).
     Failed(String),
 }
 
 /// Sever `ingest` of an endpoint with `faults` (its `IngestFaults`, if armed).
-pub(crate) fn sever(faults: Option<&IngestFaults>, ingest: Ingest) -> SeverOutcome {
+pub(crate) fn sever(faults: Option<&IngestFaults>, ingest: Ingest) -> FaultOutcome {
     let Some(faults) = faults else {
-        return SeverOutcome::Disabled;
+        return FaultOutcome::Disabled;
     };
     match faults.hook(ingest).sever() {
-        Ok(()) => SeverOutcome::Severed,
-        Err(SeverError::NoSession) => SeverOutcome::NoLiveSession,
-        Err(SeverError::Io(e)) => SeverOutcome::Failed(e.to_string()),
+        Ok(()) => FaultOutcome::Injected,
+        Err(SeverError::NoSession) => FaultOutcome::NoLiveSession,
+        Err(SeverError::Io(e)) => FaultOutcome::Failed(e.to_string()),
     }
 }
 
 /// The audit row of a sever (mirrored to the host audit log, where the CI
 /// death gate reads it).
+/// What a stall may last (#469): long enough for the YouTube backup to fall
+/// past its queue bound (4 chunks of ~2 s), short enough that the stalled push
+/// stays inside the 30 s backup write timeout and kills nothing.
+pub(crate) const STALL_MS: std::ops::RangeInclusive<u64> = 1_000..=25_000;
+
+/// Hold one ingest's live sends for `duration` (#469): nothing is cut.
+pub(crate) fn stall(
+    faults: Option<&IngestFaults>,
+    ingest: Ingest,
+    duration: std::time::Duration,
+) -> FaultOutcome {
+    let Some(faults) = faults else {
+        return FaultOutcome::Disabled;
+    };
+    match faults.hook(ingest).stall(duration) {
+        Ok(()) => FaultOutcome::Injected,
+        Err(SeverError::NoSession) => FaultOutcome::NoLiveSession,
+        Err(SeverError::Io(e)) => FaultOutcome::Failed(e.to_string()),
+    }
+}
+
+pub(crate) fn fault_stalled_row(
+    alias: &str,
+    ingest: Ingest,
+    stall_ms: u64,
+    last_pushed_chunk_id: Option<i64>,
+    unix_ms: i64,
+) -> RingRowParts {
+    RingRowParts {
+        severity: Severity::Warn,
+        source: Source::Vps,
+        endpoint: Some(alias.to_string()),
+        action: Action::FaultStalled,
+        detail: serde_json::json!({
+            "alias": alias,
+            "ingest": ingest.label(),
+            "stall_ms": stall_ms,
+            "last_pushed_chunk_id": last_pushed_chunk_id,
+            "unix_ms": unix_ms,
+        }),
+    }
+}
+
+/// The VPS log line of a stall; the CI gate's stall check parses it.
+pub(crate) fn fault_stalled_line(
+    alias: &str,
+    ingest: Ingest,
+    stall_ms: u64,
+    last_pushed_chunk_id: Option<i64>,
+    unix_ms: i64,
+) -> String {
+    let chunk = last_pushed_chunk_id.map_or_else(|| "-".to_string(), |id| id.to_string());
+    format!(
+        "fault_stalled alias={alias} ingest={} stall_ms={stall_ms} last_pushed_chunk_id={chunk} unix_ms={unix_ms} (#469)",
+        ingest.label()
+    )
+}
+
 pub(crate) fn fault_injected_row(
     alias: &str,
     ingest: Ingest,
