@@ -187,7 +187,7 @@ pub async fn record_upload_success(
     completed_at_ms: i64,
     duration_ms: i64,
 ) -> Result<u64> {
-    sqlx::query(
+    let result = sqlx::query(
         "UPDATE chunk_records
          SET sent = 1,
              in_process = 0,
@@ -202,7 +202,7 @@ pub async fn record_upload_success(
     .bind(duration_ms)
     .execute(pool)
     .await?;
-    Ok(1)
+    Ok(result.rows_affected())
 }
 
 /// Reset abandoned in_process=1 claims left by prior runs/crashes.

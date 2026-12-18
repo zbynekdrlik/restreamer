@@ -130,10 +130,11 @@ pub(crate) fn live_edge_start(
     first_in_s3: Option<i64>,
     session_max: Option<i64>,
 ) -> LiveEdgeStart {
-    let _ = session_max;
     match first_in_s3 {
-        Some(actual) if actual != target => LiveEdgeStart::Advance(actual),
-        _ => LiveEdgeStart::Target,
+        Some(actual) if actual == target => LiveEdgeStart::Target,
+        Some(actual) if actual <= session_max.unwrap_or(0) => LiveEdgeStart::Advance(actual),
+        Some(actual) => LiveEdgeStart::IgnoreStray(actual),
+        None => LiveEdgeStart::Target,
     }
 }
 
