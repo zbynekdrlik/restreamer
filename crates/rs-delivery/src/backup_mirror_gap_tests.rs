@@ -6,6 +6,10 @@
 //! (a 2 s pause on the wire, a freeze on YouTube), which let the primary
 //! offer one more chunk into the full queue, which dropped the NEW chunk:
 //! the loop sustained itself.
+//!
+//! #467: only a SHARED gap (the consumer skipped ids) is a gap of the wire
+//! timeline. The backup's own drop keeps its mapping, so the backup goes on
+//! carrying each chunk at the primary's wire ts.
 
 use super::*;
 
@@ -110,7 +114,10 @@ async fn the_backup_starts_a_new_mapping_at_its_own_gap() {
 async fn a_full_backup_queue_drops_the_stale_chunks_and_catches_up() {
     // The backup is held on chunk 1 while the primary goes on. Before #437
     // the full queue kept the stale chunks 2-5 and dropped the NEWEST one
-    // (6), so the backup stayed full and behind for good.
+    // (6), so the backup stayed full and behind for good. #467: the backup
+    // then jumped to 6 on a NEW mapping of its own (base = its own last
+    // output + 1) while the primary kept its mapping: from then on the two
+    // ingests carried every chunk at different wire ts.
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let backup = Mock {
         gate: Some(Arc::clone(&gate)),
@@ -137,8 +144,10 @@ async fn a_full_backup_queue_drops_the_stale_chunks_and_catches_up() {
     settle(100, || pushes(&backup_log).len() == 2).await;
     assert_eq!(
         seen(&backup_log),
-        vec![Seen::P(1), Seen::M, Seen::P(newest)],
-        "the backup jumps to the newest chunk once, as a clean cut"
+        vec![Seen::P(1), Seen::P(newest)],
+        "the backup jumps to the newest chunk on its UNCHANGED mapping (#467): a lag \
+         past the queue bound is no gap of the shared timeline, so it must never \
+         start a mapping of its own"
     );
     let s = state.snapshot();
     assert_eq!(s.last_chunk_id, Some(i64::from(newest)));
@@ -149,6 +158,48 @@ async fn a_full_backup_queue_drops_the_stale_chunks_and_catches_up() {
     settle(100, || pushes(&backup_log).len() == 3).await;
     assert_eq!(pushes(&backup_log).len(), 3);
     assert_eq!(state.snapshot().dropped_chunks, BACKUP_QUEUE_CHUNKS as u64);
+}
+
+/// #467: a shared gap (the consumer itself skipped ids, #437) that arrives
+/// while the backup lags past the queue bound still rebases the backup, at
+/// the SAME chunk as the primary, and only there: the backup's own drop is no
+/// gap. Both pushers then compute the new base from the same mapped chunks.
+#[tokio::test(start_paused = true)]
+async fn a_shared_gap_while_the_backup_lags_rebases_both_at_the_same_chunk() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let backup = Mock {
+        gate: Some(Arc::clone(&gate)),
+        ..Mock::default()
+    };
+    let backup_log = Arc::clone(&backup.log);
+    let primary = Mock::default();
+    let primary_log = Arc::clone(&primary.log);
+    let mut tee = tee_with(primary, backup, None);
+
+    push_labelled(&mut tee, 1).await;
+    settle(100, || pushes(&backup_log).len() == 1).await;
+    assert_eq!(pushes(&backup_log).len(), 1, "the backup holds chunk 1");
+    let newest = 2 + BACKUP_QUEUE_CHUNKS as u8;
+    for id in 2..=newest {
+        push_labelled(&mut tee, id).await;
+    }
+    let after_gap = newest + 3;
+    push_labelled(&mut tee, after_gap).await;
+
+    gate.add_permits(10);
+    settle(100, || pushes(&backup_log).len() == 3).await;
+    assert_eq!(
+        seen(&backup_log),
+        vec![Seen::P(1), Seen::P(newest), Seen::M, Seen::P(after_gap)],
+        "the backup rebases at the shared gap only, never at its own drop"
+    );
+    let mut primary_seen: Vec<Seen> = (1..=newest).map(Seen::P).collect();
+    primary_seen.extend([Seen::M, Seen::P(after_gap)]);
+    assert_eq!(
+        seen(&primary_log),
+        primary_seen,
+        "the primary rebases at the same chunk"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -189,7 +240,7 @@ fn mirror_chunk(id: i64) -> MirrorChunk {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_queue_drops_its_stale_chunks_only_when_full_and_everything_once_closed() {
     let q = MirrorQueue::new();
     for id in 0..BACKUP_QUEUE_CHUNKS as i64 {
@@ -204,7 +255,16 @@ async fn the_queue_drops_its_stale_chunks_only_when_full_and_everything_once_clo
         Offered::DroppedStale(BACKUP_QUEUE_CHUNKS),
         "a full queue drops every stale chunk"
     );
-    assert_eq!(q.recv().await.and_then(|c| c.chunk_id), Some(9));
+    // #467: the dropped chunks keep their places, in order, so the mirror
+    // still maps their timeline (it only skips sending them); the new chunk
+    // follows them.
+    let stale = 0..BACKUP_QUEUE_CHUNKS as i64;
+    for want in stale.chain([9]) {
+        let got = tokio::time::timeout(Duration::from_secs(5), q.recv())
+            .await
+            .unwrap_or_else(|_| panic!("chunk {want} is no longer queued"));
+        assert_eq!(got.and_then(|c| c.chunk_id), Some(want));
+    }
     q.close();
     assert_eq!(
         q.offer(mirror_chunk(10)),
