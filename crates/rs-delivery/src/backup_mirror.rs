@@ -420,8 +420,6 @@ async fn run_mirror<P: Pushable>(
     state.note_stopped();
 }
 
-/// One endpoint's backup ingest: a task with its own pusher, fed through a
-/// bounded queue the tee never waits on.
 /// One offered backup payload: the bytes plus, for a live chunk, its S3 id
 /// (`None` for a rescue / warmup clip segment).
 struct MirrorChunk {
@@ -455,16 +453,6 @@ fn skip_stale_when_full(entries: &mut VecDeque<Queued>) -> usize {
     full
 }
 
-/// #437: the bounded queue of whole chunks between the tee and the mirror
-/// task. Full means the backup is `BACKUP_QUEUE_CHUNKS` chunks behind: the
-/// queued chunks are STALE, so they are dropped and the new one is queued.
-/// The backup then jumps to the current chunk once and follows again. Before
-/// #437 a full queue dropped the NEW chunk and kept the stale ones, so a
-/// backup that fell behind stayed full and skipped a chunk every few chunks
-/// for good (PP live 25.11.2026). #467: a dropped chunk keeps its place as
-/// its timeline skeleton, so the jump goes forward on the backup's UNCHANGED
-/// mapping, to the primary's wire ts. Before #467 the jump was a new mapping
-/// of the backup's own, which put it apart from the primary for good.
 /// What `MirrorQueue::offer` did with a chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Offered {
@@ -477,6 +465,16 @@ enum Offered {
     Closed,
 }
 
+/// #437: the bounded queue of whole chunks between the tee and the mirror
+/// task. Full means the backup is `BACKUP_QUEUE_CHUNKS` chunks behind: the
+/// queued chunks are STALE, so they are dropped and the new one is queued.
+/// The backup then jumps to the current chunk once and follows again. Before
+/// #437 a full queue dropped the NEW chunk and kept the stale ones, so a
+/// backup that fell behind stayed full and skipped a chunk every few chunks
+/// for good (PP live 25.11.2026). #467: a dropped chunk keeps its place as
+/// its timeline skeleton, so the jump goes forward on the backup's UNCHANGED
+/// mapping, to the primary's wire ts. Before #467 the jump was a new mapping
+/// of the backup's own, which put it apart from the primary for good.
 struct MirrorQueue {
     chunks: std::sync::Mutex<VecDeque<Queued>>,
     ready: Notify,
@@ -541,6 +539,8 @@ impl MirrorQueue {
     }
 }
 
+/// One endpoint's backup ingest: a task with its own pusher, fed through a
+/// bounded queue the tee never waits on.
 pub(crate) struct BackupMirror {
     queue: Arc<MirrorQueue>,
     state: Arc<BackupMirrorState>,

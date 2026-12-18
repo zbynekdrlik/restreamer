@@ -132,7 +132,10 @@ baseline-relative, so none of them saw it.
     them does not send is still mapped (`skip_flv_bytes` with its
     `timeline_skeleton`, `skip_unsent` for the rest of a cut-off push;
     same `map_media_tag`, same outlier clamp and re-anchor, same per-track
-    bookkeeping `note_output`, but no send, no pacing, no wire span).
+    bookkeeping `note_output`, but no send, no pacing, no wire span). That
+    mapping never runs the wire ahead of the pacing clock: a dropped chunk
+    that would is a new mapping instead, and a loop that re-pushes after a
+    failed push waits for `RtmpPusher::timeline_end_at`.
     Outputs advance PER TAG (#124), so a mid-chunk re-anchor never goes
     backward.
   - It re-pins the origin with `robust_pin`: the min remaining media ts
