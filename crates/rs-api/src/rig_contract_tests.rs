@@ -609,3 +609,164 @@ async fn a_restarted_obs_client_follows_the_switch() {
         .expect("on dials OBS")
         .unwrap();
 }
+
+// --- #473: the stream PC streams and records during an event ---------------
+
+fn event(name: &str, receiving: bool, delivering: bool) -> StreamingEvent {
+    StreamingEvent {
+        id: 1,
+        name: name.into(),
+        received_bytes: 0,
+        receiving_activated: receiving,
+        delivering_activated: delivering,
+        cache_delay_secs: None,
+        created_from: None,
+        rescue_video_url: None,
+    }
+}
+
+const ON_AIR: ObsFacts = ObsFacts {
+    connected: true,
+    streaming: true,
+    recording: true,
+    stopped_deliberately: false,
+};
+
+#[test]
+fn during_an_event_obs_must_stream_and_record() {
+    let ev = event("Nedeľa PP", true, true);
+    assert_eq!(judge_event(Some(&ev), Some(&ON_AIR)), Vec::<String>::new());
+    assert_eq!(
+        judge_event(
+            Some(&ev),
+            Some(&ObsFacts {
+                recording: false,
+                ..ON_AIR
+            })
+        ),
+        vec![r#"event "Nedeľa PP": stream OBS is not recording"#]
+    );
+    assert_eq!(
+        judge_event(
+            Some(&ev),
+            Some(&ObsFacts {
+                streaming: false,
+                recording: false,
+                ..ON_AIR
+            })
+        ),
+        vec![
+            r#"event "Nedeľa PP": stream OBS is not streaming"#,
+            r#"event "Nedeľa PP": stream OBS is not recording"#
+        ]
+    );
+    assert_eq!(
+        judge_event(
+            Some(&ev),
+            Some(&ObsFacts {
+                streaming: false,
+                stopped_deliberately: true,
+                ..ON_AIR
+            })
+        ),
+        vec![r#"event "Nedeľa PP": stream OBS is not streaming (stopped on purpose)"#]
+    );
+    assert_eq!(
+        judge_event(
+            Some(&ev),
+            Some(&ObsFacts {
+                connected: false,
+                ..ON_AIR
+            })
+        ),
+        vec![r#"event "Nedeľa PP": stream OBS does not answer"#]
+    );
+    assert_eq!(
+        judge_event(Some(&ev), None).len(),
+        1,
+        "no OBS client: cannot check"
+    );
+}
+
+#[test]
+fn receiving_or_delivering_is_an_event_and_e2e_or_idle_is_not() {
+    let off = ObsFacts::default();
+    for (ev, judged) in [
+        (event("PP", true, false), true),
+        (event("PP", false, true), true),
+        (event("PP", false, false), false),
+        (event("E2E-Test", true, true), false),
+        (event("E2E-PP-454", true, true), false),
+    ] {
+        assert_eq!(
+            !judge_event(Some(&ev), Some(&off)).is_empty(),
+            judged,
+            "{ev:?}"
+        );
+    }
+    assert!(judge_event(None, Some(&off)).is_empty(), "no event at all");
+}
+
+async fn with_obs(state: &AppState, obs: Option<crate::obs::ObsState>) {
+    *state.obs_client.write().await = obs.map(|s| Arc::new(crate::obs::ObsClient::with_state(s)));
+}
+
+#[tokio::test]
+async fn the_status_is_bad_during_an_event_while_obs_does_not_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    with_obs(
+        &state,
+        Some(crate::obs::ObsState {
+            connected: true,
+            streaming: true,
+            recording: false,
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    // No event: OBS is not judged, but its facts are there.
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "ok", "{body}");
+    assert_eq!(body["event_live"], false);
+    assert_eq!(body["obs_streaming"], true);
+    assert_eq!(body["obs_recording"], false);
+
+    add_event(&state, "Nedeľa PP", true, false).await;
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "bad", "{body}");
+    assert_eq!(body["event_live"], true);
+    assert_eq!(
+        body["problems"],
+        serde_json::json!([r#"event "Nedeľa PP": stream OBS is not recording"#])
+    );
+
+    // OBS gone: no facts, and the event says so.
+    with_obs(
+        &state,
+        Some(crate::obs::ObsState {
+            connected: false,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "bad");
+    assert!(body.get("obs_streaming").is_none(), "{body}");
+    assert_eq!(
+        body["problems"],
+        serde_json::json!([r#"event "Nedeľa PP": stream OBS does not answer"#])
+    );
+}
+
+#[tokio::test]
+async fn a_ci_event_never_makes_the_status_bad() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    with_obs(&state, Some(crate::obs::ObsState::default())).await;
+    add_event(&state, "E2E-Test", true, true).await;
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "ok", "{body}");
+    assert_eq!(body["event_live"], false);
+}

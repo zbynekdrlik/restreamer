@@ -283,7 +283,7 @@ fn recovery_unmeasured(action: Action, detail: &serde_json::Value) -> bool {
 /// CI events are `E2E-Test` and `E2E-FB-Test` (ci.yml owns the names); the
 /// robust rule is the `E2E-` prefix so a future CI event named the same way is
 /// covered automatically.
-fn is_e2e_event_name(name: &str) -> bool {
+pub fn is_e2e_event_name(name: &str) -> bool {
     name.starts_with("E2E-")
 }
 

@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
 use rs_core::db::rig_state;
-use rs_core::models::ServiceStatus;
+use rs_core::models::{ServiceStatus, StreamingEvent};
 use rs_core::rig::{OffRefused, RigMachine, RigState};
 
 use crate::state::AppState;
@@ -64,6 +64,66 @@ pub struct ContractStatus {
     /// ingest loop last reported it (absent when no ingest runs).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ingest_listening: Option<bool>,
+    /// Service field (#473): a real event (not `E2E-`) receives or delivers.
+    pub event_live: bool,
+    /// Service fields (#473): stream OBS's outputs, as restreamer's OBS
+    /// client last read them (absent without an OBS connection).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obs_streaming: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obs_recording: Option<bool>,
+}
+
+/// What restreamer's OBS client knows about stream OBS (#473).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ObsFacts {
+    pub connected: bool,
+    pub streaming: bool,
+    pub recording: bool,
+    pub stopped_deliberately: bool,
+}
+
+/// The event whose program must be on air: receiving or delivering, and
+/// not a CI test event (`E2E-`, which never records).
+pub fn live_event(event: Option<&StreamingEvent>) -> Option<&StreamingEvent> {
+    event.filter(|e| {
+        (e.receiving_activated || e.delivering_activated)
+            && !rs_core::notify::is_e2e_event_name(&e.name)
+    })
+}
+
+/// #473 (dcontroller#294): during an event the stream PC must be streaming
+/// AND recording. Each miss is a `bad` problem naming the event; outside an
+/// event nothing is judged. `obs` is `None` when restreamer has no OBS
+/// client.
+pub fn judge_event(event: Option<&StreamingEvent>, obs: Option<&ObsFacts>) -> Vec<String> {
+    let Some(event) = live_event(event) else {
+        return vec![];
+    };
+    let name = &event.name;
+    let Some(obs) = obs else {
+        return vec![format!(
+            "event \"{name}\": restreamer has no OBS connection configured, so it cannot check streaming and recording"
+        )];
+    };
+    if !obs.connected {
+        return vec![format!("event \"{name}\": stream OBS does not answer")];
+    }
+    let mut problems = Vec::new();
+    if !obs.streaming {
+        let why = if obs.stopped_deliberately {
+            " (stopped on purpose)"
+        } else {
+            ""
+        };
+        problems.push(format!(
+            "event \"{name}\": stream OBS is not streaming{why}"
+        ));
+    }
+    if !obs.recording {
+        problems.push(format!("event \"{name}\": stream OBS is not recording"));
+    }
+    problems
 }
 
 /// Judge health from what `/api/v1/status` already reports, one plain line
@@ -125,7 +185,26 @@ pub(crate) async fn contract_status(state: &AppState) -> Result<ContractStatus, 
         tracing::warn!("rig contract: {p}; using the configured machine");
     }
     let extra: Vec<String> = resolved.problem.into_iter().collect();
-    let (health, problems) = judge(&status, &extra);
+    let (mut health, mut problems) = judge(&status, &extra);
+    // #473: the stream PC's own job during an event.
+    let obs = match state.obs_client.read().await.as_ref() {
+        Some(client) => {
+            let s = client.get_status().await;
+            Some(ObsFacts {
+                connected: s.connected,
+                streaming: s.streaming,
+                recording: s.recording,
+                stopped_deliberately: s.stopped_deliberately,
+            })
+        }
+        None => None,
+    };
+    let event_problems = judge_event(status.streaming_event.as_ref(), obs.as_ref());
+    if !event_problems.is_empty() {
+        health = Health::Bad;
+        problems.extend(event_problems);
+    }
+    let event_live = live_event(status.streaming_event.as_ref()).is_some();
     Ok(ContractStatus {
         app: APP,
         version: env!("CARGO_PKG_VERSION"),
@@ -137,6 +216,9 @@ pub(crate) async fn contract_status(state: &AppState) -> Result<ContractStatus, 
         state: state.rig.state(),
         switchable: true,
         ingest_listening: state.rig.ingest_listening(),
+        event_live,
+        obs_streaming: obs.filter(|o| o.connected).map(|o| o.streaming),
+        obs_recording: obs.filter(|o| o.connected).map(|o| o.recording),
     })
 }
 

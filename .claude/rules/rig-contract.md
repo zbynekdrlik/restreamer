@@ -45,6 +45,13 @@ source of truth; `AppState.rig` holds it.
 - `health`/`problems` come only from signals `/api/v1/status` already has
   (`rig_contract::judge`); no new probes. `machine`: `/etc/mediabox/machine.json`,
   else config `rig.machine`, else omitted, never the hostname.
+- **During an event the stream PC must stream AND record (#473, dcontroller#294).**
+  `judge_event`: while a real event (receiving or delivering, name not `E2E-`)
+  runs, OBS not answering / not streaming / not recording each make `health`
+  `bad` with a problem naming the event (a deliberate stop says so). Outside an
+  event OBS is not judged. The facts are service fields: `event_live`,
+  `obs_streaming`, `obs_recording` (the last two absent without an OBS
+  connection). Read-only: restreamer never starts a recording.
 - **Tests:** the real ingest listener off/on (`inpoint_loop_tests.rs`), the real OBS
   client against a TCP listener that never completes the handshake
   (`obs_rig_gate_tests.rs`, only an off can end that connection), the probe against
