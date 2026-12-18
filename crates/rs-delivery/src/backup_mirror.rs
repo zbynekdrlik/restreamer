@@ -47,7 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rs_ffmpeg::ServiceType;
-use rs_rtmp_push::{PushError, PusherConfig, RtmpPusher};
+use rs_rtmp_push::{PushError, PusherConfig, RtmpPusher, SharedPacingClock};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
@@ -142,6 +142,14 @@ fn endpoint_pushers(
         pusher_config(backup_url.is_some()),
     );
     let mut backup = backup_url.map(|url| RtmpPusher::new(url, pusher_config(true)));
+    // #467: and they pace those wire ts on ONE clock. Each anchored after
+    // its own connect, so a backup that connected later had every chunk due
+    // later by that much, and idled it out after each queue drop.
+    if let Some(backup) = backup.as_mut() {
+        let clock = SharedPacingClock::default();
+        primary.share_pacing_clock(clock.clone());
+        backup.share_pacing_clock(clock);
+    }
     if let Some(faults) = faults {
         primary.set_fault_hook(faults.hook(Ingest::Primary).clone());
         if let Some(backup) = backup.as_mut() {

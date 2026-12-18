@@ -684,7 +684,8 @@ impl RtmpPusher {
         // origins (the #103 fix) were rejected for #367 because they made the
         // wire offset depend on which track's first tag a mapping saw first.
         let tags: Vec<crate::flv::FlvTag<'_>> = crate::flv::FlvTagIter::new(bytes)?.collect();
-        let anchor = *self.state.pacing_anchor.get_or_insert_with(Instant::now);
+        // #467: on the clock the twin ingest's pusher anchored first, if any.
+        let anchor = self.anchor_pacing(Instant::now());
 
         let chunk_started_at = Instant::now();
         // Capture the per-track output_ts at chunk start so the chunk-end

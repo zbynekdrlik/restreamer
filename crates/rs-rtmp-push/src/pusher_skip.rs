@@ -23,7 +23,8 @@
 //!
 //! What is mapped without sending puts the wire ahead of what this pusher
 //! sent, and its next push waits it out in pacing (at real time, on the
-//! twin's timeline). It never runs ahead of real time as long as every
+//! twins' timeline and their one pacing clock, [`SharedPacingClock`]). It
+//! never runs ahead of real time as long as every
 //! payload is offered no faster than real time: a loop that re-pushes after
 //! a failed push waits until [`RtmpPusher::timeline_end_at`] first. A
 //! dropped chunk is always mapped: the live consumer offers the backup each
@@ -106,10 +107,10 @@ impl RtmpPusher {
     /// sends goes out where its twin ingest has it.
     ///
     /// The chunk can map ahead of this pusher's pacing clock (a look-ahead
-    /// chunk, a clock that started after a slow connect): the next push then
-    /// waits for real time on the twin's timeline, as the twin sends it. A
-    /// pusher with no timeline yet maps nothing: its first push opens its
-    /// mapping and its pacing clock together.
+    /// chunk): the next push then waits until its tags fall due on the clock
+    /// the twins share ([`SharedPacingClock`]), when they fall due on the
+    /// twin too. A pusher with no timeline yet maps nothing: its first push
+    /// opens its mapping and anchors its pacing.
     pub fn skip_flv_bytes(&mut self, chunk: &[u8]) {
         if self.state.pacing_anchor.is_none() {
             tracing::info!("rtmp_push: no wire timeline yet, a dropped chunk maps nothing (#467)");
@@ -128,8 +129,9 @@ impl RtmpPusher {
     /// holds what a full push of the chunk would leave, as its twin's does.
     ///
     /// A pusher whose first connect failed has no timeline yet: it opens one
-    /// at the start of that attempt, with the base a first session takes
-    /// (1), so it stays on the timeline of the twin that carried the chunk.
+    /// with the base a first session takes (1), on the twins' shared pacing
+    /// clock (the start of that attempt when no twin anchored before), so it
+    /// stays on the timeline of the twin that carried the chunk.
     /// That is exact when the chunk is the twin's first one too (the twins
     /// start together); a pusher that lost an earlier chunk its twin did not
     /// carry opens behind. A second call maps nothing, and so does a call
@@ -144,10 +146,33 @@ impl RtmpPusher {
             return;
         }
         if self.state.pacing_anchor.is_none() {
-            self.state.pacing_anchor = self.attempt_started_at;
+            if let Some(at) = self.attempt_started_at {
+                self.anchor_pacing(at);
+            }
             self.state.begin_new_mapping();
         }
         self.map_tags(&tags, from, "the unsent rest of a failed push");
+    }
+
+    /// #467: the pacing anchor, set to `at` when this pusher has none, or
+    /// to the shared clock's instant when its twin anchored first. Never
+    /// moves once set.
+    pub(super) fn anchor_pacing(&mut self, at: Instant) -> Instant {
+        if let Some(anchor) = self.state.pacing_anchor {
+            return anchor;
+        }
+        let anchor = match &self.pacing_clock {
+            Some(clock) => *clock.0.get_or_init(|| at),
+            None => at,
+        };
+        // Once per pusher; behind_ms > 0: the twin anchored first.
+        tracing::info!(
+            behind_ms = at.saturating_duration_since(anchor).as_millis() as u64,
+            shared = self.pacing_clock.is_some(),
+            "rtmp_push: pacing clock anchored (#467)"
+        );
+        self.state.pacing_anchor = Some(anchor);
+        anchor
     }
 
     /// #467: when this pusher's pacing clock reaches the end of its mapped

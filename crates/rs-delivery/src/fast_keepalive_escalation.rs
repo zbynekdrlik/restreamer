@@ -57,6 +57,14 @@ pub(crate) fn next_escalation_tick(
 /// also no earlier than the end of the mapped timeline, `retry_not_before`).
 const FREEZE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// #467: a freeze push that makes no progress this long failed, as a live
+/// push does in the consumer (a session that died without a reset blocks
+/// its write until the kernel gives up, ~15 min). On a mirrored endpoint a
+/// real chunk waits for the freeze push to end, so without this bound it
+/// waited that long, and both ingests with it.
+const FREEZE_PUSH_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(crate::endpoint_task::WRITE_TIMEOUT_SECS);
+
 /// Keep the existing rust session alive during a fast-endpoint producer gap.
 /// Returns `KeepaliveOutcome::Chunk` when a real chunk arrives,
 /// `KeepaliveOutcome::Stop` on stop/closed channel, or
@@ -216,7 +224,8 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
         // backup a real chunk cuts the freeze at once. The producer's gap
         // ends when the chunk arrives, held or not. A failed push maps its
         // unsent rest (`skip_unsent`, a no-op without a backup) and is
-        // retried no faster than real time (`retry_not_before`).
+        // retried no faster than real time (`retry_not_before`). A push that
+        // hangs fails at FREEZE_PUSH_TIMEOUT and its session is closed.
         Some(bytes) => {
             let mirrored = pusher.mirrors();
             let mut retry_at: Option<tokio::time::Instant> = None;
@@ -249,7 +258,10 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
                     }
                     continue;
                 }
-                let mut push = Box::pin(pusher.push_flv_bytes(bytes));
+                let mut push = Box::pin(tokio::time::timeout(
+                    FREEZE_PUSH_TIMEOUT,
+                    pusher.push_flv_bytes(bytes),
+                ));
                 // A real chunk that waits for a mirrored freeze to run out.
                 let mut held: Option<PrefetchedChunk> = None;
                 let res = loop {
@@ -280,8 +292,15 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
                     }
                 };
                 drop(push);
+                let hung = res.is_err();
+                let res = res.unwrap_or(Err(rs_rtmp_push::PushError::Timeout));
                 if let Err(e) = res {
                     pusher.skip_unsent(bytes);
+                    if hung {
+                        // A dead session that never errors: drop it, the
+                        // next push reconnects.
+                        pusher.close().await;
+                    }
                     retry_at = Some(crate::pushable::retry_not_before(
                         &*pusher,
                         FREEZE_RETRY_BACKOFF,
@@ -289,6 +308,7 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
                     tracing::warn!(
                         alias = %alias,
                         mirrored,
+                        hung,
                         "keepalive push error: {e}; will reconnect on next push"
                     );
                 }
