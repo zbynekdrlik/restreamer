@@ -153,6 +153,14 @@ that channel's archive in ~11 s cuts. So:
 - Otherwise the re-send stays (#368 no-hole). `TeePusher::repush_flv_bytes`
   starts a new primary mapping first. That double fault still shifts the
   primary against the backup.
+- **The codec headers of a fresh session ride at the chunk's first media wire
+  ts** (`map_media_tag`). The chunker writes them at FLV ts 0, and on a kept
+  mapping ts 0 maps to the base (1): the first #469 CI run caught the primary's
+  chunk 282 opening at first_ts=1 while the backup had it at 516001, the media
+  itself already aligned (both ended at 517990). Loopback:
+  `the_sequence_headers_after_a_reconnect_ride_at_the_twins_chunk_start`
+  (AAC header only: xiu parses synthetic NALUs after an AVC config and drops
+  the session).
 - A gap (#437) still rebases both pushers alike, because both see the same ids.
 - Tests: `rs-rtmp-push/tests/aligned_reconnect_loopback.rs` (twin vs broken
   pusher on real xiu) and `backup_mirror_aligned_tests.rs`.

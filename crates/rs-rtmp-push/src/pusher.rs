@@ -430,7 +430,17 @@ impl RtmpPusher {
             None => robust_pin(tags, i).unwrap_or(tag.timestamp_ms),
         };
         if is_seq_header {
-            return self.state.wire_ts_unpinned(tag.timestamp_ms, pin);
+            // #469: the chunker writes the codec headers at FLV ts 0, and a
+            // fresh session sends them again. They ride at the wire ts of the
+            // chunk's first media tag: on a new mapping that is its base, as
+            // before; on a mapping kept across a reconnect (#467) it is where
+            // the twin ingest has the chunk, not the mapping's base (ts 1, a
+            // new session that starts minutes before its first frame).
+            let at = tags[i..]
+                .iter()
+                .find(|t| is_media(t))
+                .map_or(tag.timestamp_ms, |t| t.timestamp_ms);
+            return self.state.wire_ts_unpinned(at, pin);
         }
         let ts = self.state.wire_ts(tag.timestamp_ms, pin);
         let (input, wire) = (i64::from(tag.timestamp_ms), i64::from(ts as u32));
