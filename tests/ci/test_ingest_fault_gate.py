@@ -177,6 +177,26 @@ def log_cases(tmp: Path) -> None:
     check("log: no last pushed id: a carries line before the fault line does not count -> fail",
           code == 1 and "the #467 decision never ran" in err, (code, err))
 
+    # The id keying, checked where the line order alone would judge differently.
+    after_primary = lambda extra, drop=(): _insert_after(  # noqa: E731
+        [x for x in good_log() if x not in drop], fault("primary", 8), extra)
+    code, _, err = run_log(tmp, after_primary([resend(5)]))
+    check("log: a re-send of an OLDER chunk logged after the fault line is not the injected one "
+          "-> pass", code == 0, (code, err))
+    code, _, err = run_log(tmp, after_primary([resend(8)]))
+    check("log: a re-send of the last chunk the primary had pushed is not the injected one "
+          "-> pass", code == 0, (code, err))
+    for older in (5, 8):
+        code, _, err = run_log(tmp, after_primary([carries(older)], drop=(carries(9),)))
+        check(f"log: only an older chunk {older} carried, logged after the fault line -> fail",
+              code == 1 and "the #467 decision never ran" in err, (code, err))
+    code, _, err = run_log(tmp, after_primary([carries(10)], drop=(carries(9),)))
+    check("log: the carries line names the chunk after the severed one (a push completed "
+          "between the snapshot and the sever) -> pass", code == 0, (code, err))
+    code, _, err = run_log(tmp, after_primary([carries(14)], drop=(carries(9),)))
+    check("log: a carries line only for a LATER real death (chunk 14) is not the injected "
+          "one -> fail", code == 1 and "the #467 decision never ran" in err, (code, err))
+
     code, _, err = run_log(tmp, [x for x in good_log() if x != fault("backup", 16)])
     check("log: no backup fault line -> fail", code == 1
           and f"fault_injected alias={ALIAS} ingest=backup" in err, (code, err))
@@ -232,6 +252,11 @@ def log_cases(tmp: Path) -> None:
     check("log: unreadable log -> exit 2", code == 2 and "unreadable input" in err, (code, err))
     code, _, err = run(tmp, "log", "--alias", ALIAS, log={"rows": []})
     check("log: wrong shape -> exit 2", code == 2, (code, err))
+
+
+def _insert_after(lines, anchor, extra):
+    i = lines.index(anchor) + 1
+    return lines[:i] + list(extra) + lines[i:]
 
 
 def run_align(tmp: Path, lines, *extra: str):
@@ -320,6 +345,12 @@ def deaths_cases(tmp: Path) -> None:
     code, out, err = run_deaths(tmp, faults, real + [pdeath(1.5)], [bdeath(60.4)])
     check("deaths: each sever matched its death -> pass, one excused, net counts", code == 0
           and out == {"excused": {ALIAS: 1}, "net": {ALIAS: 2, "e2e fast": 1}}, (code, out, err))
+
+    code, out, err = run_deaths(tmp, [dict(fault_row("primary", 0), endpoint=None),
+                                      fault_row("backup", 60)],
+                                [dict(pdeath(1.5), endpoint=None)], [bdeath(60.4)])
+    check("deaths: a fault_injected row without an endpoint fails cleanly (no traceback)",
+          code == 1 and "name no endpoint" in err and "Traceback" not in err, (code, err))
 
     code, out, err = run_deaths(tmp, faults, [pdeath(1.5), dict(pdeath(9), endpoint=None)],
                                 [bdeath(60.4)])

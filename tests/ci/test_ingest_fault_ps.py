@@ -127,7 +127,7 @@ def sever_cases() -> None:
     code, out = run_ps(call.format(base=m.base, ingest="backup"))
     m.close()
     check("sever: a refusal fails the gate at once, with the relay's reason", code != 0
-          and "FAILED (#469): the backup ingest of 'e2e rtmp' could not be severed" in out
+          and "FAILED: (#469) the backup ingest of 'e2e rtmp' could not be severed" in out
           and "fault_injection_disabled" in out
           and len([r for r in m.requests if r["method"] == "POST"]) == 1, (code, out))
 
@@ -150,7 +150,7 @@ def sever_cases() -> None:
     code, out = run_ps(call.format(base=m.base, ingest="both"))
     m.close()
     check("sever: an ingest name outside primary|backup is refused before any request",
-          code != 0 and not m.requests, (code, out))
+          code != 0 and not m.requests and "does not belong to the set" in out, (code, out))
 
 
 def log_cases(tmp: Path) -> None:
@@ -173,20 +173,22 @@ def log_cases(tmp: Path) -> None:
     code, out = call(m, "log")
     m.close()
     check("log: a failing judgement fails the gate with the script's reason", code != 0
-          and "FAILED (#469): the VPS log check 'log'" in out and "re-sent chunk(s) [9]" in out,
+          and "FAILED: (#469) the VPS log check 'log'" in out and "re-sent chunk(s) [9]" in out,
           (code, out))
 
     m = Mock(log=fx.as_api(fx.good_log()))
     code, out = call(m, "log", token="Bearer wrong")
     m.close()
-    check("log: an unreadable VPS answer fails the gate", code != 0, (code, out))
+    check("log: a refused VPS log read fails the gate, before any judgement", code != 0
+          and "FAILED: (#469) the VPS log could not be read for the 'log' check" in out
+          and "401" in out and "the VPS log check" not in out, (code, out))
 
     drift = fx.both(range(30, 40)) + fx.both(range(40, 45), shift=1400)
     m = Mock(log=fx.as_api(drift))
     code, out = call(m, "align")
     m.close()
     check("align: the end-of-window check fails on a later drift", code != 0
-          and "chunk 40:" in out and "FAILED (#469): the VPS log check 'align'" in out, (code, out))
+          and "chunk 40:" in out and "FAILED: (#469) the VPS log check 'align'" in out, (code, out))
 
     m = Mock(log=fx.as_api(fx.both(range(30, 40))))
     code, out = call(m, "align")
@@ -231,12 +233,25 @@ def deaths_cases(tmp: Path) -> None:
           and "wrote no endpoint_rtmp_push_died row" in out, (code, out))
 
 
+def unreadable_input_case(tmp: Path) -> None:
+    d = tmp / "deaths-unreadable"
+    d.mkdir()
+
+    m = Mock(audit={"fault_injected": "not-a-list-of-rows"})
+    code, out = run_ps(f"$n = Get-NetPushDeaths -HostBase '{m.base}' -EventId 9278 "
+                       f"-Since '2026-12-18T01:29:00.000Z' -Dir '{d}'")
+    m.close()
+    check("deaths: an unreadable audit answer is named as such, not as a mismatch", code != 0
+          and "FAILED: (#469) an audit answer was unreadable" in out, (code, out))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
         sever_cases()
         log_cases(tmp)
         deaths_cases(tmp)
+        unreadable_input_case(tmp)
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall ingest-fault.ps1 cases pass")
     return 1 if FAILS else 0
 
