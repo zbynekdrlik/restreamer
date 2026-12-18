@@ -8,7 +8,9 @@
 # to this file) judges the VPS log and the injected deaths; every judgement
 # lives in that tested Python script. This file moves HTTP answers into files,
 # checks exit codes, and makes one decision of its own: a fault refused with
-# `no_live_session` is retried once.
+# `no_live_session` is retried once. Inside the stall window it also hands each
+# sample's YouTube status to the script, which names the stream whose starvation
+# the injected stall explains (Get-StallExcusedStreams).
 #
 # Every failure throws a message starting `FAILED: (#469)`: the sustained step's
 # catch blocks rethrow only `^FAILED:` and turn anything else into a warning.
@@ -133,4 +135,31 @@ function Get-NetPushDeaths {
   $net = @{}
   foreach ($p in $result.net.PSObject.Properties) { $net[$p.Name] = [int]$p.Value }
   return $net
+}
+
+# Inside the stall window: the titles of the YouTube streams whose bad health is
+# the backup's injected hole (videoIngestionStarved on the stalled endpoint's
+# stream, nothing else; ingest_fault_gate.py starved decides). The caller judges
+# every other stream as usual, and the stall check at the window's end proves
+# the primary kept real time over the same span. Emits zero or more titles.
+function Get-StallExcusedStreams {
+  param(
+    [Parameter(Mandatory = $true)]$Status,
+    [Parameter(Mandatory = $true)][string]$Alias,
+    [Parameter(Mandatory = $true)][string]$Dir,
+    [Parameter(Mandatory = $true)][int]$Sample
+  )
+  $file = Join-Path $Dir "youtube-status-$Sample.json"
+  $Status | ConvertTo-Json -Depth 8 | Set-Content -Path $file -Encoding utf8
+  $out = python3 $script:IngestFaultGate starved --youtube $file --alias $Alias
+  if ($LASTEXITCODE -ne 0) {
+    throw "FAILED: (#469) the stall excuse could not read the YouTube status of sample $Sample (exit $LASTEXITCODE, reasons above)"
+  }
+  $global:LASTEXITCODE = 0
+  $result = $out | Out-String | ConvertFrom-Json
+  foreach ($e in @($result.excused)) {
+    if ($null -eq $e) { continue }
+    Write-Host "  sample ${Sample}: #469 excused: '$($e.title)' health=$($e.health) issues=$(@($e.issues) -join ',') (the injected backup stall's hole; the stall check proves the primary kept real time)"
+    [string]$e.title
+  }
 }

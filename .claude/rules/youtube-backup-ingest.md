@@ -382,13 +382,25 @@ does, and a #467-class regression turns it red.
   stall_ms}` (same checks as the sever relay; the requested row carries
   `fault: "stall"`). The mirror's queue-drop line names the endpoint in the
   message: `... (#437, #467): dropped=<n> alias=<a> chunk_id=<jumped-to id>`.
-  The gate stalls the backup of `e2e rtmp` for 14 s at sample 14 (4 queued
+  The gate stalls the backup of `e2e rtmp` for 14 s at sample 12 (4 queued
   chunks of ~2 s fill in <= 10 s) and runs `ingest_fault_gate.py stall` at
-  sample 17: one stall line, of the backup; a drop line after it; no eviction
+  sample 25: one stall line, of the backup; a drop line after it; no eviction
   gap after it; the backup pushed the chunk it jumped to and >= 5 ids from
-  there on both ingests; the whole log aligned. Both in-loop calls open the
-  sample like the severs (the guard pins the order `sever log stall
-  stall-check try`).
+  there on both ingests; the whole log aligned; the PRIMARY kept real time
+  from the stall on (push start minus `first_ts` spreads <= 500 ms; 24 ms in
+  practice). Both in-loop calls open the sample like the severs (the guard
+  pins the order `sever log stall stall-check try`).
+- **The backup's 14 s hole is starvation for YouTube.** It reports
+  `videoIngestionStarved` (health bad) on the stream ~90 s after the stall,
+  for ~2 min: dev run 50273021417 failed exactly so, with the primary
+  pushing in real time throughout. A real backup network stall reads the
+  same, and viewers stay on the primary. So from the stall sample to the
+  stall-check sample, `Get-StallExcusedStreams` (`ingest_fault_gate.py
+  starved`) excuses that one issue on the stalled endpoint's stream (also bad
+  health before YouTube lists it); any other issue or stream, and an inactive
+  stream, is judged as usual. The stall check at the window's last sample
+  covers the primary over the whole excused span, and at least 4 samples
+  after it must read YouTube good again (runtime throw).
 - **The parsed lines have ONE golden copy:**
   `tests/ci/fixtures/vps_log_lines.json` (a `chunk_push`, a
   `fault_injected`, a carries, a re-send, a `fault_stalled` and a

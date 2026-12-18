@@ -34,7 +34,16 @@ This script judges what the VPS did with it.
           - the backup pushed the chunk it jumped to (the last such line's
             id) and >= --min-common ids from there on went out on BOTH
             ingests;
-          - every chunk id pushed on both ingests has the same first_ts.
+          - every chunk id pushed on both ingests has the same first_ts;
+          - the PRIMARY kept real time from the stall on: its push starts
+            minus first_ts spread by at most PRIMARY_SPREAD_MS. The gate
+            excuses YouTube's videoIngestionStarved on this stream for the
+            stall window (`starved`), so a primary pause there must fail here.
+  starved The host `/api/v1/youtube/status` answer of one sample inside the
+          stall window: prints the active streams of the stalled alias whose
+          only issue is videoIngestionStarved (or bad health before YouTube
+          lists one). That is the backup's injected hole; anything else is
+          judged by the gate as usual.
   deaths  The host audit rows: each primary `fault_injected` row EXCUSES the
           one `endpoint_rtmp_push_died` row of its endpoint that it caused,
           and each backup one must match an `endpoint_backup_push_died` row
@@ -60,7 +69,8 @@ GAP_TARGET = "log_buffer::gap"
 # rs-delivery chunk_push_log.rs `chunk_push_line`; the alias may hold spaces.
 CHUNK_PUSH = re.compile(
     r"^chunk_push alias=(?P<alias>.+?) ingest=(?P<ingest>primary|backup) "
-    r"chunk_id=(?P<id>\d+|-) first_ts=(?P<first>\d+) "
+    r"chunk_id=(?P<id>\d+|-) first_ts=(?P<first>\d+) last_ts=\d+ "
+    r"start_unix_ms=(?P<start>\d+) "
 )
 # rs-delivery ingest_fault.rs `fault_injected_line`.
 FAULT = re.compile(
@@ -89,6 +99,11 @@ DROPPED = re.compile(
     r"^backup ingest behind by a full queue: .*"
     r": dropped=(?P<n>\d+) alias=(?P<alias>.+) chunk_id=(?P<id>-?\d+|-)$"
 )
+# A primary pushing in real time starts every chunk at the same wall-clock
+# offset from its wire ts (24 ms of spread in dev run 50273021417); a pause
+# that YouTube could read as starvation is seconds.
+PRIMARY_SPREAD_MS = 500
+STARVED = "videoIngestionStarved"
 # A primary death is written when the failed push returns, which can race the
 # handler's `fault_injected` row by a moment either way.
 DEATH_SLACK = timedelta(seconds=5)
@@ -112,6 +127,8 @@ class LogFacts:
     gaps: list[int] = field(default_factory=list)  # index of evicted-entries lines
     stalls: list[tuple[int, str]] = field(default_factory=list)  # (index, ingest)
     drops: list[tuple[int, int]] = field(default_factory=list)  # (index, jumped-to id)
+    # (index, start_unix_ms - first_ts) of every primary push, clip segments too
+    primary_offsets: list[tuple[int, int]] = field(default_factory=list)
 
 
 def read_json(path: str) -> object:
@@ -143,6 +160,8 @@ def collect(messages: list[tuple[str, str]], alias: str) -> LogFacts:
             continue
         m = CHUNK_PUSH.match(msg)
         if m:
+            if m["alias"] == alias and m["ingest"] == "primary":
+                facts.primary_offsets.append((i, int(m["start"]) - int(m["first"])))
             if m["alias"] == alias and m["id"] != "-":
                 key = (m["ingest"], int(m["id"]))
                 facts.pushes.setdefault(key, []).append((i, int(m["first"])))
@@ -307,6 +326,17 @@ def judge_stall(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str]
     if any(g > at for g in facts.gaps):
         fails.append("the VPS log lost entries after the stall (eviction gap): the window "
                      "after it is incomplete, so nothing after it can be judged")
+    offsets = [o for i, o in facts.primary_offsets if i > at]
+    if not offsets:
+        fails.append("no primary push after the stall: nothing proves the primary kept "
+                     "real time while YouTube's starvation of this stream is excused")
+    else:
+        spread = max(offsets) - min(offsets)
+        summary["primary_offset_spread_ms"] = spread
+        if spread > PRIMARY_SPREAD_MS:
+            fails.append(f"the primary did not keep real time after the stall: its push starts "
+                         f"drifted {spread} ms against the wire ts (max {PRIMARY_SPREAD_MS}); "
+                         "YouTube's starvation in the window is then not only the backup's")
     drops = [cid for i, cid in facts.drops if i > at]
     summary["dropped_after_stall"] = drops
     if not drops:
@@ -323,6 +353,26 @@ def judge_stall(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str]
         fails.append(f"only {n} chunk id(s) from chunk {target} on went out on both ingests "
                      f"(need >= {min_common}): the backup did not follow the primary again")
     return fails, summary
+
+
+def judge_starved(doc: object, alias: str) -> dict:
+    """The active streams of `alias` whose bad health is only the starvation."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("streams"), list):
+        raise InputError("the YouTube status is not {\"streams\": [...]}")
+    excused = []
+    for s in doc["streams"]:
+        if not isinstance(s, dict):
+            raise InputError(f"a YouTube stream is not an object: {s!r}")
+        if s.get("title") != alias or s.get("stream_status") != "active":
+            continue
+        issues = s.get("configuration_issues") or []
+        if not isinstance(issues, list) or not all(isinstance(x, dict) for x in issues):
+            raise InputError(f"unreadable configuration_issues of '{alias}': {issues!r}")
+        types = [str(x.get("type")) for x in issues]
+        health = str(s.get("health_status"))
+        if (health != "good" or types) and all(t == STARVED for t in types):
+            excused.append({"title": alias, "health": health, "issues": types})
+    return {"alias": alias, "excused": excused}
 
 
 @dataclass(frozen=True)
@@ -442,6 +492,9 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--log", required=True, help="the VPS /api/logs JSON")
     st.add_argument("--alias", required=True, help="the stalled endpoint")
     st.add_argument("--min-common", type=int, default=5)
+    sv = sub.add_parser("starved", help="name the stream whose starvation the stall explains")
+    sv.add_argument("--youtube", required=True, help="the host /api/v1/youtube/status JSON")
+    sv.add_argument("--alias", required=True, help="the stalled endpoint (= its stream title)")
     de = sub.add_parser("deaths", help="match the injected deaths, print the excused counts")
     de.add_argument("--faults", required=True, help="host audit JSON, action fault_injected")
     de.add_argument("--deaths", required=True, help="host audit JSON, endpoint_rtmp_push_died")
@@ -454,6 +507,8 @@ def main(argv: list[str] | None = None) -> int:
             facts = collect(log_messages(read_json(args.log)), args.alias)
             judge = {"log": judge_log, "align": judge_align, "stall": judge_stall}[args.cmd]
             return report(*judge(facts, args.alias, args.min_common))
+        if args.cmd == "starved":
+            return report([], judge_starved(read_json(args.youtube), args.alias))
         faults = audit_rows(read_json(args.faults), "fault_injected")
         primary = audit_rows(read_json(args.deaths), "endpoint_rtmp_push_died")
         backup = audit_rows(read_json(args.backup_deaths), "endpoint_backup_push_died")
