@@ -119,7 +119,8 @@ pub(crate) trait Pushable {
 /// the twin the whole payload, and both map it whole, so a faster retry
 /// offers payloads faster than real time and runs both mappings ahead of
 /// their clocks. The mapped timeline, not the payload's raw ts span: the
-/// mapping clamps a glitched ts, and it is what the next push paces on.
+/// mapping clamps or re-anchors a glitched ts, and it is what the next push
+/// paces on.
 pub(crate) fn retry_not_before<P: Pushable>(
     pusher: &P,
     backoff: std::time::Duration,

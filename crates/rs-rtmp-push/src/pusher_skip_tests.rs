@@ -382,3 +382,25 @@ fn pushers_on_separate_clocks_keep_their_own_anchor() {
     assert_eq!(a.state.pacing_anchor, Some(t0));
     assert_eq!(b.state.pacing_anchor, Some(t1));
 }
+
+/// The keepalive freeze replays the last real chunk, which can carry a
+/// far-forward glitch tag (the chunker writes it as is). A refused attempt
+/// maps it as a push would: the mapping clamps or re-anchors the glitch, so
+/// the timeline ends ~2 s after the attempt, never at the raw ts span (ten
+/// minutes here). A re-pushing loop waits for `timeline_end_at`, so a raw
+/// span would keep the primary off the wire that long.
+#[test]
+fn a_refused_glitched_freeze_maps_its_clamped_timeline() {
+    let t0 = Instant::now();
+    let mut p = refused_at(&SharedPacingClock::default(), t0);
+    p.skip_unsent(&flv(&[
+        audio(0),
+        audio(1_000),
+        audio(2_000),
+        audio(600_000),
+    ]));
+    assert_eq!(
+        p.timeline_end_at(),
+        Some(t0 + std::time::Duration::from_millis(2_002))
+    );
+}

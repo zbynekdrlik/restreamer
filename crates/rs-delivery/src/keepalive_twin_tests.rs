@@ -16,15 +16,16 @@
 //! ingests, so the next one waits until the primary's pacing clock reaches
 //! the end of its mapped timeline.
 //!
-//! Virtual time (`start_paused`), except the one test that maps a glitched
-//! freeze on a real pusher.
+//! Virtual time (`start_paused`). That a glitched freeze maps ~2 s, not
+//! its raw ts span, is pinned in rs-rtmp-push
+//! (`a_refused_glitched_freeze_maps_its_clamped_timeline`).
 
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use rs_rtmp_push::{PushError, PusherConfig, RtmpPusher};
+use rs_rtmp_push::PushError;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use super::super::consumer_helpers::Pushable;
@@ -312,13 +313,8 @@ impl Pushable for Timed {
 /// A freeze payload whose media spans `span_ms`: an FLV with an audio tag
 /// at 0 and one at `span_ms`.
 fn freeze_of(span_ms: u32) -> Vec<u8> {
-    flv_audio(&[0, span_ms])
-}
-
-/// An FLV with one audio tag at each of `ts`.
-fn flv_audio(ts: &[u32]) -> Vec<u8> {
     let mut out = vec![b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9, 0, 0, 0, 0];
-    for &ts in ts {
+    for ts in [0, span_ms] {
         let body = [0xAF, 0x01, 0x21, 0x10];
         out.extend_from_slice(&[0x08, 0, 0, body.len() as u8]);
         out.extend_from_slice(&ts.to_be_bytes()[1..]);
@@ -392,7 +388,8 @@ async fn a_mirrored_bridge_retries_a_failed_freeze_no_faster_than_real_time() {
     let log = Arc::new(StdMutex::new(Vec::new()));
     let backup_log = Arc::new(StdMutex::new(Vec::new()));
 
-    // The chunk lands between two attempts, never on one (6 s).
+    // The chunk lands between two attempts (5 s), never on one (at 6 s it
+    // ties the third retry).
     let _ = bridge_with(
         mirrored(timed(refused(&log), 2_000), &backup_log),
         freeze_of(2_000),
@@ -489,11 +486,11 @@ async fn a_mirrored_bridge_records_the_gap_the_chunk_ended() {
     )
     .await;
 
-    let gap = bs.starvation_gap_ms.load(Ordering::Relaxed);
-    assert!(
-        (500..2_000).contains(&gap),
+    assert_eq!(
+        bs.starvation_gap_ms.load(Ordering::Relaxed),
+        500,
         "the gap ends when the chunk arrives (0.5 s), not when the freeze \
-         ran out (2 s), got {gap} ms"
+         ran out (2 s)"
     );
 }
 
@@ -519,40 +516,6 @@ async fn a_tee_without_a_backup_cuts_the_freeze_for_the_real_chunk() {
         started.elapsed()
     );
     assert_eq!(*log.lock().unwrap(), vec![Ev::Push(FREEZE.to_vec())]);
-}
-
-/// The freeze replays the last real chunk, which can carry a far-forward
-/// glitch tag (the chunker writes it as is). The pusher's mapping clamps it,
-/// so a refused attempt maps ~2 s; the next one waits for THAT timeline,
-/// never the raw ts span (ten minutes here, a primary kept off the wire).
-/// Real time: a real pusher whose every connect is refused.
-#[tokio::test]
-async fn a_mirrored_retry_follows_the_mapped_timeline_not_a_glitched_ts() {
-    let _wd = watchdog();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe port");
-    let addr = listener.local_addr().expect("probe addr");
-    drop(listener);
-    let primary = RtmpPusher::new(
-        format!("rtmp://{addr}/live/x"),
-        PusherConfig {
-            keep_mapping_on_reconnect: true,
-            ..PusherConfig::default()
-        },
-    );
-    let backup_log = Arc::new(StdMutex::new(Vec::new()));
-
-    let _ = bridge_with(
-        mirrored(primary, &backup_log),
-        flv_audio(&[0, 1_000, 2_000, 600_000]),
-        Duration::from_secs(5),
-    )
-    .await;
-
-    let attempts = count(&backup_log, true);
-    assert!(
-        (2..=3).contains(&attempts),
-        "one attempt per ~2 s of mapped timeline (at 0, 2 and 4 s), got {attempts}"
-    );
 }
 
 /// A freeze push that never ends (a session that died with no RST: the
