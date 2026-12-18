@@ -53,6 +53,10 @@ pub(crate) fn next_escalation_tick(
     if now < deadline { deadline } else { now + poll }
 }
 
+/// The pause before a failed freeze push is retried (on a mirrored endpoint
+/// also no earlier than the end of the mapped timeline, `retry_not_before`).
+const FREEZE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Keep the existing rust session alive during a fast-endpoint producer gap.
 /// Returns `KeepaliveOutcome::Chunk` when a real chunk arrives,
 /// `KeepaliveOutcome::Stop` on stop/closed channel, or
@@ -84,10 +88,6 @@ pub(crate) fn next_escalation_tick(
 /// reflects the keepalive gap instead of showing stale `"normal"` state.
 /// On `EscalateToRescue` it leaves `delivery_mode = "rescue"` because
 /// `run_outage_rescue` owns it from there.
-/// The pause before a failed freeze push is retried (on a mirrored endpoint
-/// also no earlier than the freeze's slot, `retry_not_before`).
-const FREEZE_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(500);
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
     pusher: &mut P,
@@ -163,18 +163,22 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
     // Shared exit bookkeeping. `resume` => record the TRUE gap for the
     // producer's adaptive controller and return the chunk; otherwise (stop) =>
     // return Stop. Both emit keepalive-ended and reset delivery_mode.
+    // `resume_held` => a chunk whose gap was recorded when it arrived.
     // `escalate` => leave delivery_mode "rescue" (run_outage_rescue owns it).
     macro_rules! finish {
         (resume $maybe:expr) => {{
             match $maybe {
                 Some(c) => {
                     consumer_helpers::record_starvation_gap(buffer_state, started);
-                    finish!(@end_normal);
-                    return KeepaliveOutcome::Chunk(c);
+                    finish!(resume_held c);
                 }
                 // Channel closed with no chunk: treat as stop (caller breaks).
                 None => { finish!(@end_normal); return KeepaliveOutcome::Stop; }
             }
+        }};
+        (resume_held $chunk:expr) => {{
+            finish!(@end_normal);
+            return KeepaliveOutcome::Chunk($chunk);
         }};
         (stop) => {{
             finish!(@end_normal);
@@ -209,8 +213,9 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
         // whole, so a real chunk does not cut the freeze either: it waits for
         // the push to end and then resumes at the backup's wire ts, with
         // freeze frames on the wire instead of a pacing pause. Without a
-        // backup a real chunk cuts the freeze at once. A failed push maps
-        // its unsent rest (`skip_unsent`, a no-op without a backup) and is
+        // backup a real chunk cuts the freeze at once. The producer's gap
+        // ends when the chunk arrives, held or not. A failed push maps its
+        // unsent rest (`skip_unsent`, a no-op without a backup) and is
         // retried no faster than real time (`retry_not_before`).
         Some(bytes) => {
             let mirrored = pusher.mirrors();
@@ -244,14 +249,16 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
                     }
                     continue;
                 }
-                let started_at = tokio::time::Instant::now();
                 let mut push = Box::pin(pusher.push_flv_bytes(bytes));
                 // A real chunk that waits for a mirrored freeze to run out.
                 let mut held: Option<PrefetchedChunk> = None;
                 let res = loop {
                     tokio::select! {
                         maybe = rx.recv(), if held.is_none() => match maybe {
-                            Some(chunk) if mirrored => held = Some(chunk),
+                            Some(chunk) if mirrored => {
+                                consumer_helpers::record_starvation_gap(buffer_state, started);
+                                held = Some(chunk);
+                            }
                             maybe => {
                                 drop(push);
                                 pusher.skip_unsent(bytes);
@@ -277,8 +284,6 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
                     pusher.skip_unsent(bytes);
                     retry_at = Some(crate::pushable::retry_not_before(
                         &*pusher,
-                        started_at,
-                        bytes,
                         FREEZE_RETRY_BACKOFF,
                     ));
                     tracing::warn!(
@@ -288,7 +293,7 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
                     );
                 }
                 if let Some(chunk) = held {
-                    finish!(resume Some(chunk));
+                    finish!(resume_held chunk);
                 }
                 // push_flv_bytes self-paces ~1x; loop to push the next freeze.
             }

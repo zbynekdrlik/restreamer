@@ -906,7 +906,7 @@ impl RtmpPusher {
 
 #[path = "pusher_skip.rs"]
 mod skip;
-pub use skip::{flv_media_span, timeline_skeleton};
+pub use skip::timeline_skeleton;
 
 #[cfg(test)]
 #[path = "pusher_tests.rs"]
