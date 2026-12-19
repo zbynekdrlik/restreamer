@@ -175,6 +175,22 @@ fn silence_says_nothing() {
     assert_eq!(t.place(), None);
 }
 
+/// The noise of an encoder in a silent passage must not be looked up; a quiet
+/// speaker must.
+#[test]
+fn how_quiet_a_sound_may_be() {
+    let p = sound(1, 1000);
+    let place = |gain: f32| {
+        let mut t = Tracker::default();
+        let out: Vec<Print> = p[200..800].iter().map(|x| x.map(|v| v * gain)).collect();
+        t.push(&out, &history(&p));
+        t.place()
+    };
+    // `sound` has an energy of about 1070 in a window.
+    assert_eq!(place(0.3), Some(200), "96");
+    assert_eq!(place(0.15), None, "24");
+}
+
 #[test]
 fn the_size_of_the_pieces_does_not_matter() {
     let p = sound(1, 4000);
@@ -193,7 +209,7 @@ fn the_size_of_the_pieces_does_not_matter() {
 #[test]
 fn a_quarter_of_an_hour_is_kept() {
     let mut t = Tracker::default();
-    t.push(&vec![[0.0; crate::print::BANDS]; KEEP], &History::new(1));
+    t.push(&vec![SILENCE; KEEP], &History::new(1));
     assert_eq!(KEEP, 15 * 60 * 50);
     assert_eq!((t.output.start(), t.end()), (0, 45_000));
 }
