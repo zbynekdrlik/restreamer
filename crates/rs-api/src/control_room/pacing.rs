@@ -10,7 +10,9 @@
 //! keeps moving, the screencast stops and the relay asks for single
 //! screenshots instead, a few per second and full size: about 0.6 core. The
 //! viewer's first mouse or key event brings the screencast back. So does a
-//! page that stands still: there the screencast costs nothing.
+//! page that (almost) stands still: there the screencast costs nothing. And a
+//! second viewer of the tab: a screenshot forces its own viewport on the page
+//! for a moment, under the hands of the other viewer.
 
 use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
@@ -26,6 +28,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::cdp;
 use super::relay::{MAX_VIEW_H, MAX_VIEW_W};
+use super::visibility::ShownTabs;
 
 /// When a room changes between live and watching.
 #[derive(Debug, Clone, Copy)]
@@ -37,9 +40,9 @@ pub struct Timing {
     pub moving: (usize, Duration),
     /// Watching: the time between two screenshots.
     pub shot_every: Duration,
-    /// Watching: no change in the pictures for this long means a still page.
-    pub still_after: Duration,
-    /// Watching: a screenshot not answered for this long is lost.
+    /// Watching: fewer new pictures than this in this time is a still page.
+    pub still: (usize, Duration),
+    /// Watching: a screenshot not answered, or not drawn, for this long is lost.
     pub shot_lost: Duration,
 }
 
@@ -49,7 +52,7 @@ impl Default for Timing {
             watch_after: Duration::from_secs(10),
             moving: (8, Duration::from_secs(2)),
             shot_every: Duration::from_millis(200),
-            still_after: Duration::from_secs(2),
+            still: (4, Duration::from_secs(2)),
             shot_lost: Duration::from_secs(3),
         }
     }
@@ -62,6 +65,9 @@ const TICK: Duration = Duration::from_millis(50);
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Step {
     StartScreencast,
+    /// Stop, then start: Chrome refuses to start a running screencast, and
+    /// only a new one forgets the frames it still waits to see acked.
+    RestartScreencast,
     StopScreencast,
     /// The screencast frame of this session was drawn.
     Ack(i64),
@@ -69,19 +75,26 @@ pub enum Step {
 }
 
 impl Step {
-    /// The CDP request of this step.
-    pub fn request(self) -> (&'static str, Value) {
-        match self {
-            Step::StartScreencast => (
+    /// The CDP requests of this step, in order.
+    pub fn requests(self) -> Vec<(&'static str, Value)> {
+        let start = || {
+            (
                 "Page.startScreencast",
                 json!({ "format": "jpeg", "quality": 75, "maxWidth": MAX_VIEW_W, "maxHeight": MAX_VIEW_H }),
-            ),
-            Step::StopScreencast => ("Page.stopScreencast", json!({})),
-            Step::Ack(session) => ("Page.screencastFrameAck", json!({ "sessionId": session })),
-            Step::Screenshot => (
+            )
+        };
+        let stop = || ("Page.stopScreencast", json!({}));
+        match self {
+            Step::StartScreencast => vec![start()],
+            Step::RestartScreencast => vec![stop(), start()],
+            Step::StopScreencast => vec![stop()],
+            Step::Ack(session) => {
+                vec![("Page.screencastFrameAck", json!({ "sessionId": session }))]
+            }
+            Step::Screenshot => vec![(
                 "Page.captureScreenshot",
                 json!({ "format": "jpeg", "quality": 75, "optimizeForSpeed": true }),
-            ),
+            )],
         }
     }
 }
@@ -91,19 +104,24 @@ impl Step {
 pub struct Pacer {
     timing: Timing,
     live: bool,
+    /// A screencast was started and not stopped.
+    casting: bool,
     last_input: Instant,
     /// Live: the session of the frame the dashboard has not drawn yet.
     unacked: Option<i64>,
-    /// Live: when the latest frames came.
-    frames: VecDeque<Instant>,
+    /// When the latest new pictures came: frames while live, screenshots
+    /// that differ from the one before while watching.
+    news: VecDeque<Instant>,
     /// Pictures sent to the dashboard and not drawn yet.
     undrawn: usize,
+    /// Watching: since when, and the hash of the last picture.
+    watching: Instant,
+    picture: Option<u64>,
     /// Watching: the screenshot asked for and not answered yet.
     asked: Option<Instant>,
     last_shot: Option<Instant>,
-    /// Watching: the hash of the last picture, and when it last changed.
-    picture: Option<u64>,
-    changed: Instant,
+    /// Why the last change between live and watching came, for the log.
+    pub note: Option<&'static str>,
 }
 
 impl Pacer {
@@ -111,14 +129,16 @@ impl Pacer {
         Self {
             timing,
             live: true,
+            casting: false,
             last_input: now,
             unacked: None,
-            frames: VecDeque::new(),
+            news: VecDeque::new(),
             undrawn: 0,
+            watching: now,
+            picture: None,
             asked: None,
             last_shot: None,
-            picture: None,
-            changed: now,
+            note: None,
         }
     }
 
@@ -126,15 +146,25 @@ impl Pacer {
     pub fn restart(&mut self) -> Step {
         self.live = true;
         self.unacked = None;
-        self.frames.clear();
+        self.news.clear();
         self.asked = None;
-        Step::StartScreencast
+        if std::mem::replace(&mut self.casting, true) {
+            Step::RestartScreencast
+        } else {
+            Step::StartScreencast
+        }
+    }
+
+    /// Watching is over: the screencast again.
+    fn go_live(&mut self, why: &'static str) -> Step {
+        self.note = Some(why);
+        self.restart()
     }
 
     /// The viewer moved the mouse, pressed a key, pasted, ...
     pub fn input(&mut self, now: Instant) -> Option<Step> {
         self.last_input = now;
-        (!self.live).then(|| self.restart())
+        (!self.live).then(|| self.go_live("the viewer is back: screencast again"))
     }
 
     /// A screencast frame came. `false`: a late one of a stopped screencast,
@@ -145,8 +175,7 @@ impl Pacer {
         }
         self.unacked = Some(session);
         self.undrawn += 1;
-        self.frames.push_back(now);
-        self.forget_old_frames(now);
+        self.news.push_back(now);
         true
     }
 
@@ -167,66 +196,93 @@ impl Pacer {
         let mut h = DefaultHasher::new();
         data.hash(&mut h);
         let picture = Some(h.finish());
-        if picture != self.picture {
+        let new = picture != self.picture;
+        if new {
             self.picture = picture;
-            self.changed = now;
             self.undrawn += 1;
-            return (true, None);
+            self.news.push_back(now);
         }
-        let still = now.duration_since(self.changed) >= self.timing.still_after;
-        (false, still.then(|| self.restart()))
+        let (least, within) = self.timing.still;
+        if now.duration_since(self.watching) < within || self.news_within(within, now) >= least {
+            return (new, None);
+        }
+        // Not back to screenshots before another `watch_after`.
+        self.last_input = now;
+        let step = self.go_live("the page stands still: screencast again");
+        (new, Some(step))
     }
 
     /// No picture came for the screenshot asked for: the screencast again,
     /// and watching not before another [`Timing::watch_after`].
-    pub fn shot_failed(&mut self, now: Instant) -> Step {
+    pub fn shot_failed(&mut self, now: Instant) -> Option<Step> {
+        self.asked = None;
         self.last_input = now;
-        self.restart()
+        (!self.live).then(|| self.go_live("no screenshot came: screencast again"))
     }
 
-    /// Time passed.
-    pub fn tick(&mut self, now: Instant) -> Option<Step> {
+    /// Time passed. `alone`: no other viewer shows this tab.
+    pub fn tick(&mut self, now: Instant, alone: bool) -> Option<Step> {
         if self.live {
-            self.forget_old_frames(now);
+            let (least, within) = self.timing.moving;
             let watches = now.duration_since(self.last_input) >= self.timing.watch_after;
-            if !watches || self.frames.len() < self.timing.moving.0 {
+            if self.news_within(within, now) < least || !watches || !alone {
                 return None;
             }
+            self.note = Some("the viewer only watches: screenshots instead of the screencast");
             self.live = false;
+            self.casting = false;
             self.unacked = None;
+            self.news.clear();
             self.picture = None;
-            self.changed = now;
+            self.watching = now;
             return Some(Step::StopScreencast);
         }
-        if let Some(asked) = self.asked {
-            let lost = now.duration_since(asked) >= self.timing.shot_lost;
-            return lost.then(|| self.shot_failed(now));
+        if !alone {
+            return Some(self.go_live("another viewer came: screencast again"));
+        }
+        if self.asked.is_some() || self.undrawn > 0 {
+            let since = self
+                .last_shot
+                .map_or(self.watching, |t| t.max(self.watching));
+            if now.duration_since(since) < self.timing.shot_lost {
+                return None;
+            }
+            self.undrawn = 0;
+            return self.shot_failed(now);
         }
         let due = self
             .last_shot
             .is_none_or(|t| now.duration_since(t) >= self.timing.shot_every);
-        if self.undrawn > 0 || !due {
-            return None;
-        }
-        self.asked = Some(now);
-        self.last_shot = Some(now);
-        Some(Step::Screenshot)
+        due.then(|| {
+            self.asked = Some(now);
+            self.last_shot = Some(now);
+            Step::Screenshot
+        })
     }
 
-    fn forget_old_frames(&mut self, now: Instant) {
-        let window = self.timing.moving.1;
-        while let Some(t) = self.frames.front()
-            && now.duration_since(*t) > window
-        {
-            self.frames.pop_front();
-        }
+    /// How many new pictures came within `time`; forgets the older ones.
+    fn news_within(&mut self, time: Duration, now: Instant) -> usize {
+        self.news.retain(|t| now.duration_since(*t) <= time);
+        self.news.len()
     }
+}
+
+/// The answer to a screenshot.
+#[derive(Debug, PartialEq)]
+pub struct Shot {
+    /// The picture, when the dashboard does not show it yet.
+    pub picture: Option<Vec<u8>>,
+    /// The viewport was changed while Chrome took it: Chrome then puts the
+    /// old one back, so it must be set again.
+    pub resized: bool,
 }
 
 struct State {
     pacer: Pacer,
     /// The request id of the latest screenshot.
     shot_id: Option<u64>,
+    /// The viewport was changed since that request.
+    resized: bool,
 }
 
 /// The pictures of one shown tab: a [`Pacer`] and the page it steers.
@@ -235,6 +291,7 @@ pub struct Frames {
     page: UnboundedSender<String>,
     seq: Arc<AtomicU64>,
     tab: String,
+    shown: ShownTabs,
 }
 
 impl Frames {
@@ -243,15 +300,18 @@ impl Frames {
         page: UnboundedSender<String>,
         seq: Arc<AtomicU64>,
         tab: &str,
+        shown: ShownTabs,
     ) -> Self {
         Self {
             state: Mutex::new(State {
                 pacer: Pacer::new(timing, Instant::now()),
                 shot_id: None,
+                resized: false,
             }),
             page,
             seq,
             tab: tab.into(),
+            shown,
         }
     }
 
@@ -260,13 +320,17 @@ impl Frames {
     }
 
     fn send(&self, state: &mut State, step: Option<Step>) {
-        let Some(step) = step else { return };
-        let (method, params) = step.request();
-        let id = cdp::next_id(&self.seq);
-        if step == Step::Screenshot {
-            state.shot_id = Some(id);
+        if let Some(why) = state.pacer.note.take() {
+            tracing::info!("control rooms: tab {}: {why} (#465)", self.tab);
         }
-        let _ = self.page.send(cdp::request(id, method, params));
+        for (method, params) in step.into_iter().flat_map(Step::requests) {
+            let id = cdp::next_id(&self.seq);
+            if step == Some(Step::Screenshot) {
+                state.shot_id = Some(id);
+                state.resized = false;
+            }
+            let _ = self.page.send(cdp::request(id, method, params));
+        }
     }
 
     /// (Re)start the screencast.
@@ -276,13 +340,16 @@ impl Frames {
         self.send(&mut s, Some(step));
     }
 
+    /// The viewport was set: the frames follow it from the next start on.
+    pub fn resized(&self) {
+        self.lock().resized = true;
+        self.restart();
+    }
+
     /// The viewer did something in the room.
     pub fn input(&self) {
         let mut s = self.lock();
         let step = s.pacer.input(Instant::now());
-        if step.is_some() {
-            self.log("the viewer is back: screencast again");
-        }
         self.send(&mut s, step);
     }
 
@@ -298,11 +365,11 @@ impl Frames {
         self.send(&mut s, step);
     }
 
-    /// `None`: `reply` is not the answer to the last screenshot. Otherwise
-    /// the picture for the dashboard, if it is a new one.
-    pub fn shot(&self, reply: &Value) -> Option<Option<Vec<u8>>> {
+    /// `None`: `reply` is not the answer to the last screenshot.
+    pub fn shot(&self, reply: &Value) -> Option<Shot> {
         let mut s = self.lock();
-        if s.shot_id.is_none() || reply["id"].as_u64() != s.shot_id {
+        let id = s.shot_id?;
+        if reply["id"].as_u64() != Some(id) {
             return None;
         }
         s.shot_id = None;
@@ -312,48 +379,26 @@ impl Frames {
             .decode(data)
             .ok()
             .filter(|j| !j.is_empty());
-        let Some(jpeg) = jpeg else {
-            tracing::warn!(
-                "control rooms: tab {}: no screenshot ({}); screencast again (#465)",
-                self.tab,
-                reply["error"]
-            );
-            let step = s.pacer.shot_failed(now);
-            self.send(&mut s, Some(step));
-            return Some(None);
+        let (new, step) = match jpeg {
+            Some(_) => s.pacer.shot(data, now),
+            None => (false, s.pacer.shot_failed(now)),
         };
-        let (new, step) = s.pacer.shot(data, now);
-        if step.is_some() {
-            self.log("the page stands still: screencast again");
-        }
         self.send(&mut s, step);
-        Some(new.then_some(jpeg))
+        Some(Shot {
+            picture: jpeg.filter(|_| new),
+            resized: s.resized,
+        })
     }
 
     /// Keeps the pace; never ends.
     pub async fn pace(&self) -> Infallible {
         loop {
             tokio::time::sleep(TICK).await;
+            let alone = self.shown.viewers(&self.tab) < 2;
             let mut s = self.lock();
-            let step = s.pacer.tick(Instant::now());
-            match step {
-                Some(Step::StopScreencast) => {
-                    self.log("the viewer only watches: screenshots instead of the screencast");
-                }
-                Some(Step::StartScreencast) => {
-                    tracing::warn!(
-                        "control rooms: tab {}: a screenshot was never answered; screencast again (#465)",
-                        self.tab
-                    );
-                }
-                _ => {}
-            }
+            let step = s.pacer.tick(Instant::now(), alone);
             self.send(&mut s, step);
         }
-    }
-
-    fn log(&self, what: &str) {
-        tracing::info!("control rooms: tab {}: {what} (#465)", self.tab);
     }
 }
 

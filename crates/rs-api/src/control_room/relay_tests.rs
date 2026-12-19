@@ -387,7 +387,7 @@ fn size_sets_a_clamped_viewport() {
     assert_eq!(p["width"].as_u64(), Some(320));
     assert!(client_to_cdp(&json!({"t": "size", "w": 800})).is_none());
     assert!(client_to_cdp(&json!({"t": "size", "w": "800", "h": 600})).is_none());
-    let (_, start) = crate::control_room::pacing::Step::StartScreencast.request();
+    let (_, start) = &crate::control_room::pacing::Step::StartScreencast.requests()[0];
     assert_eq!(start["maxWidth"].as_u64(), Some(u64::from(MAX_VIEW_W)));
     assert_eq!(start["maxHeight"].as_u64(), Some(u64::from(MAX_VIEW_H)));
 }
@@ -465,8 +465,10 @@ async fn the_viewport_follows_the_canvas_and_survives_a_navigation() {
         after,
         vec![
             "Emulation.setDeviceMetricsOverride",
+            "Page.stopScreencast",
             "Page.startScreencast",
             "Emulation.setDeviceMetricsOverride",
+            "Page.stopScreencast",
             "Page.startScreencast",
         ]
     );

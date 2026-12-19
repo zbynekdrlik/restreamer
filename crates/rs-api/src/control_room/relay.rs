@@ -529,6 +529,7 @@ async fn relay_tab(
         to_page.clone(),
         Arc::clone(&seq),
         tab,
+        shown_tabs.clone(),
     ));
     frames.restart();
     if let Some(url) = navigate_to {
@@ -557,8 +558,21 @@ async fn relay_tab(
                     tokio::spawn(async move { hide_others(&cdp, &shown).await });
                     continue;
                 }
+                if let Some(e) = v.get("error") {
+                    tracing::warn!(
+                        "control rooms: tab {main_frame}: Chrome refused request {}: {e}",
+                        v["id"]
+                    );
+                }
                 if let Some(shot) = frames.shot(&v) {
-                    if let Some(jpeg) = shot
+                    if shot.resized {
+                        let size = view.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        if let Some(size) = size {
+                            call(SET_VIEWPORT, size);
+                            frames.restart();
+                        }
+                    }
+                    if let Some(jpeg) = shot.picture
                         && to_client.send(AxMessage::Binary(jpeg.into())).is_err()
                     {
                         break;
@@ -781,8 +795,7 @@ async fn relay_tab(
                     );
                     *view.lock().unwrap_or_else(|p| p.into_inner()) = Some(params.clone());
                     call(method, params);
-                    // The frames follow the new size from the next start on.
-                    input_frames.restart();
+                    input_frames.resized();
                 } else {
                     call(method, params);
                 }

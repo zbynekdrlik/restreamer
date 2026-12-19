@@ -234,17 +234,27 @@ paths:
     and only while at least 8 frames came in 2 s, the relay stops it and asks for
     `Page.captureScreenshot` (same size, q75), at most 5/s, the next one only after the
     last was drawn: ~0.6 core. The first mouse or key message starts the screencast again.
-  - A page that stands still (2 s of identical pictures) gets its screencast back: there it
-    sends nothing and costs nothing, screenshots would not.
-  - An unanswered or refused screenshot also goes back to the screencast.
+  - A page that (almost) stands still, fewer than 4 new pictures in 2 s, gets its screencast
+    back: there it costs next to nothing, screenshots would not. An unanswered, refused or
+    never drawn screenshot also goes back to the screencast.
+  - A tab with a second viewer keeps the screencast: a screenshot puts the viewport of its
+    own session on the page for a moment, under the other viewer's clicks.
+  - Chrome puts the viewport of the moment it was ASKED back when a screenshot is done. A
+    resize meanwhile is sent again with the answer (`Shot::resized`).
   - `Pacer` decides (pure, own clock in the tests), `Frames` sends. Never call
     `Page.startScreencast` elsewhere: `frames.restart()` keeps the two in step.
+- **Restart a screencast with `Page.stopScreencast` + `Page.startScreencast`.** Chrome
+  (155-157, checked live on 157) answers a start of a running one with "Screencast is
+  already active" and does nothing: it goes on waiting for acks of its old frames (at most
+  3 in flight). A restart that also forgot the undrawn frame froze the room for good.
+  `playing_page` in `relay_pacing_tests.rs` follows these rules; the relay logs every
+  request Chrome refuses.
   - `grep "(#465)" restreamer.log` shows every change of a room.
   - Measure a room's CPU per Chrome process type from `/proc/<pid>/stat`: Chrome rewrites
     its title, so `/proc/<pid>/cmdline` is ONE space-joined string. Use a tab of your own
     with a local page that plays a video, never the operator's room.
-- **The screencast stops on a cross-site navigation** (renderer swap). The relay
-  restarts `Page.startScreencast` on every main-frame `Page.frameNavigated`.
+- **A cross-site navigation swaps the renderer.** The relay restarts the screencast on
+  every main-frame `Page.frameNavigated` (older Chromes stopped it with the old renderer).
 - **Drags (#419).** A `mouseMoved` must name the held button (`button` + the
   `buttons` bitmask, both whitelisted): Chrome drags a scrollbar thumb only then, a
   move with `button: none` is a hover. A press on the canvas keeps sending its moves
