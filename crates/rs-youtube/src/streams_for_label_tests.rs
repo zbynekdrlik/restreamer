@@ -108,6 +108,7 @@ async fn list_streams_for_label_refreshes_when_expired() {
 
 /// #455: the live broadcasts' auto-stop by stream key. A broadcast without a
 /// bound stream, with an unknown one or without the setting says nothing.
+/// Several broadcasts on one key: one with auto-stop on is enough.
 #[tokio::test]
 async fn live_auto_stop_maps_the_stream_key_to_the_setting() {
     let _g = env_guard().lock().await;
@@ -122,6 +123,8 @@ async fn live_auto_stop_maps_the_stream_key_to_the_setting() {
         { "id": "b3", "contentDetails": { "enableAutoStop": true } },
         { "id": "b4", "contentDetails": { "boundStreamId": "elsewhere", "enableAutoStop": true } },
         { "id": "b5", "contentDetails": { "boundStreamId": "s3" } },
+        { "id": "b6", "contentDetails": { "boundStreamId": "s1", "enableAutoStop": false } },
+        { "id": "b7", "contentDetails": { "boundStreamId": "s1", "enableAutoStop": true } },
     ]});
     Mock::given(method("GET"))
         .and(path("/liveBroadcasts"))

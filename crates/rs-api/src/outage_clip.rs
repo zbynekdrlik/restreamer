@@ -46,7 +46,11 @@ async fn auto_stop(pool: &SqlitePool) -> anyhow::Result<HashMap<String, bool>> {
             break;
         }
         match rs_youtube::streams::live_auto_stop(pool, &grant.label).await {
-            Ok(keys) => all.extend(keys),
+            Ok(keys) => {
+                for (key, auto_stop) in keys {
+                    *all.entry(key).or_default() |= auto_stop;
+                }
+            }
             Err(e) => {
                 tracing::warn!(label = %grant.label, "outage clip: cannot read auto-stop: {e} (#455)");
             }

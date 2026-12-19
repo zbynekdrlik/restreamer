@@ -83,7 +83,7 @@ impl<P: Pushable + Send> Pushable for Silence<P> {
                         "outage freeze tail push failed: {e}; dropping the publish (#455)"
                     );
                     // No goodbye: the link may be dead.
-                    self.tail.clear();
+                    self.live = None;
                 }
             }
         }

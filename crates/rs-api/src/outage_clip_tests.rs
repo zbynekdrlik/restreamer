@@ -63,19 +63,23 @@ async fn grant(pool: &SqlitePool, label: &str) {
     .unwrap();
 }
 
-/// YouTube: the grant "church" has both broadcasts live; "broken" is refused.
+/// YouTube: the grants "church" and "twin" are of the one channel that has
+/// both broadcasts live; "broken" is refused.
 async fn youtube() -> MockServer {
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/liveBroadcasts"))
-        .and(query_param("broadcastStatus", "active"))
-        .and(header("authorization", "Bearer token-church"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "items": [
-            { "id": "b1", "contentDetails": { "boundStreamId": "s1", "enableAutoStop": true } },
-            { "id": "b2", "contentDetails": { "boundStreamId": "s2", "enableAutoStop": false } },
-        ]})))
-        .mount(&server)
-        .await;
+    let live = json!({ "items": [
+        { "id": "b1", "contentDetails": { "boundStreamId": "s1", "enableAutoStop": true } },
+        { "id": "b2", "contentDetails": { "boundStreamId": "s2", "enableAutoStop": false } },
+    ]});
+    for token in ["token-church", "token-twin"] {
+        Mock::given(method("GET"))
+            .and(path("/liveBroadcasts"))
+            .and(query_param("broadcastStatus", "active"))
+            .and(header("authorization", format!("Bearer {token}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(live.clone()))
+            .mount(&server)
+            .await;
+    }
     let stream = |id: &str, key: &str| {
         json!({
             "id": id,
@@ -131,13 +135,14 @@ async fn run(pool: &SqlitePool, youtube: &MockServer, vps: &MockServer) -> anyho
     res
 }
 
-/// A broken grant in front of the good one changes nothing; an endpoint no
+/// A broken grant and a second one of the same channel change nothing; an endpoint no
 /// grant sees is left as it was started, and Facebook is never asked about.
 #[tokio::test]
 async fn the_vps_learns_which_broadcasts_end_by_themselves() {
     let (pool, youtube, vps) = (event("delivering").await, youtube().await, vps(200).await);
     grant(&pool, "broken").await;
     grant(&pool, "church").await;
+    grant(&pool, "twin").await;
     run(&pool, &youtube, &vps).await.unwrap();
     assert_eq!(
         told(&vps).await,
@@ -179,11 +184,13 @@ async fn youtube_is_not_asked_without_a_delivery() {
 }
 
 #[tokio::test]
-async fn the_loop_ends_with_the_service() {
+async fn the_loop_runs_until_the_service_ends() {
     let pool = create_memory_pool().await.unwrap();
     run_migrations(&pool).await.unwrap();
     let (tx, rx) = broadcast::channel(1);
     let task = tokio::spawn(run_outage_clip(pool, rx));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!task.is_finished(), "it runs for as long as the service");
     tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(5), task)
         .await

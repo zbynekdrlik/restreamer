@@ -265,14 +265,17 @@ pub async fn live_auto_stop(
         .into_iter()
         .filter_map(|s| Some((s.id, s.cdn?.ingestion_info?.stream_name?)))
         .collect();
-    Ok(live
-        .into_iter()
-        .filter_map(|b| {
-            let d = b.content_details;
-            let key = keys.get(&d.bound_stream_id?)?;
-            Some((key.clone(), d.enable_auto_stop?))
-        })
-        .collect())
+    let mut by_key = HashMap::new();
+    for d in live.into_iter().map(|b| b.content_details) {
+        let key = d.bound_stream_id.and_then(|id| keys.get(&id));
+        let (Some(key), Some(auto_stop)) = (key, d.enable_auto_stop) else {
+            continue;
+        };
+        // One key can feed two live broadcasts (an old one nobody ended):
+        // one that ends by itself is enough.
+        *by_key.entry(key.clone()).or_default() |= auto_stop;
+    }
+    Ok(by_key)
 }
 
 /// The access token of the grant `label`, refreshed first when it expired.
