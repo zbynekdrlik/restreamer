@@ -41,7 +41,7 @@ fn a_tone_comes_out_as_it_went_in() {
     let middle = &pcm[4 * FRAME..20 * FRAME];
     assert!((hz(middle, 44_100) - 440.0).abs() < 5.0);
     let loud = middle.iter().fold(0.0f32, |m, s| m.max(s.abs()));
-    assert!((0.2..0.5).contains(&loud), "{loud}");
+    assert!((0.2..0.3).contains(&loud), "{loud}");
 }
 
 #[test]

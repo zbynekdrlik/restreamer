@@ -209,8 +209,6 @@ impl Watch {
                 between_secs: j.between,
             })
             .collect();
-        reports.iter().for_each(on_jump);
-
         let lost = t.unmatched_secs();
         let place = t.place().filter(|_| lost < LOST_SECS);
         let heard = self.program.read().end() as i64;
@@ -219,9 +217,11 @@ impl Watch {
             .is_none()
             .then(|| format!("the sound is not our program for {lost:.0} s"));
         s.behind_secs = place.map(|p| (heard - p - t.end() as i64) as f32 / RATE as f32);
-        s.jumps.extend(reports);
+        s.jumps.extend(reports.iter().cloned());
         let old = s.jumps.len().saturating_sub(KEPT_JUMPS);
         s.jumps.drain(..old);
+        drop(s);
+        reports.iter().for_each(on_jump);
     }
 
     async fn get(&self, url: &Url) -> Result<Bytes, String> {

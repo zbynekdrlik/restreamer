@@ -26,12 +26,14 @@ pub struct Format {
 impl Format {
     /// From an AudioSpecificConfig (the RTMP sequence header after its 2 bytes).
     pub fn from_asc(asc: &[u8]) -> Option<Self> {
-        let (a, b) = (*asc.first()?, *asc.get(1)?);
-        Self::new(usize::from((a & 0x07) << 1 | b >> 7), (b >> 3) & 0x0F)
+        // Object type 5 bits, rate 4, channels 4.
+        let bits = u16::from_be_bytes(*asc.first_chunk()?);
+        Self::new(bits >> 7 & 0xF, bits >> 3 & 0xF)
     }
 
-    fn new(rate_index: usize, channels: u8) -> Option<Self> {
-        let rate = *RATES.get(rate_index)?;
+    fn new(rate_index: u16, channels: u16) -> Option<Self> {
+        let rate = *RATES.get(usize::from(rate_index))?;
+        let channels = u8::try_from(channels).ok()?;
         matches!(channels, 1 | 2).then_some(Self { rate, channels })
     }
 }
@@ -41,14 +43,18 @@ impl Format {
 pub fn adts_frames(data: &[u8]) -> impl Iterator<Item = (Format, &[u8])> {
     let mut rest = skip_id3(data);
     std::iter::from_fn(move || {
-        let h = rest.get(..7)?;
-        if h[0] != 0xFF || h[1] & 0xF6 != 0xF0 {
+        // Sync 12 bits, version 1, layer 2, no CRC 1; profile 2, rate 4,
+        // private 1, channels 3, flags 4, length 13, ...
+        let h: &[u8; 7] = rest.first_chunk()?;
+        let sync = u16::from_be_bytes([h[0], h[1]]);
+        if sync & 0xFFF6 != 0xFFF0 {
             return None;
         }
-        let len = usize::from(h[3] & 0x03) << 11 | usize::from(h[4]) << 3 | usize::from(h[5] >> 5);
-        let head = if h[1] & 1 == 1 { 7 } else { 9 };
+        let bits = u32::from_be_bytes([h[2], h[3], h[4], h[5]]);
+        let len = (bits >> 5 & 0x1FFF) as usize;
+        let head = if sync & 1 == 1 { 7 } else { 9 };
         let frame = rest.get(head..len)?;
-        let format = Format::new(usize::from(h[2] >> 2 & 0x0F), (h[2] & 1) << 2 | h[3] >> 6)?;
+        let format = Format::new((bits >> 26 & 0xF) as u16, (bits >> 22 & 0x7) as u16)?;
         rest = &rest[len..];
         Some((format, frame))
     })
@@ -60,7 +66,7 @@ fn skip_id3(data: &[u8]) -> &[u8] {
     };
     let size = h[6..10]
         .iter()
-        .fold(0, |n, b| n << 7 | usize::from(b & 0x7F));
+        .fold(0, |n, b| n * 128 + usize::from(b & 0x7F));
     data.get(10 + size..).unwrap_or_default()
 }
 
