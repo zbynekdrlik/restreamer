@@ -387,14 +387,9 @@ fn size_sets_a_clamped_viewport() {
     assert_eq!(p["width"].as_u64(), Some(320));
     assert!(client_to_cdp(&json!({"t": "size", "w": 800})).is_none());
     assert!(client_to_cdp(&json!({"t": "size", "w": "800", "h": 600})).is_none());
-    assert_eq!(
-        screencast_params()["maxWidth"].as_u64(),
-        Some(u64::from(MAX_VIEW_W))
-    );
-    assert_eq!(
-        screencast_params()["maxHeight"].as_u64(),
-        Some(u64::from(MAX_VIEW_H))
-    );
+    let (_, start) = crate::control_room::pacing::Step::StartScreencast.request();
+    assert_eq!(start["maxWidth"].as_u64(), Some(u64::from(MAX_VIEW_W)));
+    assert_eq!(start["maxHeight"].as_u64(), Some(u64::from(MAX_VIEW_H)));
 }
 
 /// A fake page that answers every request and navigates its main frame once,
@@ -829,3 +824,6 @@ mod popup;
 
 #[path = "relay_visibility_tests.rs"]
 mod visibility;
+
+#[path = "relay_pacing_tests.rs"]
+mod pacing;

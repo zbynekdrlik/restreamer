@@ -6,7 +6,7 @@
 //! Dashboard -> Chrome: `{"t":"m"}` mouse, `{"t":"k"}` key,
 //! `{"t":"paste","text"}`, `{"t":"copy"}`, `{"t":"nav","url"}`, `{"t":"back"}`,
 //! `{"t":"reload","hard"?}`, `{"t":"drawn"}` (the last frame was drawn: only
-//! then does Chrome get its ack and send the next), and
+//! then does the next one come, see [`super::pacing`]), and
 //! `{"t":"size","w","h"}` (the canvas size in CSS pixels: the page viewport
 //! follows it, so the room fills the operator's window at full sharpness).
 //! Anything else is dropped, and only the listed fields are forwarded.
@@ -29,6 +29,7 @@ use tokio_tungstenite::tungstenite::Message as TgMessage;
 use super::activity::{self, ACTIVITY_BINDING, activity_hook_source};
 use super::cdp::{self, Cdp, TargetInfo};
 use super::kiosk_picker::{BoxDialog, PickTarget, is_own_press, opens_box_dialog, spawn_pick};
+use super::pacing::{Frames, Timing};
 use super::page_hooks::{copy_hook_source, hls_cors_hook_source};
 use super::popups::{PopupEnd, PopupMove, popup_end, popup_message, popup_moves, switch_notices};
 use super::visibility::{ShownTabs, hide_if_visible, hide_others};
@@ -337,10 +338,6 @@ pub fn same_document_url(m: &Value, main_frame: &str) -> Option<String> {
 /// How often the relay looks for tabs the room opened.
 const POPUP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
-fn screencast_params() -> Value {
-    json!({ "format": "jpeg", "quality": 75, "maxWidth": MAX_VIEW_W, "maxHeight": MAX_VIEW_H })
-}
-
 /// Told every main-frame URL the page reaches.
 pub type UrlSink = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -620,10 +617,6 @@ async fn relay_tab(
     // When the viewer last clicked or pressed a key in the page: only a
     // chooser that followed it opens the box's dialog (#414).
     let last_press: Arc<std::sync::Mutex<Option<std::time::Instant>>> = Arc::default();
-    // The screencast session of the frame the dashboard has not drawn yet.
-    // Chrome sends the next frame only after an ack, so acking on "drawn"
-    // paces the frames to the viewer (no queue grows behind a slow one).
-    let unacked: Arc<std::sync::Mutex<Option<i64>>> = Arc::default();
     // A file is being put into this tab right now.
     let uploading = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -687,7 +680,15 @@ async fn relay_tab(
     if let Some(size) = size {
         call(SET_VIEWPORT, size);
     }
-    call("Page.startScreencast", screencast_params());
+    // The pictures of this tab: the screencast, or screenshots while the
+    // viewer only watches (#465).
+    let frames = Arc::new(Frames::new(
+        Timing::default(),
+        to_page.clone(),
+        Arc::clone(&seq),
+        tab,
+    ));
+    frames.restart();
     if let Some(url) = navigate_to {
         call("Page.navigate", json!({ "url": url }));
     }
@@ -697,7 +698,7 @@ async fn relay_tab(
         let to_client = to_client.clone();
         let view = Arc::clone(view);
         let chooser = Arc::clone(&chooser);
-        let unacked = Arc::clone(&unacked);
+        let frames = Arc::clone(&frames);
         let (dialog, last_press, seq) = (dialog.clone(), Arc::clone(&last_press), Arc::clone(&seq));
         let (page_weak, viewer_weak) = (to_page.downgrade(), to_client.downgrade());
         let main_frame = tab.to_string();
@@ -712,6 +713,14 @@ async fn relay_tab(
                 if v.get("id").and_then(Value::as_u64) == Some(front_id) {
                     let (cdp, shown) = (hide_cdp.clone(), hide_shown.clone());
                     tokio::spawn(async move { hide_others(&cdp, &shown).await });
+                    continue;
+                }
+                if let Some(shot) = frames.shot(&v) {
+                    if let Some(jpeg) = shot
+                        && to_client.send(AxMessage::Binary(jpeg.into())).is_err()
+                    {
+                        break;
+                    }
                     continue;
                 }
                 if let Some(u) = same_document_url(&v, &main_frame) {
@@ -729,6 +738,9 @@ async fn relay_tab(
                         jpeg,
                         session_id,
                     } => {
+                        if !frames.frame(session_id) {
+                            continue;
+                        }
                         if (w, h) != last {
                             last = (w, h);
                             let meta = json!({ "t": "meta", "w": w, "h": h }).to_string();
@@ -739,8 +751,6 @@ async fn relay_tab(
                         if to_client.send(AxMessage::Binary(jpeg.into())).is_err() {
                             break;
                         }
-                        // Acked when the dashboard reports it drawn.
-                        *unacked.lock().unwrap_or_else(|p| p.into_inner()) = Some(session_id);
                     }
                     PageOut::Url(u) => {
                         // A new document: a file chooser of the old one is gone.
@@ -761,7 +771,7 @@ async fn relay_tab(
                         if let Some(size) = size {
                             call(SET_VIEWPORT, size);
                         }
-                        call("Page.startScreencast", screencast_params());
+                        frames.restart();
                         on_url(u.clone());
                         let m = json!({ "t": "url", "url": u }).to_string();
                         if to_client.send(AxMessage::Text(m.into())).is_err() {
@@ -869,6 +879,7 @@ async fn relay_tab(
             }
         }
     };
+    let input_frames = Arc::clone(&frames);
     let (chooser_left, uploading_left) = (Arc::clone(&chooser), Arc::clone(&uploading));
     let tab = tab.to_string();
     let to_viewer = to_client.clone();
@@ -880,15 +891,10 @@ async fn relay_tab(
                 continue;
             };
             if v["t"] == "drawn" {
-                let pending = unacked.lock().unwrap_or_else(|p| p.into_inner()).take();
-                if let Some(session_id) = pending {
-                    call(
-                        "Page.screencastFrameAck",
-                        json!({ "sessionId": session_id }),
-                    );
-                }
+                input_frames.drawn();
                 continue;
             }
+            input_frames.input();
             if v["t"] == "close-popup" {
                 if is_popup {
                     return TabEnd::LeavePopup;
@@ -934,7 +940,7 @@ async fn relay_tab(
                     *view.lock().unwrap_or_else(|p| p.into_inner()) = Some(params.clone());
                     call(method, params);
                     // The frames follow the new size from the next start on.
-                    call("Page.startScreencast", screencast_params());
+                    input_frames.restart();
                 } else {
                     call(method, params);
                 }
@@ -947,6 +953,7 @@ async fn relay_tab(
         e = from_page => e,
         e = from_client => e,
         e = follow_popups => e,
+        never = frames.pace() => match never {},
     };
     let chooser_pending = chooser_left
         .lock()
