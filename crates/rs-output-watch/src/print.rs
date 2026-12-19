@@ -57,9 +57,9 @@ impl Printer {
     pub fn push(&mut self, samples: &[f32], out: &mut Vec<Print>) {
         self.samples.extend_from_slice(samples);
         let len = self.window.len();
-        let mut at = 0;
-        while at + len <= self.samples.len() {
-            let mut b: Vec<Complex32> = self.samples[at..at + len]
+        let mut done = 0;
+        for samples in self.samples.windows(len).step_by(self.hop) {
+            let mut b: Vec<Complex32> = samples
                 .iter()
                 .zip(&self.window)
                 .map(|(s, w)| Complex32::new(s * w, 0.0))
@@ -74,9 +74,9 @@ impl Printer {
             });
             let last = self.last.replace(level).unwrap_or(level);
             out.push(std::array::from_fn(|i| level[i] - last[i]));
-            at += self.hop;
+            done += self.hop;
         }
-        self.samples.drain(..at);
+        self.samples.drain(..done);
     }
 }
 

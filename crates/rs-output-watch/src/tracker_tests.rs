@@ -188,3 +188,12 @@ fn the_size_of_the_pieces_does_not_matter() {
     assert_eq!(run(out.len()), run(7));
     assert_eq!(run(out.len()).0.len(), 1);
 }
+
+/// YouTube shows the program up to some minutes after the ingest got it.
+#[test]
+fn a_quarter_of_an_hour_is_kept() {
+    let mut t = Tracker::default();
+    t.push(&vec![[0.0; crate::print::BANDS]; KEEP], &History::new(1));
+    assert_eq!(KEEP, 15 * 60 * 50);
+    assert_eq!((t.output.start(), t.end()), (0, 45_000));
+}

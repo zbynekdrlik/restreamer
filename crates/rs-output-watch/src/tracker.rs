@@ -105,9 +105,10 @@ impl Tracker {
     pub fn push(&mut self, prints: &[Print], program: &History) -> Vec<Jump> {
         self.output.push(prints);
         let mut jumps = Vec::new();
-        while self.next + WINDOW as u64 <= self.output.end() {
-            jumps.extend(self.step(self.next, program));
-            self.next += STEP;
+        let ready = (self.output.end() + 1).saturating_sub(WINDOW as u64);
+        for at in (self.next..ready).step_by(STEP as usize) {
+            jumps.extend(self.step(at, program));
+            self.next = at + STEP;
         }
         jumps
     }
