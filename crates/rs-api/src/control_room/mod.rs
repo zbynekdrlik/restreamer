@@ -29,6 +29,7 @@ pub mod popups;
 pub mod relay;
 #[cfg(windows)]
 mod spawn_windows;
+pub mod uploads;
 pub mod visibility;
 
 use std::collections::{BTreeMap, HashMap};
