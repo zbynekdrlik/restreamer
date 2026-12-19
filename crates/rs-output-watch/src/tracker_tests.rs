@@ -211,6 +211,25 @@ fn how_quiet_a_sound_may_be() {
     assert_eq!(place(0.15), None, "24");
 }
 
+/// Ten onsets per second are an energy of exactly 40 in every window.
+#[test]
+fn the_quietest_sound_that_is_looked_up() {
+    let at = sound(7, 12 * RATE);
+    let p: Vec<Print> = (0..at.len())
+        .map(|i| {
+            let mut x = SILENCE;
+            if i % 5 == 0 {
+                x[(at[i][0].abs() * BANDS as f32) as usize % BANDS] = 1.0;
+            }
+            x
+        })
+        .collect();
+    let mut t = Tracker::default();
+    t.push(&p, &history(&p));
+    assert_eq!(t.output.window(0, WINDOW).unwrap().energy, QUIET);
+    assert_eq!(t.place(), Some(0));
+}
+
 #[test]
 fn the_size_of_the_pieces_does_not_matter() {
     let p = sound(1, 4000);
