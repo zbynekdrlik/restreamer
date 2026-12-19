@@ -270,9 +270,15 @@ fn the_requests_chrome_gets() {
     let cast = json!({"format": "jpeg", "quality": 75, "maxWidth": 2560, "maxHeight": 1600});
     let start = ("Page.startScreencast", cast);
     let stop = ("Page.stopScreencast", json!({}));
-    assert_eq!(Step::StartScreencast.requests(), [start.clone()]);
-    assert_eq!(Step::RestartScreencast.requests(), [stop.clone(), start]);
-    assert_eq!(Step::StopScreencast.requests(), [stop]);
+    assert_eq!(Step::RestartScreencast.requests(), vec![stop, start]);
+    assert_eq!(
+        Step::StartScreencast.requests(),
+        Step::RestartScreencast.requests()[1..]
+    );
+    assert_eq!(
+        Step::StopScreencast.requests(),
+        Step::RestartScreencast.requests()[..1]
+    );
     assert_eq!(
         Step::Ack(7).requests(),
         [("Page.screencastFrameAck", json!({"sessionId": 7}))]
