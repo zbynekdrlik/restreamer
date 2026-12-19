@@ -38,11 +38,18 @@ def check(name: str, cond: bool, detail: object = "") -> None:
 
 # --- the rs-delivery line formats ----------------------------------------------
 
-def push(ingest: str, cid: int, first_ts: int, alias: str = ALIAS) -> tuple[str, str]:
-    """chunk_push_log.rs `chunk_push_line` (golden: `chunk_push`)."""
+# The wall clock of wire ts 0: a push paced in real time starts at T0 + first_ts.
+WALL0 = 1793139459000
+
+
+def push(ingest: str, cid: int, first_ts: int, alias: str = ALIAS,
+         late_ms: int = 0) -> tuple[str, str]:
+    """chunk_push_log.rs `chunk_push_line` (golden: `chunk_push`). The push starts
+    in real time, `late_ms` after it (a pause of the pusher before this chunk)."""
+    start = WALL0 + first_ts + late_ms
     return ("chunk_push", f"chunk_push alias={alias} ingest={ingest} chunk_id={cid} "
-            f"first_ts={first_ts} last_ts={first_ts + 1980} start_unix_ms=1793139500000 "
-            f"end_unix_ms=1793139500990")
+            f"first_ts={first_ts} last_ts={first_ts + 1980} start_unix_ms={start} "
+            f"end_unix_ms={start + 990}")
 
 
 def fault(ingest: str, last: int | str, alias: str = ALIAS) -> tuple[str, str]:
@@ -64,6 +71,20 @@ def resend(cid: int, alias: str = ALIAS) -> tuple[str, str]:
     return ("rs_delivery::endpoint_consumer_helpers",
             f"rtmp_push: re-sending the failed chunk on the fresh session (#368): "
             f"alias={alias} chunk_id={cid}")
+
+
+def stalled(ingest: str = "backup", last: int | str = 30, alias: str = ALIAS) -> tuple[str, str]:
+    """ingest_fault.rs `fault_stalled_line` (golden: `fault_stalled`)."""
+    return ("rs_delivery::api_fault", f"fault_stalled alias={alias} ingest={ingest} "
+            f"stall_ms=14000 last_pushed_chunk_id={last} unix_ms=1793139612345 (#469)")
+
+
+def dropped(cid: int | str, n: int = 4, alias: str = ALIAS) -> tuple[str, str]:
+    """chunk_push_log.rs `backup_dropped_line` (golden: `backup_dropped`)."""
+    return ("rs_delivery::backup_mirror",
+            "backup ingest behind by a full queue: its stale chunks are mapped without being "
+            "sent, the backup goes on at the primary's wire timestamps (#437, #467): "
+            f"dropped={n} alias={alias} chunk_id={cid}")
 
 
 GAP = ("log_buffer::gap", "1234 log entries between the session start and the newest ones were evicted")
@@ -280,6 +301,227 @@ def align_cases(tmp: Path) -> None:
     check("align: --min-common is honoured", code == 0, (code, err))
 
 
+def stall_log() -> list[tuple[str, str]]:
+    """Chronological: steady 25..30, the backup stalled after 30; the primary
+    pushes 31..35 alone, the mirror maps 31..34 as skeletons (drop line naming
+    35, the chunk it jumps to), then both push 35..42 at the same ts."""
+    lines = both(range(25, 31))
+    lines += [stalled()]
+    lines += [push("primary", c, ts(c)) for c in range(31, 35)]
+    lines += [dropped(35)]
+    lines += both(range(35, 43))
+    return lines
+
+
+def run_stall(tmp: Path, lines, *extra: str):
+    return run(tmp, "stall", "--alias", ALIAS, *extra, log=as_api(lines))
+
+
+def stall_cases(tmp: Path) -> None:
+    code, out, err = run_stall(tmp, stall_log())
+    check("stall: the backup jumped forward in step -> pass", code == 0
+          and out["dropped_after_stall"] == [35] and out["common_from_jump"] == 8
+          and out["misaligned"] == 0, (code, out, err))
+
+    code, out, err = run_stall(tmp, [x for x in stall_log() if x != dropped(35)])
+    check("stall: no drop line (the stall never reached the queue bound) -> fail", code == 1
+          and "never fell past its queue bound" in err, (code, out, err))
+
+    lines = stall_log()
+    i = lines.index(stalled())
+    moved = [x for x in lines if x != dropped(35)]
+    code, _, err = run_stall(tmp, moved[:i] + [dropped(35)] + moved[i:])
+    check("stall: a drop line only BEFORE the stall (a real backlog) -> fail", code == 1
+          and "never fell past its queue bound" in err, (code, err))
+
+    code, _, err = run_stall(tmp, [x for x in stall_log() if x != stalled()])
+    check("stall: no fault_stalled line -> fail", code == 1
+          and f"no `fault_stalled alias={ALIAS}`" in err, (code, err))
+
+    code, _, err = run_stall(tmp, stall_log() + [stalled(last=42)])
+    check("stall: two stall lines -> fail", code == 1 and "exactly once" in err, (code, err))
+
+    swapped = [stalled("primary") if x == stalled() else x for x in stall_log()]
+    code, _, err = run_stall(tmp, swapped)
+    check("stall: the primary was stalled -> fail", code == 1
+          and "the primary ingest was stalled" in err, (code, err))
+
+    lines = stall_log()
+    j = lines.index(dropped(35))
+    code, _, err = run_stall(tmp, lines[:j] + [GAP] + lines[j:])
+    check("stall: an eviction gap after the stall -> fail", code == 1
+          and "eviction gap" in err, (code, err))
+    code, _, err = run_stall(tmp, [push("primary", 0, 5), GAP] + stall_log())
+    check("stall: an eviction gap before the stall -> pass", code == 0, (code, err))
+
+    shifted = both(range(25, 31)) + [stalled()]
+    shifted += [push("primary", c, ts(c)) for c in range(31, 35)] + [dropped(35)]
+    shifted += both(range(35, 43), backup_shift=-1400)
+    code, _, err = run_stall(tmp, shifted)
+    check("stall: the backup jumped onto its own mapping (1.4 s off) -> fail", code == 1
+          and "different wire timestamps" in err and "chunk 35:" in err, (code, err))
+
+    nojump = [x for x in stall_log() if x != push("backup", 35, ts(35))]
+    code, _, err = run_stall(tmp, nojump)
+    check("stall: the backup never pushed the chunk it jumped to -> fail", code == 1
+          and "never pushed chunk 35" in err, (code, err))
+
+    twice = stall_log()
+    k = twice.index(push("backup", 37, ts(37)))
+    twice = twice[:k] + [dropped(38)] + [x for x in twice[k:] if x != push("backup", 37, ts(37))]
+    code, out, err = run_stall(tmp, twice)
+    check("stall: a second drop: the backup must follow from the LAST jump -> pass",
+          code == 0 and out["dropped_after_stall"] == [35, 38]
+          and out["common_from_jump"] == 5, (code, out, err))
+
+    short = stall_log()[:stall_log().index(dropped(35)) + 1] + both(range(35, 39))
+    code, out, err = run_stall(tmp, short)
+    check("stall: the log ends 4 chunks after the jump -> fail", code == 1
+          and "did not follow the primary again" in err and out["common_from_jump"] == 4,
+          (code, out, err))
+    code, _, err = run_stall(tmp, short, "--min-common", "4")
+    check("stall: --min-common is honoured", code == 0, (code, err))
+
+    other = stall_log() + [stalled(alias="e2e fast"), dropped(77, alias="e2e fast")]
+    code, _, err = run_stall(tmp, other)
+    check("stall: another endpoint's stall and drop lines are not this one's", code == 0,
+          (code, err))
+    clip = stall_log() + [dropped("-")]
+    code, out, err = run_stall(tmp, clip)
+    check("stall: a clip segment's drop line (chunk_id=-) names no jump", code == 0
+          and out["dropped_after_stall"] == [35], (code, out, err))
+
+    # The primary must keep real time from the stall on: the gate excuses YouTube's
+    # videoIngestionStarved for the stalled endpoint over the same span, so a pause
+    # of the PRIMARY there would otherwise go unseen.
+    code, out, err = run_stall(tmp, stall_log())
+    check("stall: the primary kept real time -> its offset spread is reported",
+          code == 0 and (out or {}).get("primary_offset_spread_ms") == 0, (code, out, err))
+
+    def primary_late(lines, late: dict[int, int]):
+        """`lines` with the primary push of each chunk in `late` started that late."""
+        out = []
+        for x in lines:
+            c = chunk_of(x)
+            out.append(push("primary", c, ts(c), late_ms=late[c]) if c in late else x)
+        return out
+
+    paused = primary_late(stall_log(), {c: 1500 for c in range(33, 43)})
+    code, out, err = run_stall(tmp, paused)
+    check("stall: the primary paused 1.5 s after the stall -> fail", code == 1
+          and "the primary did not keep real time after the stall" in err
+          and (out or {}).get("primary_offset_spread_ms") == 1500, (code, out, err))
+
+    jitter = primary_late(stall_log(), {c: 300 * (c % 2) for c in range(25, 43)})
+    code, out, err = run_stall(tmp, jitter)
+    check("stall: 300 ms of push jitter is real time -> pass", code == 0
+          and (out or {}).get("primary_offset_spread_ms") == 300, (code, out, err))
+
+    early = primary_late(stall_log(), {c: (-1781 if c < 28 else 0) for c in range(25, 43)})
+    code, out, err = run_stall(tmp, early)
+    check("stall: a primary jump BEFORE the stall (a sever) is not this check's -> pass",
+          code == 0 and (out or {}).get("primary_offset_spread_ms") == 0, (code, out, err))
+
+    alone = stall_log()[:stall_log().index(stalled()) + 1]
+    code, _, err = run_stall(tmp, alone)
+    check("stall: no primary push after the stall -> fail", code == 1
+          and "no primary push after the stall" in err, (code, err))
+
+
+def chunk_of(line: tuple[str, str]) -> int | None:
+    """The chunk id of a primary `e2e rtmp` chunk_push fixture line, else None."""
+    m = gate.CHUNK_PUSH.match(line[1])
+    if m is None or m["alias"] != ALIAS or m["ingest"] != "primary" or m["id"] == "-":
+        return None
+    return int(m["id"])
+
+
+# --- the YouTube excuse inside the stall window ---------------------------------
+
+def yt_stream(title: str, health: str, *types: str, status: str = "active") -> dict:
+    """One stream of the host `/api/v1/youtube/status` answer (youtube.rs)."""
+    return {"title": title, "stream_status": status, "health_status": health,
+            "configuration_issues": [{"type": t, "severity": "error", "reason": t}
+                                     for t in types]}
+
+
+def excused(out: dict | None) -> list[dict] | None:
+    return (out or {}).get("excused")
+
+
+def titles(out: dict | None) -> list[str] | None:
+    got = excused(out)
+    return None if got is None else [e.get("title") for e in got]
+
+
+def run_starved(tmp: Path, streams, alias: str = ALIAS):
+    doc = streams if isinstance(streams, (dict, str)) else {"streams": streams}
+    return run(tmp, "starved", "--alias", alias, youtube=doc)
+
+
+def starved_cases(tmp: Path) -> None:
+    starved = "videoIngestionStarved"
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", starved),
+                                       yt_stream("Default stream key", "good")])
+    check("starved: the stalled endpoint's stream, starved only -> excused", code == 0
+          and titles(out) == [ALIAS]
+          and excused(out)[0].get("health") == "bad"
+          and excused(out)[0].get("issues") == [starved], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad")])
+    check("starved: bad health with no issue is no proof of the stall's hole -> not excused",
+          code == 0 and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "noData")])
+    check("starved: noData with no issue -> not excused", code == 0
+          and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", starved),
+                                       yt_stream(ALIAS, "bad", "bitrateLow")])
+    check("starved: two active streams share the title and one is not starved-only"
+          " -> nothing excused (the caller drops by title)", code == 0
+          and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", starved),
+                                       yt_stream(ALIAS, "ok", starved)])
+    check("starved: two active streams share the title, both starved-only -> both excused",
+          code == 0 and titles(out) == [ALIAS, ALIAS], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "ok", starved)])
+    check("starved: the issue on a still-ok stream -> excused", code == 0
+          and titles(out) == [ALIAS], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "good")])
+    check("starved: a good stream without issues needs no excuse", code == 0
+          and excused(out) == [], (code, out, err))
+
+    for types, name in (((starved, "bitrateLow"), "starved + bitrateLow"),
+                        (("videoIngestionFasterThanRealtime",), "faster than real time"),
+                        (("videoResolutionMismatch",), "a primary/backup mismatch")):
+        code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", *types)])
+        check(f"starved: {name} is not the stall's hole -> not excused", code == 0
+              and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream("YT-BB-RTMP", "bad", starved)])
+    check("starved: another stream starved -> not excused", code == 0
+          and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", starved, status="inactive")])
+    check("starved: an inactive stream is not excused (no active stream fails apart)",
+          code == 0 and excused(out) == [], (code, out, err))
+
+    code, out, err = run_starved(tmp, [{"title": ALIAS, "stream_status": "active",
+                                        "health_status": "bad",
+                                        "configuration_issues": None}])
+    check("starved: configuration_issues null reads as none -> not excused", code == 0
+          and excused(out) == [], (code, out, err))
+
+    for doc, name in (({"items": []}, "no streams"), ("[]", "not an object"),
+                      ({"streams": ["x"]}, "a stream that is no object")):
+        code, _, err = run_starved(tmp, doc)
+        check(f"starved: {name} -> exit 2", code == 2 and "unreadable input" in err, (code, err))
+
+
 def golden_cases() -> None:
     g = json.loads(GOLDEN.read_text())
     cp, fi = g["chunk_push"], g["fault_injected"]
@@ -288,8 +530,9 @@ def golden_cases() -> None:
           and cp["last_ts"] == cp["first_ts"] + 1980, cp)
     m = gate.CHUNK_PUSH.match(cp["line"])
     check("golden: the gate parses the chunk_push line", m is not None
-          and (m["alias"], m["ingest"], m["id"], m["first"])
-          == (cp["alias"], cp["ingest"], str(cp["chunk_id"]), str(cp["first_ts"])), cp)
+          and (m["alias"], m["ingest"], m["id"], m["first"], m.groupdict().get("start"))
+          == (cp["alias"], cp["ingest"], str(cp["chunk_id"]), str(cp["first_ts"]),
+              str(cp["start_unix_ms"])), cp)
     check("golden: the fault_injected fixture is the Rust line",
           fault(fi["ingest"], fi["last_pushed_chunk_id"], fi["alias"])[1] == fi["line"], fi)
     m = gate.FAULT.match(fi["line"])
@@ -304,6 +547,21 @@ def golden_cases() -> None:
         m = regex.match(line["line"])
         check(f"golden: the gate parses the {key} line", m is not None
               and (m["alias"], m["id"]) == (line["alias"], str(line["chunk_id"])), line)
+    st = g["fault_stalled"]
+    check("golden: the fault_stalled fixture is the Rust line",
+          stalled(st["ingest"], st["last_pushed_chunk_id"], st["alias"])[1] == st["line"]
+          and st["stall_ms"] == 14000, st)
+    m = gate.STALLED.match(st["line"])
+    check("golden: the gate parses the fault_stalled line", m is not None
+          and (m["alias"], m["ingest"], m["id"], m["stall"])
+          == (st["alias"], st["ingest"], str(st["last_pushed_chunk_id"]), str(st["stall_ms"])), st)
+    dr = g["backup_dropped"]
+    check("golden: the backup_dropped fixture is the Rust line",
+          dropped(dr["chunk_id"], dr["dropped"], dr["alias"])[1] == dr["line"], dr)
+    m = gate.DROPPED.match(dr["line"])
+    check("golden: the gate parses the backup_dropped line", m is not None
+          and (m["alias"], m["n"], m["id"]) == (dr["alias"], str(dr["dropped"]),
+                                                str(dr["chunk_id"])), dr)
 
 
 # --- deaths ---------------------------------------------------------------------
@@ -428,6 +686,8 @@ def main() -> int:
         golden_cases()
         log_cases(tmp)
         align_cases(tmp)
+        stall_cases(tmp)
+        starved_cases(tmp)
         deaths_cases(tmp)
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall ingest fault gate cases pass")
     return 1 if FAILS else 0

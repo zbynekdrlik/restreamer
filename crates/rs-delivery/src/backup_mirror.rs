@@ -17,6 +17,14 @@
 //!   staying full; chunks start on keyframes, so it skips whole chunks, never
 //!   a partial one) and counts them. A slow, hung or dead backup can therefore
 //!   never delay or fail the primary.
+//! - #467: the backup keeps the primary's wire mapping through all of that.
+//!   A dropped chunk keeps its place in the queue as its timeline skeleton,
+//!   and the mirror maps it without sending it (`skip_flv_bytes`); a failed
+//!   backup push maps the rest of its chunk (`skip_unsent`). So the backup
+//!   maps every offered chunk in order, like the primary, and puts each chunk
+//!   it sends at the primary's wire ts. Only a SHARED gap (the consumer
+//!   skipped ids) starts a new mapping, on both pushers at the same chunk
+//!   and from the same base.
 //! - A backup death writes its own `EndpointBackupPushDied` audit row, never
 //!   `EndpointRtmpPushDied`: the outage notifier and the CI death gates count
 //!   only the primary.
@@ -39,7 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rs_ffmpeg::ServiceType;
-use rs_rtmp_push::{PushError, PusherConfig, RtmpPusher};
+use rs_rtmp_push::{PushError, PusherConfig, RtmpPusher, SharedPacingClock};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
@@ -56,7 +64,7 @@ pub const BACKUP_QUEUE_CHUNKS: usize = 4;
 
 /// One backup chunk push may take at most this long (the primary's
 /// `WRITE_TIMEOUT_SECS`); a hung backup session is then reconnected.
-const BACKUP_WRITE_TIMEOUT: Duration =
+pub(crate) const BACKUP_WRITE_TIMEOUT: Duration =
     Duration::from_secs(crate::endpoint_task::WRITE_TIMEOUT_SECS);
 
 /// The pusher every rust-push path uses: the primary plus, for YouTube, the
@@ -134,6 +142,14 @@ fn endpoint_pushers(
         pusher_config(backup_url.is_some()),
     );
     let mut backup = backup_url.map(|url| RtmpPusher::new(url, pusher_config(true)));
+    // #467: and they pace those wire ts on ONE clock. Each anchored after
+    // its own connect, so a backup that connected later had every chunk due
+    // later by that much, and idled it out after each queue drop.
+    if let Some(backup) = backup.as_mut() {
+        let clock = SharedPacingClock::default();
+        primary.share_pacing_clock(clock.clone());
+        backup.share_pacing_clock(clock);
+    }
     if let Some(faults) = faults {
         primary.set_fault_hook(faults.hook(Ingest::Primary).clone());
         if let Some(backup) = backup.as_mut() {
@@ -319,12 +335,25 @@ async fn run_mirror<P: Pushable>(
     audit_ring: Option<Arc<AuditRing>>,
 ) {
     let mut backoff = MirrorBackoff::default();
-    // #437: the backup skips chunks of its own (a full queue, a lost push),
-    // so it tracks its own continuity: a gap is a new mapping, never a pause.
+    // #437: a chunk-id gap is a new mapping, never a pause. #467: the queue
+    // hands over every offered chunk (a dropped one as its skeleton), so the
+    // only gaps left here are the consumer's own, the ones where the tee
+    // starts a new primary mapping too.
     let mut continuity = ChunkContinuity::default();
-    while let Some(MirrorChunk { chunk_id, data }) = queue.recv().await {
+    while let Some(Queued {
+        chunk_id,
+        data,
+        skipped,
+    }) = queue.recv().await
+    {
         if continuity.is_gap(chunk_id) {
             pusher.begin_new_mapping();
+        }
+        if skipped {
+            // #467: the backup fell too far behind to send this chunk; its
+            // timeline still moves the mapping, as the primary's push did.
+            pusher.skip_flv_bytes(&data);
+            continue;
         }
         let start_unix_ms = crate::endpoint_stats::unix_ms_now();
         let result = tokio::time::timeout(BACKUP_WRITE_TIMEOUT, pusher.push_flv_bytes(&data)).await;
@@ -366,6 +395,10 @@ async fn run_mirror<P: Pushable>(
             wire_span: pusher.attempt_wire_span(),
             peer_addr: pusher.peer_addr(),
         };
+        // #467: the primary sent the whole chunk; the backup's mapping takes
+        // the part this push did not get out, so a later new mapping starts
+        // from the same base on both ingests.
+        pusher.skip_unsent(&data);
         pusher.close().await;
         let Some(delay_ms) = backoff.on_error(&err, Instant::now()) else {
             break;
@@ -395,35 +428,63 @@ async fn run_mirror<P: Pushable>(
     state.note_stopped();
 }
 
-/// One endpoint's backup ingest: a task with its own pusher, fed through a
-/// bounded queue the tee never waits on.
-/// One queued backup payload: the bytes plus, for a live chunk, its S3 id
+/// One offered backup payload: the bytes plus, for a live chunk, its S3 id
 /// (`None` for a rescue / warmup clip segment).
 struct MirrorChunk {
     chunk_id: Option<i64>,
     data: Arc<[u8]>,
 }
 
-/// #437: the bounded queue of whole chunks between the tee and the mirror
-/// task. Full means the backup is `BACKUP_QUEUE_CHUNKS` chunks behind: the
-/// queued chunks are STALE, so they are dropped and the new one is queued.
-/// The backup then jumps to the current chunk once (a clean cut, through the
-/// mirror's chunk-id gap) and follows again. Before #437 a full queue dropped
-/// the NEW chunk and kept the stale ones, so a backup that fell behind stayed
-/// full and skipped a chunk every few chunks for good (PP live 25.11.2026).
+/// One entry of the backup queue: a chunk to push, or (#467, `skipped`) the
+/// timeline skeleton of a stale chunk the full queue dropped, which the
+/// mirror maps without sending.
+struct Queued {
+    chunk_id: Option<i64>,
+    data: Arc<[u8]>,
+    skipped: bool,
+}
+
+/// #467: when [`BACKUP_QUEUE_CHUNKS`] full chunks wait, the backup is that far
+/// behind: replace each of them, in place, by its timeline skeleton (a few
+/// KB instead of MB) and return how many. Their order stays, so the mirror
+/// still maps their timeline. Skeletons never count against the bound; they
+/// only pile up while the mirror is blocked (a write timeout, its backoff).
+fn skip_stale_when_full(entries: &mut VecDeque<Queued>) -> usize {
+    let full = entries.iter().filter(|e| !e.skipped).count();
+    if full < BACKUP_QUEUE_CHUNKS {
+        return 0;
+    }
+    for entry in entries.iter_mut().filter(|e| !e.skipped) {
+        entry.data = Arc::from(rs_rtmp_push::timeline_skeleton(&entry.data));
+        entry.skipped = true;
+    }
+    full
+}
+
 /// What `MirrorQueue::offer` did with a chunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Offered {
     Queued,
-    /// The queue was full: its `n` stale chunks were dropped, the new one is
-    /// queued (the backup is behind and catches up).
+    /// The queue was full: its `n` stale chunks were dropped (#467: only
+    /// their timeline skeletons stay), the new one is queued (the backup is
+    /// behind and catches up).
     DroppedStale(usize),
     /// The mirror task ended (the backup gave up): the chunk is dropped.
     Closed,
 }
 
+/// #437: the bounded queue of whole chunks between the tee and the mirror
+/// task. Full means the backup is `BACKUP_QUEUE_CHUNKS` chunks behind: the
+/// queued chunks are STALE, so they are dropped and the new one is queued.
+/// The backup then jumps to the current chunk once and follows again. Before
+/// #437 a full queue dropped the NEW chunk and kept the stale ones, so a
+/// backup that fell behind stayed full and skipped a chunk every few chunks
+/// for good (PP live 25.11.2026). #467: a dropped chunk keeps its place as
+/// its timeline skeleton, so the jump goes forward on the backup's UNCHANGED
+/// mapping, to the primary's wire ts. Before #467 the jump was a new mapping
+/// of the backup's own, which put it apart from the primary for good.
 struct MirrorQueue {
-    chunks: std::sync::Mutex<VecDeque<MirrorChunk>>,
+    chunks: std::sync::Mutex<VecDeque<Queued>>,
     ready: Notify,
     /// The mirror task ended: every later offer is dropped.
     closed: AtomicBool,
@@ -445,12 +506,12 @@ impl MirrorQueue {
         }
         let stale = {
             let mut chunks = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
-            let stale = if chunks.len() >= BACKUP_QUEUE_CHUNKS {
-                std::mem::take(&mut *chunks).len()
-            } else {
-                0
-            };
-            chunks.push_back(chunk);
+            let stale = skip_stale_when_full(&mut chunks);
+            chunks.push_back(Queued {
+                chunk_id: chunk.chunk_id,
+                data: chunk.data,
+                skipped: false,
+            });
             stale
         };
         self.ready.notify_one();
@@ -460,8 +521,8 @@ impl MirrorQueue {
         }
     }
 
-    /// The next queued chunk, waiting for one; `None` once closed.
-    async fn recv(&self) -> Option<MirrorChunk> {
+    /// The next queued entry, waiting for one; `None` once closed.
+    async fn recv(&self) -> Option<Queued> {
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return None;
@@ -486,10 +547,14 @@ impl MirrorQueue {
     }
 }
 
+/// One endpoint's backup ingest: a task with its own pusher, fed through a
+/// bounded queue the tee never waits on.
 pub(crate) struct BackupMirror {
     queue: Arc<MirrorQueue>,
     state: Arc<BackupMirrorState>,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// The endpoint, for the queue-drop line the CI stall check reads (#469).
+    alias: String,
 }
 
 impl BackupMirror {
@@ -504,13 +569,14 @@ impl BackupMirror {
             pusher,
             Arc::clone(&queue),
             Arc::clone(&state),
-            alias,
+            alias.clone(),
             audit_ring,
         ));
         Self {
             queue,
             state,
             task: Some(task),
+            alias,
         }
     }
 
@@ -526,10 +592,8 @@ impl BackupMirror {
             Offered::DroppedStale(dropped) => {
                 self.state.note_dropped(dropped);
                 tracing::warn!(
-                    dropped,
-                    chunk_id,
-                    "backup ingest behind by a full queue: dropped the stale chunks, \
-                     the backup jumps to the current one (#437)"
+                    "{}",
+                    crate::chunk_push_log::backup_dropped_line(&self.alias, dropped, chunk_id)
                 );
             }
             // The backup stopped for good (its death is already audited):
@@ -572,7 +636,8 @@ impl Drop for BackupMirror {
 ///   primary mapping first (#467: the reconnect no longer does).
 /// - `mirror_carries` (#467): the backup is connected and in step, so the
 ///   consumer skips the re-send and the primary stays on the backup's wire
-///   timestamps.
+///   timestamps; `skip_unsent` then maps the rest of the failed chunk on the
+///   primary, as the backup sent it.
 /// - `close` is the primary's reconnect hook after a push error: it closes
 ///   ONLY the primary. The backup must stay up exactly while the primary
 ///   reconnects; that is what it is for.
@@ -707,6 +772,22 @@ impl<P: Pushable + Send> Pushable for TeePusher<P> {
             let s = backup.state().snapshot();
             backup_carries(s.connected, s.last_chunk_id, chunk_id)
         })
+    }
+
+    fn skip_unsent(&mut self, data: &[u8]) {
+        // Without a twin there is no timeline to keep in step: mapping the
+        // unsent rest would only move the primary's wire ahead.
+        if TeePusher::mirrors(self) {
+            self.primary.skip_unsent(data);
+        }
+    }
+
+    fn mirrors(&self) -> bool {
+        TeePusher::mirrors(self)
+    }
+
+    fn timeline_end_at(&self) -> Option<tokio::time::Instant> {
+        self.primary.timeline_end_at()
     }
 
     async fn close(&mut self) {

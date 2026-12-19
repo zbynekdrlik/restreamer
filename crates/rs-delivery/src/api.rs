@@ -38,6 +38,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/fault/sever_ingest",
             post(crate::api_fault::sever_ingest),
         )
+        .route(
+            "/api/fault/stall_ingest",
+            post(crate::api_fault::stall_ingest),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     public.merge(protected).with_state(state)

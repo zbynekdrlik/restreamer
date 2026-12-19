@@ -14,6 +14,8 @@ mod disk_cache_stall_tests;
 mod fast_self_healing_tests;
 #[path = "endpoint_task_flv_tests.rs"]
 mod flv_tests;
+#[path = "keepalive_twin_tests.rs"]
+mod keepalive_twin_tests;
 #[path = "endpoint_task_reconnect_tests.rs"]
 mod reconnect_tests;
 #[path = "refill_tests.rs"]

@@ -89,6 +89,58 @@ pub(crate) trait Pushable {
     fn mirror_carries(&self, _chunk_id: i64) -> bool {
         false
     }
+    /// #467: map a chunk this pusher does NOT send onto its wire timeline,
+    /// exactly as a push would: a backup that dropped it from its full queue
+    /// gets its timeline skeleton (`rs_rtmp_push::timeline_skeleton`), so it
+    /// stays in step with the primary that pushed it. A mock ignores it.
+    fn skip_flv_bytes(&mut self, _skeleton: &[u8]) {}
+    /// #467: map the rest of `data`, the payload of the latest push, after
+    /// that push failed or was cut off, so a later new mapping starts where
+    /// the twin ingest's does (it sent the whole chunk). A mock ignores it.
+    fn skip_unsent(&mut self, _data: &[u8]) {}
+    /// #467: every payload this pusher starts also goes to a twin ingest
+    /// (the YouTube backup), which sends all of it. `false` without one.
+    fn mirrors(&self) -> bool {
+        false
+    }
+    /// #467: when the pusher's pacing clock reaches the end of its mapped
+    /// timeline. `None` = no timeline yet, or unknown (a mock).
+    fn timeline_end_at(&self) -> Option<tokio::time::Instant> {
+        None
+    }
+}
+
+/// #467: the earliest instant a loop that re-pushes payloads (the keepalive
+/// freeze, the rescue clip) may start its next push after a push failed
+/// and mapped its unsent rest (`skip_unsent`).
+///
+/// Without a twin ingest: `backoff` after now, as before. With one, also no
+/// earlier than the end of the pusher's mapped timeline: the tee offered
+/// the twin the whole payload, and both map it whole, so a faster retry
+/// offers payloads faster than real time and runs both mappings ahead of
+/// their clocks. The mapped timeline, not the payload's raw ts span: the
+/// mapping clamps or re-anchors a glitched ts, and it is what the next push
+/// paces on.
+pub(crate) fn retry_not_before<P: Pushable>(
+    pusher: &P,
+    backoff: std::time::Duration,
+) -> tokio::time::Instant {
+    let after_backoff = tokio::time::Instant::now() + backoff;
+    let timeline_end = if pusher.mirrors() {
+        pusher.timeline_end_at()
+    } else {
+        None
+    };
+    latest_retry(after_backoff, timeline_end)
+}
+
+/// The later of the retry bounds: after the backoff and, when there is one
+/// to keep in step with, after the mapped timeline.
+fn latest_retry(
+    after_backoff: tokio::time::Instant,
+    timeline_end: Option<tokio::time::Instant>,
+) -> tokio::time::Instant {
+    timeline_end.map_or(after_backoff, |end| after_backoff.max(end))
 }
 
 impl Pushable for RtmpPusher {
@@ -139,6 +191,18 @@ impl Pushable for RtmpPusher {
     fn begin_new_mapping(&mut self) {
         RtmpPusher::begin_new_mapping(self)
     }
+
+    fn skip_flv_bytes(&mut self, skeleton: &[u8]) {
+        RtmpPusher::skip_flv_bytes(self, skeleton)
+    }
+
+    fn skip_unsent(&mut self, data: &[u8]) {
+        RtmpPusher::skip_unsent(self, data)
+    }
+
+    fn timeline_end_at(&self) -> Option<tokio::time::Instant> {
+        RtmpPusher::timeline_end_at(self)
+    }
 }
 
 /// #437: does the next payload continue the previous LIVE chunk?
@@ -168,7 +232,29 @@ impl ChunkContinuity {
 
 #[cfg(test)]
 mod tests {
-    use super::ChunkContinuity;
+    use super::{ChunkContinuity, latest_retry};
+    use std::time::Duration;
+
+    #[test]
+    fn a_retry_waits_for_the_latest_of_its_bounds() {
+        let t0 = tokio::time::Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        assert_eq!(
+            latest_retry(at(500), None),
+            at(500),
+            "no timeline to keep: the backoff"
+        );
+        assert_eq!(
+            latest_retry(at(500), Some(at(2_000))),
+            at(2_000),
+            "the mapped timeline outlasts the backoff"
+        );
+        assert_eq!(
+            latest_retry(at(2_500), Some(at(2_000))),
+            at(2_500),
+            "the backoff outlasts the timeline"
+        );
+    }
 
     #[test]
     fn only_a_live_id_that_does_not_follow_the_last_one_is_a_gap() {

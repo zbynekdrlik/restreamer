@@ -15,6 +15,10 @@ enum Event {
     Finish,
     /// #437: `begin_new_mapping` before the next push.
     NewMapping,
+    /// #467: `skip_flv_bytes` with the payload it mapped without sending.
+    Skip(Vec<u8>),
+    /// #467: `skip_unsent` with the payload of the failed push.
+    SkipUnsent(Vec<u8>),
 }
 
 type Log = Arc<std::sync::Mutex<Vec<Event>>>;
@@ -99,6 +103,20 @@ impl Pushable for Mock {
         self.log.lock().unwrap().push(Event::NewMapping);
     }
 
+    fn skip_flv_bytes(&mut self, skeleton: &[u8]) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(Event::Skip(skeleton.to_vec()));
+    }
+
+    fn skip_unsent(&mut self, data: &[u8]) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(Event::SkipUnsent(data.to_vec()));
+    }
+
     fn attempt_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
         self.attempt_span
     }
@@ -122,7 +140,11 @@ fn pushes(log: &Log) -> Vec<Vec<u8>> {
         .iter()
         .filter_map(|e| match e {
             Event::Push(d) => Some(d.clone()),
-            Event::Close | Event::Finish | Event::NewMapping => None,
+            Event::Close
+            | Event::Finish
+            | Event::NewMapping
+            | Event::Skip(_)
+            | Event::SkipUnsent(_) => None,
         })
         .collect()
 }
@@ -875,3 +897,6 @@ mod gap_tests;
 
 #[path = "backup_mirror_aligned_tests.rs"]
 mod aligned_tests;
+
+#[path = "backup_mirror_skip_tests.rs"]
+mod skip_tests;

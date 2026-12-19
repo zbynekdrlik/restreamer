@@ -194,6 +194,10 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
             "/delivery/fault/sever-ingest",
             post(crate::delivery_fault::delivery_sever_ingest),
         )
+        .route(
+            "/delivery/fault/stall-ingest",
+            post(crate::delivery_fault::delivery_stall_ingest),
+        )
         .route("/delivery/metrics", get(crate::metrics_handlers::list))
         // OBS WebSocket
         .route("/obs/status", get(handlers::obs_status))

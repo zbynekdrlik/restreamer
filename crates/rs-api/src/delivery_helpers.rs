@@ -108,6 +108,36 @@ pub(crate) fn is_delivery_or_spawning(status: &str) -> bool {
     status == "creating" || is_delivery_active(status)
 }
 
+/// Where a delivery starts once S3 has been listed (#174, #472).
+///
+/// `target` is the strict live edge of the new session (latest sent + 1),
+/// `first_in_s3` the first chunk key at or after it, and `session_max` the
+/// newest chunk row of the event (sent or not), read AFTER the listing. A key
+/// that no row of this session can have written is a stray of a cleared
+/// session (an upload that raced the start's wipe), never the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveEdgeStart {
+    /// Start at the target: the next chunk is not in S3 yet.
+    Target,
+    /// #174: DB rows the S3 copy lacks; start at the first key of the session.
+    Advance(i64),
+    /// #472: the first key lies beyond the session; start at the target.
+    IgnoreStray(i64),
+}
+
+pub(crate) fn live_edge_start(
+    target: i64,
+    first_in_s3: Option<i64>,
+    session_max: Option<i64>,
+) -> LiveEdgeStart {
+    match first_in_s3 {
+        Some(actual) if actual == target => LiveEdgeStart::Target,
+        Some(actual) if actual <= session_max.unwrap_or(0) => LiveEdgeStart::Advance(actual),
+        Some(actual) => LiveEdgeStart::IgnoreStray(actual),
+        None => LiveEdgeStart::Target,
+    }
+}
+
 /// Build the filename for a disk-persisted VPS log capture. Uses a
 /// timestamp prefix so files sort chronologically in a directory listing.
 pub(crate) fn delivery_log_filename(
@@ -234,6 +264,49 @@ fn is_token_continuation(b: Option<u8>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stray_key_beyond_the_session_never_becomes_the_start() {
+        // #472, stream-pp 18.12.2026: target 63, the only key at or after it
+        // was 3577 from the cleared morning session.
+        assert_eq!(
+            live_edge_start(63, Some(3577), Some(62)),
+            LiveEdgeStart::IgnoreStray(3577)
+        );
+        assert_eq!(
+            live_edge_start(10, Some(15), Some(14)),
+            LiveEdgeStart::IgnoreStray(15),
+            "one past the newest row is already no row of this session"
+        );
+        assert_eq!(
+            live_edge_start(1, Some(40), None),
+            LiveEdgeStart::IgnoreStray(40),
+            "an event with no rows has no key of its own"
+        );
+    }
+
+    #[test]
+    fn a_key_of_the_session_still_advances_the_start() {
+        // #174: rows the S3 copy lacks; start at the first key that exists.
+        assert_eq!(
+            live_edge_start(10, Some(12), Some(14)),
+            LiveEdgeStart::Advance(12)
+        );
+        assert_eq!(
+            live_edge_start(10, Some(14), Some(14)),
+            LiveEdgeStart::Advance(14),
+            "the newest row's own key is the session's"
+        );
+    }
+
+    #[test]
+    fn the_target_stays_when_s3_has_nothing_ahead_or_has_the_target() {
+        assert_eq!(live_edge_start(63, None, Some(62)), LiveEdgeStart::Target);
+        assert_eq!(
+            live_edge_start(63, Some(63), Some(63)),
+            LiveEdgeStart::Target
+        );
+    }
 
     #[test]
     fn is_delivery_active_live_states() {

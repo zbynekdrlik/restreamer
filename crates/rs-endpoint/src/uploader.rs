@@ -474,13 +474,30 @@ async fn upload_one(ctx: &WorkerCtx, chunk: ChunkRecord) {
     match result {
         Ok(()) => {
             let completed_at = chrono::Utc::now().timestamp_millis();
-            let _ = db::record_upload_success(
+            let recorded = db::record_upload_success(
                 pool,
                 chunk.id,
                 completed_at,
                 duration.as_millis() as i64,
             )
             .await;
+            if let Ok(0) = recorded {
+                // #472: a stream (re)start cleared this row while the PUT was
+                // in flight, after its S3 wipe. The key carries the cleared
+                // session's number; left in S3 it became the next session's
+                // start chunk (stream-pp 18.12.2026: 3577 instead of 63).
+                let key = S3Client::chunk_key(&event_id, chunk.sequence_number);
+                match s3.delete_object(&key).await {
+                    Ok(()) => warn!(
+                        "Chunk {} was cleared by a stream restart during its upload: deleted its stray key {key} (#472)",
+                        chunk.id
+                    ),
+                    Err(e) => error!(
+                        "Chunk {} was cleared by a stream restart during its upload; deleting its stray key {key} failed: {e} (#472)",
+                        chunk.id
+                    ),
+                }
+            }
             let _ = tokio::fs::remove_file(&chunk.chunk_file_path).await;
             metrics.record(UploadEvent {
                 at: Instant::now(),

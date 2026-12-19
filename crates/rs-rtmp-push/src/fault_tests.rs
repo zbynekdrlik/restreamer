@@ -132,3 +132,58 @@ fn clones_share_one_hook() {
     assert!(hook.same_hook(&clone));
     assert!(!hook.same_hook(&FaultHook::new()));
 }
+
+#[tokio::test]
+async fn a_stall_without_a_live_session_is_refused_and_holds_nothing() {
+    let hook = FaultHook::new();
+    assert!(matches!(
+        hook.stall(Duration::from_secs(5)),
+        Err(SeverError::NoSession)
+    ));
+    assert_eq!(hook.stall_deadline(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stall_holds_until_its_end_and_then_clears_itself() {
+    let hook = FaultHook::new();
+    let (client, _server) = pair().await;
+    let _reg = hook.register(&client).expect("register");
+    let t0 = tokio::time::Instant::now();
+
+    hook.stall(Duration::from_millis(1_500)).expect("stall");
+
+    assert_eq!(
+        hook.stall_deadline(),
+        Some(t0 + Duration::from_millis(1_500))
+    );
+    tokio::time::advance(Duration::from_millis(1_499)).await;
+    assert_eq!(
+        hook.stall_deadline(),
+        Some(t0 + Duration::from_millis(1_500)),
+        "the stall still runs 1 ms before its end"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert_eq!(hook.stall_deadline(), None, "an ended stall holds nothing");
+    assert!(
+        hook.lock().stall_until.is_none(),
+        "an ended stall is cleared, not only skipped"
+    );
+}
+
+#[tokio::test]
+async fn a_stall_cuts_nothing() {
+    let hook = FaultHook::new();
+    let (mut client, mut server) = pair().await;
+    let _reg = hook.register(&client).expect("register");
+
+    hook.stall(Duration::from_millis(50)).expect("stall");
+
+    assert!(hook.is_armed(), "a stall keeps the session registered");
+    client.write_all(b"still-up").await.expect("write");
+    let mut buf = [0u8; 8];
+    tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut buf))
+        .await
+        .expect("the peer gets the bytes")
+        .expect("read");
+    assert_eq!(&buf, b"still-up");
+}

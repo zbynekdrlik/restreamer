@@ -119,6 +119,7 @@ fn classify_maps_outage_and_recovery_actions() {
 fn an_injected_ingest_death_never_pages() {
     for action in [
         Action::FaultInjected,
+        Action::FaultStalled,
         Action::FaultInjectionRequested,
         Action::EndpointRtmpPushDied,
         Action::EndpointBackupPushDied,
