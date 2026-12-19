@@ -16,18 +16,19 @@ const WINDOW: usize = 4 * RATE;
 const STEP: u64 = RATE as u64;
 
 /// Two windows of the same sound score at least this after YouTube's encoder.
-/// Measured on 17.12.2026: speech 0.7-0.98, dense worship music down to 0.40;
-/// unrelated sound of the same service stays under 0.31.
-const MATCH: f32 = 0.36;
+/// Measured on the service of 17.12.2026 and on news of 19.12.2026: the same
+/// sound 0.85-1, a window's best place in other sound up to 0.39.
+const MATCH: f32 = 0.6;
 
 /// Print by print, two sounds at a known place are the same when they are at
 /// least this alike. Lower than [`MATCH`]: there is no best of 45000 places to
 /// beat, and a passage that matches weakly is still no other sound.
-const LIKE: f32 = 0.2;
+const LIKE: f32 = 0.4;
 
 /// A new place counts only when no other place comes this close: a clip that
-/// plays in a loop matches in every round.
-const MARGIN: f32 = 0.12;
+/// plays in a loop matches in every round, in some rounds better than in others
+/// (where the slots lie: 0.85-1).
+const MARGIN: f32 = 0.25;
 
 /// Windows in a row (1 s apart) that must agree on a new place.
 const CONFIRM: u32 = 3;

@@ -12,6 +12,13 @@ pub const BANDS: usize = 16;
 
 pub type Print = [f32; BANDS];
 
+/// A print looks at this many slots of sound and compares them with as many
+/// before them. So long that it does not matter where the 20 ms slots of two
+/// streams lie: with 2 slots compared with the 2 a slot earlier, a sound 10 ms
+/// beside its slots scored down to 0.16 with itself, now 0.85 (a news channel,
+/// 19.12.2026).
+const SLOTS: usize = 4;
+
 /// The bands cover speech and music that every AAC rendition keeps.
 const LOW_HZ: f32 = 100.0;
 const HIGH_HZ: f32 = 4000.0;
@@ -27,13 +34,14 @@ pub struct Printer {
     window: Vec<f32>,
     fft: Arc<dyn Fft<f32>>,
     samples: Vec<f32>,
-    last: Option<Print>,
+    /// The levels of the last windows, the oldest first.
+    levels: Option<[Print; SLOTS]>,
 }
 
 impl Printer {
     pub fn new(sample_rate: u32) -> Self {
         let hop = sample_rate as usize / RATE;
-        let len = 2 * hop;
+        let len = SLOTS * hop;
         let hz = sample_rate as f32 / len as f32;
         let edges = std::array::from_fn(|i| {
             let f = LOW_HZ * (HIGH_HZ / LOW_HZ).powf(i as f32 / BANDS as f32);
@@ -49,7 +57,7 @@ impl Printer {
             window,
             fft: FftPlanner::new().plan_fft_forward(len),
             samples: Vec::new(),
-            last: None,
+            levels: None,
         }
     }
 
@@ -79,10 +87,12 @@ impl Printer {
                 .iter()
                 .map(|c| c.norm_sqr())
                 .sum();
-            (p / self.hop as f32 + FLOOR).ln()
+            (2.0 * p / self.window.len() as f32 + FLOOR).ln()
         });
-        let last = self.last.replace(level).unwrap_or(level);
-        std::array::from_fn(|i| level[i] - last[i])
+        let levels = self.levels.get_or_insert([level; SLOTS]);
+        levels.rotate_left(1);
+        let before = std::mem::replace(&mut levels[SLOTS - 1], level);
+        std::array::from_fn(|i| level[i] - before[i])
     }
 }
 

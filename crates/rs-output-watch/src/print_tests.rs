@@ -32,8 +32,8 @@ fn loudest(p: &[Print]) -> (usize, usize) {
 #[test]
 fn fifty_prints_a_second_at_every_rate() {
     for rate in [44_100, 48_000] {
-        // The last one needs a second hop of samples.
-        assert_eq!(prints(&vec![0.0; rate as usize], rate).len(), RATE - 1);
+        // The last one needs four slots of samples.
+        assert_eq!(prints(&vec![0.0; rate as usize], rate).len(), RATE - 3);
     }
 }
 
@@ -88,7 +88,8 @@ fn between_the_slots_it_is_the_same_sound() {
         })
         .collect();
     let a = prints(&noise, HZ);
-    for late in [240, 480, 720] {
+    // Up to half a slot: beyond, the next slot is nearer.
+    for late in [240, 480] {
         let b = prints(&noise[late..], HZ);
         let n = b.len();
         let dot = crate::history::dot;
@@ -117,5 +118,5 @@ fn the_size_of_the_pieces_does_not_matter() {
 
 #[test]
 fn the_first_print_is_no_onset() {
-    assert_eq!(prints(&vec![0.5; 2000], HZ)[0], [0.0; BANDS]);
+    assert_eq!(prints(&vec![0.5; 4000], HZ)[0], [0.0; BANDS]);
 }

@@ -224,14 +224,13 @@ fn a_slow_sound_has_one_place() {
     assert_eq!(t.place(), Some(200));
 }
 
-/// The same second eight times: the output can be at any of two places, 1 s
-/// apart.
+/// The same 1.5 s five times: 6 s of it can be at two places.
 #[test]
 fn two_places_close_to_each_other_are_no_place() {
-    let beat = sound(3, 50).repeat(8);
+    let beat = sound(3, 75).repeat(5);
     let program = [sound(1, 500), beat.clone(), sound(2, 500)].concat();
     let mut t = Tracker::default();
-    t.push(&beat[..350], &history(&program));
+    t.push(&beat[..300], &history(&program));
     assert_eq!(t.place(), None);
 }
 

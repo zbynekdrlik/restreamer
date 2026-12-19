@@ -39,8 +39,14 @@ watch compares the sound of the live output with the sound we ingested.
 - **The verdict** (`tracker.rs`): `Skip` = the output goes on further in our program than
   the time between; `Repeat` = it goes back; `Pause` = something else, then the same
   place. `secs` is the sure part, `between_secs` the unknown sound in between. Checked on
-  the real sound of 17.12.: the clean channel has no jump, the bad one all 65.56 s.
+  the real sound of 17.12.: the clean channel has no jump, the bad one its six (65.66 s).
   Re-run it with `cargo run --release --example compare`.
+- **The print** (`print.rs`) compares 80 ms of sound with the 80 ms before, 50 times a
+  second. Shorter (40 ms, 20 ms apart) it depended on where the 20 ms slots of the two
+  streams lay: 10 ms beside, a sound scored 0.16 with itself, and an advert that came
+  again 12.6 minutes later was told as a repeat and a skip of 756 s (live, 19.12.). Now
+  the same sound scores 0.85-1 and other sound up to 0.39. After a change of the print,
+  measure both again before you touch `MATCH`, `LIKE` or `MARGIN`.
 - **Where to look.** `GET /api/v1/output-watch` (per output: `unknown` with a reason,
   `behind_secs`, the last 100 jumps), audit rows `output_jump` (Warn, `endpoint` = alias),
   log lines `output watch: <alias>: YouTube left out 12.5 s of our program (#467)`.

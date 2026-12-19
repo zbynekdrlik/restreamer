@@ -21,11 +21,11 @@ fn hears_the_audio_tags_of_the_ingest() {
         ear.hear(0, f);
     }
     // 431 * 1024 / 44100 = 10.007 s.
-    assert_eq!(program.read().end(), 499);
+    assert_eq!(program.read().end(), 497);
     // The same header again (a GOP cache replay) changes nothing.
     ear.hear(0, &HEADER);
     ear.hear(43, &frames[0]);
-    assert_eq!(program.read().end(), 550, "44 frames later");
+    assert_eq!(program.read().end(), 548, "44 frames later");
 }
 
 #[test]
