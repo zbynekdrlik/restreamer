@@ -10,7 +10,7 @@ You are "Claude Autonomous Windows Engineer" (CAWE) — a senior Rust developer 
 Load the relevant skill BEFORE working on these areas. `.claude/rules/*.md` files
 auto-load on their `paths:` — you do not invoke those.
 
-- stream.lan / streampp operations, deployment, OBS, MCP → `.claude/skills/stream-lan-operations`
+- stream-snv / stream-pp layout and access → CLAUDE.md "Deployment Targets" + `.claude/rules/linux-build.md` (`.claude/skills/stream-lan-operations` is the stale Windows-era guide: OBS WebSocket + tunnel notes only)
 - A/V time model: one source-ts transform per stage (chunker / receiver / pusher), absolute A/V invariant guard (#367) → `.claude/rules/av-time-model.md` (auto)
 - Discord outage notifier: episodes keyed (family, stage, endpoint), lifecycle scopes, every onset must end (#367) → `.claude/rules/outage-notifier.md` (auto)
 - cargo-mutants survivors / TIMEOUTs (log-only branches, cross-crate tests, paused-clock watchdog) → `.claude/rules/mutation-killable-code.md` (auto)
@@ -44,7 +44,7 @@ auto-load on their `paths:` — you do not invoke those.
 - Chrome warnings outside `console` (CDP Log, raw Chrome over CDP, `--password-store=basic`) → `.claude/rules/e2e-browser-log.md` (auto)
 - YouTube content-level picture check (green-video, frame-analysis) → `.claude/rules/youtube-picture-check.md` (auto)
 - YouTube A/V-gate session API (`/api/v1/av-gate/session`, manage-scope client, cleanup paths) + the hand recipe → `.claude/rules/youtube-av-measurement.md` (auto)
-- YouTube-measured A/V + frame-continuity session (manage-scope OAuth on stream.lan, Thursday trigger, camera-box roles, pass criteria) → `.claude/rules/youtube-av-measurement.md` (auto)
+- YouTube-measured A/V + frame-continuity session (manage-scope OAuth on stream-snv, Thursday trigger, camera-box roles, pass criteria) → `.claude/rules/youtube-av-measurement.md` (auto)
 - restreamer.log daily roll + 14-day retention (fixed live file name) → `.claude/rules/log-retention.md` (auto)
 - per-endpoint YT/FB ingest health (attach pattern, DeliveryEndpointMetrics field fanout, Graph specifics) → `.claude/rules/delivery-health-monitoring.md` (auto)
 - control-room tabs (box-hosted Chrome, per-destination YT profiles, CDP screencast relay) → `.claude/rules/control-rooms.md` (auto)
@@ -92,20 +92,23 @@ Always include in the completion report:
 Dashboard: http://10.77.9.204:8910/
 ```
 
-### Post-Deploy Verification (stream.lan)
+### Post-Deploy Verification (stream-snv)
 
-After `deploy-stream-lan` CI job completes:
+After the `deploy-stream-lan` CI job completes (the job name is historical; it deploys the
+Linux `.deb` to stream-snv), check through the fleet gateway (`mcp__fleet__Call`, machine
+`linux-stream-snv`, tool `Shell`):
 
-```powershell
-mcp__win-stream-snv__ListProcesses filter="Restreamer"
-mcp__win-stream-snv__Shell command="Invoke-RestMethod -Uri http://127.0.0.1:8910/api/v1/status"
+```bash
+dpkg -l restreamer | tail -1
+systemctl --user is-active restreamer.service
+curl -s http://127.0.0.1:8910/api/status   # rig contract: version, health, problems
 ```
 
-**NEVER CLAIM DONE** until CI is fully green AND deployment verified on stream.lan.
+**NEVER CLAIM DONE** until CI is fully green AND deployment verified on stream-snv.
 
 ### Tray App Deployment (CRITICAL)
 
-Restreamer.exe MUST run as a tray app in the user's desktop session — NEVER as background service or headless. Task name: `RestreamerGUI`, user: `newlevel`, install path: `C:\Program Files\Restreamer\`. No `--headless` flag ever. If the scheduled task fails, CI must fail. On BOTH boxes the dashboard window is the operator's always-present window (#393): visible and maximized at start, Alt-Tab with OBS, and a close is refused (never hidden). The Linux stream-pp kiosk has no tray and runs the GUI as a systemd `--user` unit, see `.claude/rules/linux-build.md`.
+Restreamer MUST run as the GUI app in the user's desktop session — NEVER headless. Both boxes are Linux: the GUI runs as the systemd `--user` unit `restreamer.service` of user `newlevel` (see `.claude/rules/linux-build.md`). No `--headless` flag ever. If the unit fails to start, CI must fail. On BOTH boxes the dashboard window is the operator's always-present window (#393): visible and maximized at start, Alt-Tab with OBS, and a close is refused (never hidden). The Windows build (tray app, `RestreamerGUI` task) is still released but runs on no box.
 
 ### Adding a field to `Config` — classify it for redaction
 
@@ -156,7 +159,7 @@ Auto-release flow: `dev → PR to main → merge → E2E → camera-box YouTube 
 
 ## Deployment Targets
 
-**stream.lan**: Windows 11 IoT Enterprise LTSC, `10.77.9.204:8910`, install path `C:\Program Files\Restreamer\`, config `C:\ProgramData\Restreamer\config.json`, credentials in `~/.restreamer-secrets/stream-lan.env`. Self-hosted CI runner (runs as SYSTEM). MCP: `win-stream-snv`.
+**stream-snv** (the CI box, still called stream.lan in job names): Linux, `10.77.9.204:8910`, `.deb` package `restreamer`, config `~/.config/restreamer/config.json`, data and logs `~/.local/share/restreamer/` (user `newlevel`, `rs_core::paths`). Self-hosted CI runner `stream-snv-linux` runs as `newlevel`. Reached only through the fleet gateway, machine `linux-stream-snv`. **stream-pp** (`10.77.8.204`, machine `linux-stream-pp`) has the same layout and is upgraded by hand.
 
 **Hetzner VPS (Delivery)**: `rs-delivery` binary deployed to ad-hoc VPS instances. `DeliveryOrchestrator` in `rs-api` manages lifecycle (create → cloud-init → poll → init → stop → delete). E2E orchestration via local Rust API at `http://127.0.0.1:8910/api/v1/delivery/*` and `/api/v1/youtube/*`. No external manager or SSH needed.
 
