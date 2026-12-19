@@ -237,6 +237,7 @@ fn lock(s: &Mutex<Status>) -> std::sync::MutexGuard<'_, Status> {
     s.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 #[path = "watch_tests.rs"]
 mod tests;
