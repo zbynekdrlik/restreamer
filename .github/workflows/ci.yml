@@ -1673,6 +1673,7 @@ jobs:
             'foreach ($s in $judgedStreams) {' \
             '$postStallBlips = 0' \
             '$postStallBlips = Get-PostStallBlips -Count $postStallBlips -Sample $i -StallCheckSample $stallCheckSample -Blip $ytBlip' \
+            'Write-YtSampleIssues -Streams @($yt.streams) -Sample $i' \
             '$deathsByEp = Get-NetPushDeaths -HostBase "http://127.0.0.1:8910" -EventId $eventId -Since $startTs -Dir $faultDir' \
             '$cnt = $deathsByEp[$k]'; do
             if ! grep -qxF -- "$needle" <<<"$STEP_LINES"; then
@@ -1687,6 +1688,13 @@ jobs:
           order=$(awk '/for \(\$i = 1; \$i -le \$samples; \$i\+\+\)/{inloop=1} inloop && /Invoke-IngestSever -HostBase/{print "sever"} inloop && /-Check log }$/{print "log"} inloop && /Invoke-IngestStall -HostBase/{print "stall"} inloop && /-Check stall }$/{print "stall-check"} inloop && /^ *try \{$/{print "try"; exit} inloop && /^ *continue$/{print "continue"; exit}' <<<"$STEP" | tr '\n' ' ')
           if [ "$order" != "sever log stall stall-check try " ]; then
             echo "ERROR (#469): the severs, the backup stall and their log checks must open each sample, before the first try / continue (got: $order)."
+            fail=1
+          fi
+          # What YouTube reports opens the blip branch, so the tolerated blip's
+          # `continue` can never skip the printout (#469, dev run 50401764232).
+          first_in_blip=$(grep -v '^#' <<<"$STEP_LINES" | grep -A1 -xF 'if ($ytBlip) {' | sed -n 2p)
+          if [ "$first_in_blip" != 'Write-YtSampleIssues -Streams @($yt.streams) -Sample $i' ]; then
+            echo "ERROR (#469): Write-YtSampleIssues must be the first statement of the YT blip branch (got: $first_in_blip)."
             fail=1
           fi
           tail_order=$(awk '/Write-Host "  sample \$i\/\$samples ok/{print "loop-end"} /-Check align$/{print "align"} /= Get-NetPushDeaths /{print "deaths"}' <<<"$STEP" | tr '\n' ' ')
@@ -5273,6 +5281,11 @@ jobs:
               }
             }
             if ($ytBlip) {
+              # #469: what YouTube itself reports for each stream, printed before
+              # the tolerated blip's `continue` skips the issue check below, so a
+              # health 'ok' after a deliberate sever can be told apart from drift
+              # (dev run 50401764232 attempt 2 said nothing about it).
+              Write-YtSampleIssues -Streams @($yt.streams) -Sample $i
               $postStallBlips = Get-PostStallBlips -Count $postStallBlips -Sample $i -StallCheckSample $stallCheckSample -Blip $ytBlip
               $consecutiveYtBlip += 1
               if ($consecutiveYtBlip -ge 2) {

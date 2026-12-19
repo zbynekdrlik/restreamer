@@ -10,7 +10,8 @@
 # checks exit codes, and makes one decision of its own: a fault refused with
 # `no_live_session` is retried once. Inside the stall window it also hands each
 # sample's YouTube status to the script, which names the stream whose starvation
-# the injected stall explains (Get-StallExcusedStreams).
+# the injected stall explains (Get-StallExcusedStreams). On every sample that is
+# not good it prints what YouTube reports for each stream (Write-YtSampleIssues).
 #
 # Every failure throws a message starting `FAILED: (#469)`: the sustained step's
 # catch blocks rethrow only `^FAILED:` and turn anything else into a warning.
@@ -182,4 +183,34 @@ function Get-PostStallBlips {
     throw "FAILED: (#469) YouTube did not recover after the stall: $Count bad samples after sample $StallCheckSample (sample ${Sample}: $Blip)"
   }
   return $Count
+}
+
+# On every sample that is not good: what YouTube itself reports for each stream
+# (status, health, and every configuration issue with its severity), printed
+# BEFORE the tolerated blip's `continue` skips the issue check. Dev run
+# 50401764232 attempt 2 failed on health 'ok' right after the deliberate severs,
+# and nothing in the log said which issue YouTube saw (#469). Prints only.
+function Write-YtSampleIssues {
+  param(
+    [Parameter(Mandatory = $true)][AllowEmptyCollection()][object[]]$Streams,
+    [Parameter(Mandatory = $true)][int]$Sample
+  )
+  $listed = @($Streams | Where-Object { $null -ne $_ })
+  if ($listed.Count -eq 0) {
+    Write-Host "  sample ${Sample}: YouTube lists no stream"
+    return
+  }
+  foreach ($s in $listed) {
+    $issues = @($s.configuration_issues | Where-Object { $null -ne $_ })
+    $text = 'none'
+    if ($issues.Count -gt 0) {
+      $text = ($issues | ForEach-Object {
+          $line = "$($_.type): $($_.reason) ($($_.severity))"
+          if ($_.description) { $line += " - $($_.description)" }
+          $line
+        }) -join '; '
+    }
+    $health = if ($s.health_status) { $s.health_status } else { 'none' }
+    Write-Host "  sample ${Sample}: YouTube '$($s.title)' $($s.stream_status) health=$health issues: $text"
+  }
 }
