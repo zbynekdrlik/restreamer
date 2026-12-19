@@ -455,6 +455,11 @@ impl ControlRooms {
         }
     }
 
+    /// The page the room of this endpoint showed last.
+    pub fn saved_url(&self, endpoint_id: i64) -> Option<String> {
+        lock(&self.tabs).url.get(&endpoint_id).cloned()
+    }
+
     /// The destinations of `endpoints` with their live tab and sign-in state.
     /// Never starts Chrome: without it, nothing is open or signed in.
     pub async fn status(&self, endpoints: &[EndpointConfig]) -> Vec<Destination> {

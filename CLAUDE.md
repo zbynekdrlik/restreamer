@@ -47,6 +47,7 @@ auto-load on their `paths:` — you do not invoke those.
 - YouTube-measured A/V + frame-continuity session (manage-scope OAuth on stream-snv, Thursday trigger, camera-box roles, pass criteria) → `.claude/rules/youtube-av-measurement.md` (auto)
 - restreamer.log daily roll + 14-day retention (fixed live file name) → `.claude/rules/log-retention.md` (auto)
 - per-endpoint YT/FB ingest health (attach pattern, DeliveryEndpointMetrics field fanout, Graph specifics) → `.claude/rules/delivery-health-monitoring.md` (auto)
+- output watch: what YouTube gives to a viewer against our ingest, by sound (yt-dlp pin, jumps, `/api/v1/output-watch`, #467) → `.claude/rules/output-watch.md` (auto)
 - control-room tabs (box-hosted Chrome, per-destination YT profiles, CDP screencast relay) → `.claude/rules/control-rooms.md` (auto)
 - deliberate OBS stop = end of program, not outage (obs-websocket outputState, `/api/source`, `ended` mode, #408) → `.claude/rules/deliberate-obs-stop.md` (auto)
 - camera-box release gate (main run waits for the YouTube verdict, red-run evidence, token check) → `.claude/rules/camera-box-release-gate.md` (auto)
@@ -60,13 +61,13 @@ Pure Rust monorepo with Cargo workspace at the root.
 
 | Directory    | Purpose                                      |
 | ------------ | -------------------------------------------- |
-| `crates/`    | 12 workspace crates                          |
+| `crates/`    | 13 workspace crates                          |
 | `src-tauri/` | Tauri desktop app (Windows tray + WebView2)  |
 | `leptos-ui/` | Leptos CSR frontend (WASM, all-Rust)         |
 | `e2e/`       | Playwright E2E tests (frontend + YouTube)    |
 | `scripts/`   | Windows install/deploy PowerShell scripts    |
 
-**Architecture**: 12 workspace crates (`rs-core`, `rs-inpoint`, `rs-rtmp-push`, `rs-endpoint`, `rs-api`, `rs-runtime`, `rs-service`, `rs-ffmpeg`, `rs-cloud`, `rs-delivery`, `rs-youtube`, `rs-facebook`). `src-tauri` and `leptos-ui` excluded from workspace. Single unified binary `Restreamer.exe` (Tauri + embedded service + Leptos/WASM UI). SQLite via sqlx, Axum on `:8910`, RTMP in pure Rust. Rust edition 2024 (requires `unsafe` for `set_var`/`remove_var`), min Rust 1.85. Use `log` crate (not `tracing`) — xiu RTMP stack uses `log`; use `env_logger` in tests.
+**Architecture**: 13 workspace crates (`rs-core`, `rs-inpoint`, `rs-output-watch`, `rs-rtmp-push`, `rs-endpoint`, `rs-api`, `rs-runtime`, `rs-service`, `rs-ffmpeg`, `rs-cloud`, `rs-delivery`, `rs-youtube`, `rs-facebook`). `src-tauri` and `leptos-ui` excluded from workspace. Single unified binary `Restreamer.exe` (Tauri + embedded service + Leptos/WASM UI). SQLite via sqlx, Axum on `:8910`, RTMP in pure Rust. Rust edition 2024 (requires `unsafe` for `set_var`/`remove_var`), min Rust 1.85. Use `log` crate (not `tracing`) — xiu RTMP stack uses `log`; use `env_logger` in tests.
 
 ## Strict Rules
 

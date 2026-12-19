@@ -2945,6 +2945,7 @@ dependencies = [
  "rs-core",
  "rs-endpoint",
  "rs-facebook",
+ "rs-output-watch",
  "rs-youtube",
  "rsa",
  "rustls",

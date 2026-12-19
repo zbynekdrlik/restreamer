@@ -290,6 +290,11 @@ pub enum Action {
     /// back since the previous row, and an aggregate the stream did not
     /// carry is flushed as `{kind, aggregate: true, held_back}`.
     IngestFrameGap,
+    /// #467: what YouTube gives to a viewer left out, repeated or interrupted
+    /// our program, found by its sound (`rs-output-watch`). Severity::Warn,
+    /// Source::Delivery, `endpoint` = alias. Detail JSON: {video, at_ms,
+    /// kind (`skip`/`repeat`/`pause`), secs, between_secs}.
+    OutputJump,
     /// Local chunk-store volume crossed a disk-pressure threshold on the
     /// host (stream.lan). Warn at 80% used, Critical at 90%. Alert-only --
     /// chunks are never dropped (continuity guarantee). Detail JSON:
@@ -910,6 +915,14 @@ mod tests {
         let a = Action::IngestFrameGap;
         let s = serde_json::to_string(&a).unwrap();
         assert_eq!(s, "\"ingest_frame_gap\"");
+        assert_eq!(serde_json::from_str::<Action>(&s).unwrap(), a);
+    }
+
+    #[test]
+    fn action_output_jump_serdes() {
+        let a = Action::OutputJump;
+        let s = serde_json::to_string(&a).unwrap();
+        assert_eq!(s, "\"output_jump\"");
         assert_eq!(serde_json::from_str::<Action>(&s).unwrap(), a);
     }
 

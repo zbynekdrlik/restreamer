@@ -625,6 +625,8 @@ jobs:
           echo "Bundled rs-delivery-linux: $size bytes"
           if [ "$size" -lt 1000000 ]; then echo "bundled binary suspiciously small ($size bytes)"; exit 1; fi
           (cd src-tauri && sha256sum rs-delivery-linux | awk '{printf "%s  rs-delivery-linux", $1}' > rs-delivery-linux.sha256)
+      - name: Bundle yt-dlp for the output watch (#467)
+        run: scripts/fetch-yt-dlp.sh src-tauri/yt-dlp
       - name: Install trunk, wasm-bindgen-cli and wasm-opt
         uses: taiki-e/install-action@v2
         with:
@@ -661,7 +663,8 @@ jobs:
           # Tauri writes the paths without a leading "./"; strip it if present.
           dpkg-deb -c "$deb" | awk '{print $6}' | sed 's#^\./##' > deb-files.txt
           for want in usr/bin/Restreamer usr/lib/Restreamer/www/index.html \
-                      usr/lib/Restreamer/rs-delivery-linux usr/lib/systemd/user/restreamer.service \
+                      usr/lib/Restreamer/rs-delivery-linux usr/lib/Restreamer/yt-dlp \
+                      usr/lib/systemd/user/restreamer.service \
                       usr/lib/systemd/system/restreamer-upgrade.service \
                       usr/lib/systemd/system/restreamer-upgrade.timer; do
             grep -qx "$want" deb-files.txt || { echo "MISSING in .deb: $want"; cat deb-files.txt; exit 1; }
@@ -675,6 +678,8 @@ jobs:
           dpkg-deb -f "$deb" Depends | grep -q ffmpeg || { echo ".deb does not depend on ffmpeg"; exit 1; }
           # #388: the control-room Chrome draws on Restreamer's own Xvfb display.
           dpkg-deb -f "$deb" Depends | grep -q xvfb || { echo ".deb does not depend on xvfb (#388)"; exit 1; }
+          # #467: yt-dlp runs with the box's python3.
+          dpkg-deb -f "$deb" Depends | grep -q python3 || { echo ".deb does not depend on python3 (#467)"; exit 1; }
           # #393: the box runs the operator WINDOW (Alt-Tab with OBS), not --headless.
           dpkg-deb -x "$deb" deb-root
           unit=deb-root/usr/lib/systemd/user/restreamer.service

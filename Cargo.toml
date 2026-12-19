@@ -106,6 +106,7 @@ rs-api = { path = "crates/rs-api" }
 rs-runtime = { path = "crates/rs-runtime" }
 rs-service = { path = "crates/rs-service" }
 rs-ffmpeg = { path = "crates/rs-ffmpeg" }
+rs-output-watch = { path = "crates/rs-output-watch" }
 rs-cloud = { path = "crates/rs-cloud" }
 rs-delivery = { path = "crates/rs-delivery" }
 rs-youtube = { path = "crates/rs-youtube" }
