@@ -182,6 +182,7 @@ fn scoped_command_wraps_in_a_collected_user_scope() {
             "--scope",
             "--collect",
             "--quiet",
+            "--nice=10",
             "-p",
             "MemoryMax=1G",
             "-p",
@@ -362,7 +363,7 @@ mod spawn {
             .expect("nothing went through systemd-run");
         let runs: Vec<&str> = runs.lines().collect();
         assert_eq!(runs.len(), 2, "{runs:?}");
-        let prefix = "--user --scope --collect --quiet";
+        let prefix = "--user --scope --collect --quiet --nice=10";
         let desc = "--description=Restreamer control rooms:";
         assert!(
             runs[0].starts_with(&format!("{prefix} {desc} Xvfb -- {}", b.xvfb_bin.display())),
