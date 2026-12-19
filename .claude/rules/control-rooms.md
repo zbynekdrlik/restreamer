@@ -30,6 +30,11 @@ paths:
     becomes it): it stays scoped, and is never restarted in the service cgroup. Chrome and Xvfb stderr go to
     `<data_dir>/browser-profiles/{chrome,xvfb}.stderr.log` (truncated per start;
     read them first when a room never comes up).
+  - Chrome and Xvfb run at `--nice=10` (#465), so OBS and the program ingest win a short
+    CPU. Chrome moves its browser process into its own `app-com.google.Chrome-<pid>.scope`
+    (renderers and gpu-process stay in ours): a scope property such as `CPUWeight` or
+    `MemoryMax` does not cover that one process. A new launch option applies only at the
+    next Chrome start.
   - `RESTREAMER_CHROME` overrides the binary. stream-pp uses the system
     `google-chrome-stable`, installed by camera-box setup-strih step 16j.
 - **Memory (stream-pp OOM, 2026-10-14).** Each room tab costs ~500 MB; 7 tabs (4.4 GB)
@@ -218,6 +223,26 @@ paths:
   drawing, never on queueing: acking on queueing let a playing video (a YouTube seek, a
   freshly opened tab) flood an unbounded queue, and the room froze (stream-pp,
   2026-10-14).
+- **A room nobody touches is watched by screenshots (#465, `pacing.rs`).** While a page
+  moves, a running screencast costs ~1.6 cores on stream-pp (q75, 1920x1000, 30 fps),
+  against 0.3 for the visible page alone. Chrome captures EVERY frame of the whole page
+  in the gpu-process (~45 points) and only then drops what it does not send, so
+  `everyNthFrame`, a smaller `maxWidth`, a lower quality or a late ack save only the JPEG
+  encoding (browser process) and never get under ~80 %. Only stopping the screencast, or a
+  smaller viewport, saves the capture.
+  - **Live** = the screencast. After 10 s without any message of the viewer but `drawn`,
+    and only while at least 8 frames came in 2 s, the relay stops it and asks for
+    `Page.captureScreenshot` (same size, q75), at most 5/s, the next one only after the
+    last was drawn: ~0.6 core. The first mouse or key message starts the screencast again.
+  - A page that stands still (2 s of identical pictures) gets its screencast back: there it
+    sends nothing and costs nothing, screenshots would not.
+  - An unanswered or refused screenshot also goes back to the screencast.
+  - `Pacer` decides (pure, own clock in the tests), `Frames` sends. Never call
+    `Page.startScreencast` elsewhere: `frames.restart()` keeps the two in step.
+  - `grep "(#465)" restreamer.log` shows every change of a room.
+  - Measure a room's CPU per Chrome process type from `/proc/<pid>/stat`: Chrome rewrites
+    its title, so `/proc/<pid>/cmdline` is ONE space-joined string. Use a tab of your own
+    with a local page that plays a video, never the operator's room.
 - **The screencast stops on a cross-site navigation** (renderer swap). The relay
   restarts `Page.startScreencast` on every main-frame `Page.frameNavigated`.
 - **Drags (#419).** A `mouseMoved` must name the held button (`button` + the
