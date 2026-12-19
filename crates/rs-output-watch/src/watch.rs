@@ -63,6 +63,14 @@ pub struct Status {
     pub jumps: Vec<Report>,
 }
 
+impl Status {
+    /// No verdict now; whether `why` is another reason than before.
+    fn set_unknown(&mut self, why: String) -> bool {
+        self.behind_secs = None;
+        self.unknown.replace(why.clone()) != Some(why)
+    }
+}
+
 /// Jumps kept in [`Status`].
 const KEPT_JUMPS: usize = 100;
 
@@ -156,11 +164,9 @@ impl Watch {
 
     fn no_verdict(&self, why: String) {
         let mut s = lock(&self.status);
-        if s.unknown.as_ref() != Some(&why) {
+        if s.set_unknown(why.clone()) {
             tracing::info!("output watch: {}: no verdict: {why} (#467)", s.video);
         }
-        s.unknown = Some(why);
-        s.behind_secs = None;
     }
 
     /// Hears the segments of `playlist`; returns why that ended.
@@ -190,7 +196,8 @@ impl Watch {
         let edge = all[all.len().saturating_sub(FIRST)..]
             .first()
             .map(|s| s.seq);
-        if self.next.is_none() || all.first().is_some_and(|s| Some(s.seq) > self.next) {
+        // At the start, or when the playlist no longer has the next one.
+        if all.first().is_some_and(|s| Some(s.seq) > self.next) {
             self.output = Output::default();
             self.next = edge;
         }
@@ -241,7 +248,7 @@ impl Watch {
             })
             .collect();
         let lost = t.unmatched_secs();
-        let place = t.place().filter(|_| lost < LOST_SECS);
+        let place = t.place().filter(|_| lost <= LOST_SECS);
         let mut s = lock(&self.status);
         s.unknown = place
             .is_none()

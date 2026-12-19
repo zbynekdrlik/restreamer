@@ -160,7 +160,7 @@ fn watch_with(timing: Timing, before: &str, server: MockServer, program: Program
 
 impl Run {
     async fn until(&self, what: &str, f: impl Fn(&Status) -> bool) -> Status {
-        for _ in 0..3000 {
+        for _ in 0..2000 {
             let s = lock(&self.status).clone();
             if f(&s) {
                 return s;
@@ -292,6 +292,65 @@ async fn an_output_that_stands_still_is_no_verdict() {
     let still = Some("YouTube gives out no new sound".to_string());
     let s = run.until("still", |s| s.unknown == still).await;
     assert_eq!((s.behind_secs, s.jumps.len()), (None, 0));
+}
+
+/// `lists` one after the other, each a first number and how many segments; the
+/// last one stays.
+async fn youtube_of(out: &[Vec<u8>], lists: Vec<(usize, usize)>) -> MockServer {
+    let server = MockServer::start().await;
+    for (i, s) in out.iter().enumerate() {
+        Mock::given(path(format!("/seg/{i}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(s.clone()))
+            .mount(&server)
+            .await;
+    }
+    let looks = AtomicU32::new(0);
+    Mock::given(path("/live.m3u8"))
+        .respond_with(move |_: &Request| {
+            let look = looks.fetch_add(1, Ordering::Relaxed) as usize;
+            let (first, n) = lists[look.min(lists.len() - 1)];
+            let segments = (first..first + n).map(|i| format!("/seg/{i}\n"));
+            let text = format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{first}\n");
+            ResponseTemplate::new(200).set_body_string(text + &segments.collect::<String>())
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+/// The playlist holds just the segment to hear next.
+#[tokio::test]
+async fn a_playlist_that_begins_with_the_next_segment_has_no_hole() {
+    let out = output(&[secs(0.0, 12.0), secs(16.0, 29.0)]);
+    let lists = (0..out.len()).map(|i| (i, 1)).collect();
+    let run = watch(youtube_of(&out, lists).await, program());
+    let s = run.until("a jump", |s| !s.jumps.is_empty()).await;
+    assert!((s.jumps[0].secs - 4.0).abs() < 0.1, "{s:?}");
+}
+
+/// After an hour without YouTube the playlist has moved on.
+#[tokio::test]
+async fn a_hole_in_the_playlist_is_no_jump() {
+    let out = output(&[secs(0.0, 29.0)]);
+    let lists = [(0, 5)]
+        .into_iter()
+        .chain((3..=8).map(|n| (out.len() - 8, n)));
+    let run = watch(youtube_of(&out, lists.collect()).await, program());
+    run.until("at the end", |s| s.behind_secs.is_some_and(|b| b < 3.0))
+        .await;
+    assert_eq!(*run.reports.lock().unwrap(), []);
+}
+
+#[test]
+fn a_reason_is_news_once() {
+    let mut s = Status {
+        behind_secs: Some(1.0),
+        ..Status::default()
+    };
+    assert!(s.set_unknown("a".into()));
+    assert_eq!((s.unknown.as_deref(), s.behind_secs), (Some("a"), None));
+    assert!(!s.set_unknown("a".into()));
+    assert!(s.set_unknown("b".into()));
 }
 
 #[tokio::test]

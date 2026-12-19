@@ -71,8 +71,6 @@ pub struct Jump {
 
 struct Candidate {
     place: i64,
-    /// The first window that matched here.
-    from: u64,
     seen: u32,
 }
 
@@ -165,10 +163,8 @@ impl Tracker {
             if c.seen < CONFIRM {
                 return None;
             }
-            let (new, from) = (c.place, c.from);
-            let jump = self
-                .place
-                .and_then(|old| self.jump(old, new, from, program));
+            let new = c.place;
+            let jump = self.place.and_then(|old| self.jump(old, new, end, program));
             self.place = Some(new);
             self.good_until = end;
             self.candidate = None;
@@ -177,36 +173,33 @@ impl Tracker {
         }
         self.lost_steps += 1;
         if self.lost_steps % SEARCH_EVERY == 1 {
-            self.candidate = search(&win, at, program).map(|place| Candidate {
-                place,
-                from: at,
-                seen: 1,
-            });
+            let found = search(&win, at, program);
+            self.candidate = found.map(|place| Candidate { place, seen: 1 });
         }
         None
     }
 
-    /// What happened between the old place and the new one, found at `from`.
-    fn jump(&self, old: i64, new: i64, from: u64, program: &History) -> Option<Jump> {
+    /// What happened between the old place and the new one, which holds at the
+    /// `end` of what was heard.
+    fn jump(&self, old: i64, new: i64, end: u64, program: &History) -> Option<Jump> {
         // The old place holds until the sum of "more alike than not" is the
         // highest; the new one holds from where its sum from the end is.
         let like = |t: u64, place: i64| {
             let o = self.output.window(t as i64, 1)?;
             let p = program.window(t as i64 + place, 1)?;
-            Some(dot(o.prints, p.prints) - LIKE * (o.energy + p.energy) / 2.0)
+            Some(dot(o.prints, p.prints) - LIKE * o.energy.midpoint(p.energy))
         };
-        let w = WINDOW as u64;
-        let held = self.good_until.saturating_sub(w);
+        let held = self.good_until.saturating_sub(WINDOW as u64);
         let (mut sum, mut top, mut ended) = (0.0, 0.0, held);
-        for t in held..from + w {
+        for t in held..end {
             sum += like(t, old).unwrap_or(0.0);
             if sum > top {
                 top = sum;
                 ended = t + 1;
             }
         }
-        let (mut sum, mut top, mut began) = (0.0, 0.0, from + w);
-        for t in (ended..from + w).rev() {
+        let (mut sum, mut top, mut began) = (0.0, 0.0, end);
+        for t in (ended..end).rev() {
             sum += like(t, new).unwrap_or(0.0);
             if sum > top {
                 top = sum;
@@ -215,7 +208,7 @@ impl Tracker {
         }
         let between = (began - ended) as i64;
         let moved = new - old;
-        let (kind, slots) = if moved > NEAR {
+        let (kind, slots) = if moved >= NEAR {
             (Kind::Skip, moved)
         } else if -moved > between + NEAR {
             (Kind::Repeat, -moved - between)
@@ -246,7 +239,7 @@ fn search(win: &crate::history::Window<'_>, at: u64, program: &History) -> Optio
     let runner_up = scores
         .iter()
         .enumerate()
-        .filter(|(i, _)| i.abs_diff(best) > apart)
+        .filter(|(i, _)| i.abs_diff(best) >= apart)
         .map(|(_, s)| *s)
         .fold(0.0, f32::max);
     (scores[best] >= MATCH && scores[best] - runner_up >= MARGIN)

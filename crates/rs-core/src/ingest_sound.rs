@@ -72,6 +72,14 @@ mod tests {
     }
 
     #[test]
+    fn every_clone_of_the_ingest_state_has_the_same_sound() {
+        let state = crate::models::InpointState::new();
+        let mut rx = state.sound().listen().unwrap();
+        state.clone().sound().offer(&[7]);
+        assert_eq!(rx.try_recv().unwrap().data, [7]);
+    }
+
+    #[test]
     fn a_slow_listener_is_told_what_it_missed() {
         let s = IngestSound::default();
         let mut rx = s.listen().unwrap();

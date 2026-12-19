@@ -333,6 +333,32 @@ async fn a_passage_youtube_left_out_reaches_the_audit_log() {
     assert!(b.state.output_watch.views().is_empty());
 }
 
+/// What the service starts: it hears the ingest until the box stops.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_hears_the_ingest() {
+    let (b, _, _) = a_box(&[]).await;
+    let (stop, stopped) = broadcast::channel(1);
+    let task = tokio::spawn(run_output_watch(b.state.clone(), stopped));
+    let notes = include_bytes!("../../rs-output-watch/tests/fixtures/notes-30s-44100-mono.aac");
+    let (_, frame) = rs_output_watch::aac::adts_frames(notes).next().unwrap();
+    let heard = async {
+        while b.state.output_watch.program.read().end() == 0 {
+            b.state.inpoint_state.sound().offer(&[0xAE, 0, 0x12, 0x08]);
+            let tag = [&[0xAE, 1], frame].concat();
+            b.state.inpoint_state.sound().offer(&tag);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), heard)
+        .await
+        .expect("the ingest is not heard");
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("it does not stop")
+        .unwrap();
+}
+
 async fn list_of(state: &AppState) -> Json<Vec<OutputView>> {
     list(State(state.clone())).await
 }

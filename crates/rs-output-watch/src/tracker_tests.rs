@@ -164,24 +164,94 @@ fn a_short_echo_of_another_place_is_no_jump() {
     assert_eq!(t.place(), Some(500));
 }
 
+/// The first window is looked up at once, and the third one decides.
+#[test]
+fn a_place_takes_three_windows() {
+    let p = sound(1, 1000);
+    let mut t = Tracker::default();
+    t.push(&p[100..399], &history(&p));
+    assert_eq!(t.place(), None, "two windows and 49 prints");
+    t.push(&p[399..400], &history(&p));
+    assert_eq!(t.place(), Some(100));
+}
+
+/// The jumps of an output made of these parts, as it is.
+fn exact(program: &[Print], parts: &[&[Print]]) -> Vec<Jump> {
+    Tracker::default().push(&parts.concat(), &history(program))
+}
+
+/// A silence that both places have belongs to neither of them.
+#[test]
+fn the_edges_of_a_jump_are_exact() {
+    let (a, b, c) = (sound(1, 1000), sound(2, 500), sound(4, 1000));
+    let pause = vec![SILENCE; 100];
+    let p = [&a[..], &pause, &b, &pause, &c].concat();
+    let jump = Jump {
+        kind: Kind::Skip,
+        secs: 12.0,
+        moved: 12.0,
+        between: 2.0,
+        output: 1100,
+        program: 1700,
+    };
+    assert_eq!(exact(&p, &[&a, &pause, &c]), [jump]);
+}
+
+/// Another sound, and then the program goes on 0.2 s too early: a pause and
+/// nothing else.
+#[test]
+fn a_small_shift_gives_no_jump_its_name() {
+    let (p, other) = (sound(1, 3000), sound(7, 100));
+    let pause = Jump {
+        kind: Kind::Pause,
+        secs: 2.0,
+        moved: -2.2,
+        between: 2.0,
+        output: 1100,
+        program: 990,
+    };
+    assert_eq!(exact(&p, &[&p[..1000], &other, &p[990..]]), [pause]);
+    assert_eq!(exact(&p, &[&p[..1000], &other[..10], &p[990..]]), []);
+}
+
+/// Sound that changes slowly is like itself a moment later: that is no other
+/// place.
+#[test]
+fn a_slow_sound_has_one_place() {
+    let slow: Vec<Print> = sound(1, 60).iter().flat_map(|x| vec![*x; 20]).collect();
+    let mut t = Tracker::default();
+    t.push(&slow[200..800], &history(&slow));
+    assert_eq!(t.place(), Some(200));
+}
+
+/// The same second eight times: the output can be at any of two places, 1 s
+/// apart.
+#[test]
+fn two_places_close_to_each_other_are_no_place() {
+    let beat = sound(3, 50).repeat(8);
+    let program = [sound(1, 500), beat.clone(), sound(2, 500)].concat();
+    let mut t = Tracker::default();
+    t.push(&beat[..350], &history(&program));
+    assert_eq!(t.place(), None);
+}
+
 /// Live on 19.12.2026, on music made of loops: the output was 5 s ahead of the
 /// program we had, and its last loop was taken for a repeat of an earlier one.
 #[test]
 fn an_output_ahead_of_the_program_is_not_looked_up() {
-    let p = [sound(1, 600), sound(2, 600), sound(1, 600)].concat();
+    let p = [sound(9, 200), sound(1, 600), sound(2, 600), sound(1, 600)].concat();
     let (mut h, mut t) = (History::new(KEEP), Tracker::default());
-    h.push(&p[..250]);
-    for at in (0..1500).step_by(RATE) {
+    h.push(&p[..450]);
+    for at in (200..1700).step_by(RATE) {
         h.push(&p[at + 250..at + 250 + RATE]);
         assert_eq!(t.push(&p[at..at + RATE], &h), [], "behind, {at}");
     }
     // The ingest stops, the output plays on.
-    assert_eq!(t.push(&p[1500..], &h), []);
-    let end = h.end() as usize;
-    for at in (0..500).step_by(RATE) {
-        assert_eq!(t.push(&p[600 + at..650 + at], &h), [], "ahead, {at}");
+    assert_eq!(t.push(&p[1700..], &h), []);
+    for at in (800..1300).step_by(RATE) {
+        assert_eq!(t.push(&p[at..at + RATE], &h), [], "ahead, {at}");
     }
-    assert_eq!((t.place(), end), (Some(0), 1750));
+    assert_eq!((t.place(), h.end()), (Some(200), 1950));
 }
 
 #[test]
