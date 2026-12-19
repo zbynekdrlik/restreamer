@@ -3103,9 +3103,17 @@ dependencies = [
 name = "rs-output-watch"
 version = "0.29.77"
 dependencies = [
+ "bytes",
+ "reqwest 0.12.28",
  "rustfft",
+ "serde",
+ "serde_json",
  "symphonia-codec-aac",
  "symphonia-core",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "wiremock",
 ]
 
 [[package]]

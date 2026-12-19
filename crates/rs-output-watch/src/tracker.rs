@@ -3,6 +3,8 @@
 //! An output window (4 s) is looked up in the program's history. While the
 //! output plays on, its place (`program slot - output slot`) stays the same.
 
+use serde::Serialize;
+
 use crate::history::{History, dot};
 use crate::print::{Print, RATE};
 
@@ -40,7 +42,8 @@ const SEARCH_EVERY: u64 = 3;
 /// The energy of a window of 4 s with at least some sound in it.
 const QUIET: f32 = WINDOW as f32 * 0.2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// A passage of the program is missing in the output.
     Skip,
@@ -112,6 +115,11 @@ impl Tracker {
     /// `program slot - output slot`, once known.
     pub fn place(&self) -> Option<i64> {
         self.place
+    }
+
+    /// How many prints of the output came so far.
+    pub fn end(&self) -> u64 {
+        self.output.end()
     }
 
     /// Seconds of output since a window last matched.

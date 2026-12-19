@@ -10,3 +10,13 @@ rust-version.workspace = true
 rustfft = "6.4"
 symphonia-codec-aac = "0.6.1"
 symphonia-core = "0.6.1"
+bytes.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
+wiremock = "0.6"
