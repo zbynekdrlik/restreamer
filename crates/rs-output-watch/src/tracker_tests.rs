@@ -224,14 +224,18 @@ fn a_slow_sound_has_one_place() {
     assert_eq!(t.place(), Some(200));
 }
 
-/// The same 1.5 s five times: 6 s of it can be at two places.
+/// The same 1.5 s again and again: 4 s of it can be at two places.
 #[test]
 fn two_places_close_to_each_other_are_no_place() {
-    let beat = sound(3, 75).repeat(5);
-    let program = [sound(1, 500), beat.clone(), sound(2, 500)].concat();
-    let mut t = Tracker::default();
-    t.push(&beat[..300], &history(&program));
-    assert_eq!(t.place(), None);
+    let beat = sound(3, 75).repeat(4);
+    let mut out = History::new(KEEP);
+    out.push(&beat[..WINDOW]);
+    let find = |beats: usize| {
+        let p = [&sound(1, 500)[..], &beat[..75 * beats], &sound(2, 500)].concat();
+        search(&out.window(0, WINDOW).unwrap(), 0, &history(&p))
+    };
+    assert_eq!(find(3), Some(500));
+    assert_eq!(find(4), None);
 }
 
 /// Live on 19.12.2026, on music made of loops: the output was 5 s ahead of the

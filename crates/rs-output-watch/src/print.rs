@@ -25,7 +25,7 @@ const HIGH_HZ: f32 = 4000.0;
 
 /// Power added to every band (samples are -1..1): codec noise in a silence
 /// must not look like onsets.
-const FLOOR: f32 = 1e-3;
+const FLOOR: f32 = 5e-4;
 
 /// Turns the mono samples of one stream into prints.
 pub struct Printer {
@@ -87,7 +87,7 @@ impl Printer {
                 .iter()
                 .map(|c| c.norm_sqr())
                 .sum();
-            (2.0 * p / self.window.len() as f32 + FLOOR).ln()
+            (p / self.window.len() as f32 + FLOOR).ln()
         });
         let levels = self.levels.get_or_insert([level; SLOTS]);
         levels.rotate_left(1);
