@@ -55,28 +55,34 @@ impl Printer {
 
     /// Takes the next `samples` and appends every finished print to `out`.
     pub fn push(&mut self, samples: &[f32], out: &mut Vec<Print>) {
-        self.samples.extend_from_slice(samples);
-        let len = self.window.len();
-        let mut done = 0;
-        for samples in self.samples.windows(len).step_by(self.hop) {
-            let mut b: Vec<Complex32> = samples
-                .iter()
-                .zip(&self.window)
-                .map(|(s, w)| Complex32::new(s * w, 0.0))
-                .collect();
-            self.fft.process(&mut b);
-            let level: Print = std::array::from_fn(|i| {
-                let p: f32 = b[self.edges[i]..self.edges[i + 1]]
-                    .iter()
-                    .map(|c| c.norm_sqr())
-                    .sum();
-                (p / self.hop as f32 + FLOOR).ln()
-            });
-            let last = self.last.replace(level).unwrap_or(level);
-            out.push(std::array::from_fn(|i| level[i] - last[i]));
-            done += self.hop;
+        for piece in samples.chunks(self.hop) {
+            self.samples.extend_from_slice(piece);
+            // One print at most: a piece is no longer than the hop.
+            if self.samples.len() >= self.window.len() {
+                out.push(self.print());
+                self.samples.drain(..self.hop);
+            }
         }
-        self.samples.drain(..done);
+    }
+
+    /// The print of the first window of `samples`.
+    fn print(&mut self) -> Print {
+        let mut b: Vec<Complex32> = self
+            .samples
+            .iter()
+            .zip(&self.window)
+            .map(|(s, w)| Complex32::new(s * w, 0.0))
+            .collect();
+        self.fft.process(&mut b);
+        let level: Print = std::array::from_fn(|i| {
+            let p: f32 = b[self.edges[i]..self.edges[i + 1]]
+                .iter()
+                .map(|c| c.norm_sqr())
+                .sum();
+            (p / self.hop as f32 + FLOOR).ln()
+        });
+        let last = self.last.replace(level).unwrap_or(level);
+        std::array::from_fn(|i| level[i] - last[i])
     }
 }
 
