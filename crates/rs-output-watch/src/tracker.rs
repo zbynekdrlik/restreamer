@@ -100,8 +100,7 @@ impl Default for Tracker {
 }
 
 impl Tracker {
-    /// Takes the next prints of the output. `program` must reach as far as the
-    /// output does (it does: YouTube runs behind us).
+    /// Takes the next prints of the output.
     pub fn push(&mut self, prints: &[Print], program: &History) -> Vec<Jump> {
         self.output.push(prints);
         let mut jumps = Vec::new();
@@ -142,6 +141,14 @@ impl Tracker {
                 .map(|(_, p)| p)
         };
         let end = at + WINDOW as u64;
+        if self
+            .place
+            .is_some_and(|p| end as i64 + p > program.end() as i64)
+        {
+            // Our program has not come this far (the ingest stopped): what is
+            // like it earlier may be another round of the same music.
+            return None;
+        }
         if let Some(p) = self.place.and_then(near) {
             self.place = Some(p);
             self.good_until = end;
@@ -230,7 +237,8 @@ impl Tracker {
 /// The one place in the whole history where `win` matches.
 fn search(win: &crate::history::Window<'_>, at: u64, program: &History) -> Option<i64> {
     let last = program.end().checked_sub(WINDOW as u64)?;
-    let scores: Vec<f32> = (program.start()..=last)
+    let first = program.start().max(last.saturating_sub(KEEP as u64));
+    let scores: Vec<f32> = (first..=last)
         .filter_map(|s| Some(win.score(&program.window(s as i64, WINDOW)?)))
         .collect();
     let best = (0..scores.len()).max_by(|a, b| scores[*a].total_cmp(&scores[*b]))?;
@@ -242,7 +250,7 @@ fn search(win: &crate::history::Window<'_>, at: u64, program: &History) -> Optio
         .map(|(_, s)| *s)
         .fold(0.0, f32::max);
     (scores[best] >= MATCH && scores[best] - runner_up >= MARGIN)
-        .then(|| (program.start() + best as u64) as i64 - at as i64)
+        .then(|| (first + best as u64) as i64 - at as i64)
 }
 
 #[cfg(test)]

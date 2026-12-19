@@ -129,7 +129,8 @@ runs on **`cargo check` too**, not just `cargo tauri build`. Consequences:
   strong guard: a broken wiring fails the build LOUD, never ships an installer silently missing the
   binary.
 - To `cargo check` src-tauri you must stage two placeholders first (`truncate -s 0
-  rs-delivery-linux; : > rs-delivery-linux.sha256`).
+  rs-delivery-linux; : > rs-delivery-linux.sha256`). On Linux also `yt-dlp`
+  (`src-tauri/tauri.linux.conf.json`): run `scripts/fetch-yt-dlp.sh`.
 - The one silent-failure point is DROPPING the `bundle.resources` declaration itself (Tauri then just
   won't bundle it, no error) — guarded by the `test-integrity` `jq` self-check in ci.yml.
 ## create_server retries transient errors + adopts-on-409 (#223)

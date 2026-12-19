@@ -16,17 +16,23 @@ watch compares the sound of the live output with the sound we ingested.
   the delivered event. Each `YT_RTMP` endpoint that is not `is_fast` gets one
   `rs_output_watch::watch::Watch`. A fast endpoint jumps to the live edge by design.
 - **Which broadcast.** The video id comes from the page the endpoint's control room
-  showed last (`control-room-tabs.json`, `https://studio.youtube.com/video/<id>/...`).
-  No room, or only the channel's dashboard: no verdict, with that reason. Told by hand:
-  `PUT /api/v1/output-watch/{endpoint_id}` `{"video":"<11 chars>"}` (until the next restart).
+  showed last (`control-room-tabs.json`,
+  `https://studio.youtube.com/video/<id>/livestreaming`). Another page of Studio keeps
+  the broadcast that is watched. None shown since the event began: no verdict, with that
+  reason. Told by hand: `PUT /api/v1/output-watch/{endpoint_id}` `{"video":"<11 chars>"}`
+  (until that event ends).
 - **Where the sound is.** `yt-dlp` (a pinned zipapp in the .deb,
   `scripts/fetch-yt-dlp.sh`, run with the box's `python3`, no JavaScript runtime
   needed) prints `live_status` and the address of the audio-only HLS playlist (format
   234, else 233). Only `is_live` is followed: an ended broadcast answers `was_live`
   with a VOD address. The address expires after about 6 h and carries the box's IP and a
   signature: never log it (`without_url`).
-- **Sequence numbers outlive the address**, so a jump over an address change is still
-  seen. A hole in the numbers starts the place search over and is never a jump.
+- **Sequence numbers outlive the address** and the playlist keeps an hour, so a jump
+  over an address change or an outage is still seen. Only a segment that a new address
+  refuses too, or a hole in the numbers, starts the place search over; that is never a jump.
+- **The playlist is 900 KB (10 KB with gzip)**, so `watch.rs` unzips it itself. reqwest's
+  `gzip` feature would switch it on for every client of the process, S3 included.
+- **No new segment for 30 s**: unknown, "YouTube gives out no new sound".
 - **The ingest side.** `InpointState::sound()` copies each audio tag to one listener.
   The ingest thread never waits: a full queue drops the tag and tells the listener how
   many it missed, so the clock of the prints stays right.
@@ -38,6 +44,9 @@ watch compares the sound of the live output with the sound we ingested.
 - **Where to look.** `GET /api/v1/output-watch` (per output: `unknown` with a reason,
   `behind_secs`, the last 100 jumps), audit rows `output_jump` (Warn, `endpoint` = alias),
   log lines `output watch: <alias>: YouTube left out 12.5 s of our program (#467)`.
+- **The output is never looked up ahead of the program.** When the ingest stops, the
+  output plays on; its next loop of the same music would look like a repeat of an earlier
+  one (found live on 19.12., comparing a music stream with itself).
 - **A silent or very even sound** (a still tone, a pause between songs) has no place in
   the program: the state turns to unknown after 30 s, never to a false jump.
 - **Tests** use `tests/fixtures/notes-30s-44100-mono.aac`, made-up chords where no

@@ -61,12 +61,17 @@ fn answer(out: &str) -> Result<Url, String> {
         .ok_or_else(|| "yt-dlp: no address".into())
 }
 
-/// The broadcast a Studio control room page shows.
+/// The broadcast a Studio control room page shows; `None` on every other page
+/// of Studio (an old video is opened at `/edit`).
 pub fn video_of_room(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://studio.youtube.com/video/")?;
-    let id = rest.split(['/', '?', '#']).next()?;
+    let (id, page) = rest.split_once('/')?;
+    (is_video_id(id) && page.starts_with("livestreaming")).then_some(id)
+}
+
+pub fn is_video_id(id: &str) -> bool {
     let valid = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    (id.len() == 11 && id.chars().all(valid)).then_some(id)
+    id.len() == 11 && id.chars().all(valid)
 }
 
 #[cfg(test)]

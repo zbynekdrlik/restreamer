@@ -21,7 +21,7 @@ async fn feed(finder: YtDlp, video: String, program: Program) -> Result<(), Stri
     let (mut next, mut header) = (None, false);
     loop {
         let at = finder.find(&video).await?;
-        for _ in 0..60 {
+        for _ in 0..600 {
             let text = get(at.clone()).await.map_err(err)?;
             let list = hls::parse(&String::from_utf8_lossy(&text), &at).ok_or("no playlist")?;
             let edge = list.segments[list.segments.len().saturating_sub(5)..].first();
@@ -41,7 +41,7 @@ async fn feed(finder: YtDlp, video: String, program: Program) -> Result<(), Stri
                 }
                 next = Some(s.seq + 1);
             }
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 }

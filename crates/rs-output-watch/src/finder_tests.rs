@@ -21,9 +21,11 @@ fn the_answer_is_a_status_and_an_address() {
 fn the_broadcast_is_in_the_address_of_its_control_room() {
     let of = video_of_room;
     let id = Some("DXfirv_vT-E");
-    let room = "https://studio.youtube.com/video/DXfirv_vT-E";
-    assert_eq!(of(room), id);
-    assert_eq!(of(&format!("{room}/livestreaming?c=UCv-prX")), id);
+    let video = "https://studio.youtube.com/video/DXfirv_vT-E";
+    assert_eq!(of(&format!("{video}/livestreaming")), id);
+    assert_eq!(of(&format!("{video}/livestreaming?c=UCv-prX")), id);
+    assert_eq!(of(video), None);
+    assert_eq!(of(&format!("{video}/edit")), None, "an old video");
     for no in [
         "https://studio.youtube.com/channel/UCQ1jTDLx8dCk7NTPqVOISbw/livestreaming/dashboard",
         "https://studio.youtube.com/video/short/livestreaming",

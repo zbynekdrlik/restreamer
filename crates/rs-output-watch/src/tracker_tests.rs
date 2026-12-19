@@ -50,7 +50,7 @@ fn close(a: u64, b: u64) {
 #[test]
 fn an_output_that_plays_on_never_jumps() {
     let p = sound(1, 4000);
-    let (j, t) = jumps(&p, &[&p[1000..3000]]);
+    let (j, t) = jumps(&p, &[&p[1000..]]);
     assert_eq!(j, []);
     assert_eq!(t.place(), Some(1000));
     assert_eq!(t.unmatched_secs(), 0.0);
@@ -162,6 +162,26 @@ fn a_short_echo_of_another_place_is_no_jump() {
     let (j, t) = jumps(&p, &[&p[500..2000], &p[3000..3150], &p[2150..3500]]);
     assert_eq!(j, []);
     assert_eq!(t.place(), Some(500));
+}
+
+/// Live on 19.12.2026, on music made of loops: the output was 5 s ahead of the
+/// program we had, and its last loop was taken for a repeat of an earlier one.
+#[test]
+fn an_output_ahead_of_the_program_is_not_looked_up() {
+    let p = [sound(1, 600), sound(2, 600), sound(1, 600)].concat();
+    let (mut h, mut t) = (History::new(KEEP), Tracker::default());
+    h.push(&p[..250]);
+    for at in (0..1500).step_by(RATE) {
+        h.push(&p[at + 250..at + 250 + RATE]);
+        assert_eq!(t.push(&p[at..at + RATE], &h), [], "behind, {at}");
+    }
+    // The ingest stops, the output plays on.
+    assert_eq!(t.push(&p[1500..], &h), []);
+    let end = h.end() as usize;
+    for at in (0..500).step_by(RATE) {
+        assert_eq!(t.push(&p[600 + at..650 + at], &h), [], "ahead, {at}");
+    }
+    assert_eq!((t.place(), end), (Some(0), 1750));
 }
 
 #[test]

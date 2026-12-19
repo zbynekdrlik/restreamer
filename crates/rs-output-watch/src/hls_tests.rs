@@ -22,12 +22,26 @@ https://rr4---sn.example.com/videoplayback/sq/1709163/file/seg.ts
 #[test]
 fn the_segments_are_numbered() {
     let p = parse(LIVE, &base()).unwrap();
-    let got: Vec<_> = p.segments.iter().map(|s| (s.seq, s.url.path())).collect();
+    let got: Vec<_> = p
+        .segments
+        .iter()
+        .map(|s| (s.seq, s.url.path(), s.end_ms))
+        .collect();
+    // 08:35:45.017 UTC, and 5 s for each segment.
+    let start = 1_797_669_345_017;
     assert_eq!(
         got,
         [
-            (1_709_162, "/videoplayback/sq/1709162/file/seg.ts"),
-            (1_709_163, "/videoplayback/sq/1709163/file/seg.ts"),
+            (
+                1_709_162,
+                "/videoplayback/sq/1709162/file/seg.ts",
+                Some(start + 5000)
+            ),
+            (
+                1_709_163,
+                "/videoplayback/sq/1709163/file/seg.ts",
+                Some(start + 10_000)
+            ),
         ]
     );
     assert!(!p.ended);
@@ -39,6 +53,7 @@ fn an_address_can_be_relative_and_the_end_is_marked() {
         "#EXTM3U\r\n#EXT-X-MEDIA-SEQUENCE:7\r\n#EXTINF:5,\r\na.aac\r\n\r\n#EXT-X-ENDLIST\r\n";
     let p = parse(text, &base()).unwrap();
     assert_eq!(p.segments[0].url.as_str(), "https://example.com/live/a.aac");
+    assert_eq!(p.segments[0].end_ms, None, "no clock");
     assert!(p.ended);
 }
 
@@ -55,6 +70,7 @@ fn anything_else_is_no_playlist() {
         "<html>Sorry</html>",
         "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nhttps://example.com/v.m3u8\n",
         "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:x\n",
+        "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:x,\na.ts\n",
         "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\nhttp://[broken\n",
     ] {
         assert_eq!(parse(text, &base()), None, "{text:?}");

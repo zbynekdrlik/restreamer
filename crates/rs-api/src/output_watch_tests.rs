@@ -59,20 +59,17 @@ async fn the_normal_youtube_outputs_of_the_delivered_event_are_wanted() {
         Ok(StatusCode::NO_CONTENT)
     );
     let w = |i: usize, alias: &str, video: Option<&str>| Wanted {
+        event_id: event,
         endpoint_id: ids[i],
         alias: alias.into(),
         video: video.map(String::from),
     };
     let both = vec![w(0, "YT", Some(VIDEO)), w(3, "YT new", None)];
-    assert_eq!(wanted(&b.state).await.unwrap(), (Some(event), both));
+    assert_eq!(wanted(&b.state).await.unwrap(), both);
     db::update_streaming_event_flags(&b.state.pool, event, true, false)
         .await
         .unwrap();
-    assert_eq!(
-        wanted(&b.state).await.unwrap(),
-        (None, vec![]),
-        "only received"
-    );
+    assert_eq!(wanted(&b.state).await.unwrap(), [], "only received");
 }
 
 #[tokio::test]
@@ -126,6 +123,7 @@ async fn a_watch_goes_on_until_its_output_changes() {
     let hub = OutputWatch::default();
     let started = Mutex::new(Vec::new());
     let w = |id: i64, video: Option<&str>| Wanted {
+        event_id: 1,
         endpoint_id: id,
         alias: format!("YT {id}"),
         video: video.map(String::from),
@@ -157,6 +155,28 @@ async fn a_watch_goes_on_until_its_output_changes() {
     })
     .await
     .expect("the watch of the old broadcast still runs");
+
+    // The operator looks at the channel's list of videos.
+    set(vec![w(1, None), w(2, Some("c"))]);
+    assert_eq!(lock(&started).len(), 3);
+
+    // The next event on the same endpoints.
+    let told = |id, video: &str| lock(&hub.told).insert(id, video.into());
+    told(1, "b");
+    told(3, "d");
+    let next = Wanted {
+        event_id: 2,
+        ..w(1, None)
+    };
+    set(vec![next]);
+    assert_eq!(lock(&started).len(), 3);
+    assert_eq!(
+        hub.views()[0].status.unknown.as_deref(),
+        Some(NO_BROADCAST),
+        "not the broadcast of the event before"
+    );
+    assert_eq!(hub.video(1, None), None);
+    assert_eq!(hub.video(3, None).as_deref(), Some("d"), "not watched yet");
     set(vec![]);
     assert!(hub.views().is_empty());
 }
@@ -235,6 +255,7 @@ async fn a_passage_youtube_left_out_reaches_the_audit_log() {
     let timing = Timing {
         poll: Duration::from_millis(20),
         retry: Duration::from_millis(20),
+        still: Duration::from_secs(3600),
     };
     let tick = Duration::from_millis(50);
     // The ingest comes first, as it does live.

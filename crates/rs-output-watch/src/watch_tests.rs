@@ -2,13 +2,24 @@
 
 use super::*;
 use crate::aac::Format;
+use flate2::{Compression, write::GzEncoder};
+use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
-use wiremock::matchers::{method, path, path_regex};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 /// 30 s of made-up notes: no second sounds like another.
 const NOTES: &[u8] = include_bytes!("../tests/fixtures/notes-30s-44100-mono.aac");
 const FRAMES_PER_SEC: f32 = 44_100.0 / 1024.0;
+
+/// When YouTube got the output's first sound, in Unix-epoch seconds.
+const CLOCK: i64 = 1_797_000_000;
+
+const TIMING: Timing = Timing {
+    poll: Duration::from_millis(10),
+    retry: Duration::from_millis(10),
+    still: Duration::from_secs(3600),
+};
 
 /// The AAC frames of the notes, each with its ADTS header.
 fn frames() -> Vec<&'static [u8]> {
@@ -40,6 +51,8 @@ fn program() -> Program {
 
 /// Serves the playlist: one more segment at every look, from `first` on.
 struct Live {
+    /// When YouTube got the first segment, in Unix-epoch seconds.
+    clock: Option<i64>,
     first: u64,
     looks: AtomicU32,
     count: u32,
@@ -47,17 +60,29 @@ struct Live {
 }
 
 impl Respond for Live {
-    fn respond(&self, _: &Request) -> ResponseTemplate {
+    fn respond(&self, asked: &Request) -> ResponseTemplate {
         let n = (3 + self.looks.fetch_add(1, Ordering::Relaxed)).min(self.count);
         let first = self.first;
         let mut t = format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{first}\n");
+        if let Some(c) = self
+            .clock
+            .and_then(|c| chrono::DateTime::from_timestamp(c, 0))
+        {
+            t += &format!("#EXT-X-PROGRAM-DATE-TIME:{}\n", c.to_rfc3339());
+        }
         for i in 0..u64::from(n) {
             t += &format!("#EXTINF:2.0,\n/seg/{}\n", first + i);
         }
         if self.ends && n == self.count {
             t += "#EXT-X-ENDLIST\n";
         }
-        ResponseTemplate::new(200).set_body_string(t)
+        // As YouTube does when it is asked to.
+        assert_eq!(asked.headers["accept-encoding"], "gzip");
+        let mut zip = GzEncoder::new(Vec::new(), Compression::fast());
+        zip.write_all(t.as_bytes()).unwrap();
+        ResponseTemplate::new(200)
+            .insert_header("content-encoding", "gzip")
+            .set_body_bytes(zip.finish().unwrap())
     }
 }
 
@@ -65,6 +90,7 @@ impl Respond for Live {
 async fn youtube(first: u64, segments: &[Vec<u8>], ends: bool) -> MockServer {
     let server = MockServer::start().await;
     let live = Live {
+        clock: Some(CLOCK),
         first,
         looks: AtomicU32::new(0),
         count: segments.len() as u32,
@@ -106,14 +132,19 @@ impl Drop for Run {
 }
 
 fn watch(server: MockServer, program: Program) -> Run {
+    watch_with(TIMING, "", server, program)
+}
+
+/// `before` is Python that yt-dlp runs first; `runs` is how often it ran.
+fn watch_with(timing: Timing, before: &str, server: MockServer, program: Program) -> Run {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("yt-dlp");
     let url = format!("{}/live.m3u8", server.uri());
-    std::fs::write(&file, format!("print('is_live\\n{url}')")).unwrap();
-    let timing = Timing {
-        poll: Duration::from_millis(10),
-        retry: Duration::from_millis(10),
-    };
+    let script = format!(
+        "log = open(__file__ + '.runs', 'a+')\nlog.write('x')\nlog.seek(0)\n\
+         runs = len(log.read())\n{before}\nprint('is_live\\n{url}')"
+    );
+    std::fs::write(&file, script).unwrap();
     let w = Watch::new(timing, YtDlp { file }, program, "DXfirv_vT-E");
     let (status, reports) = (w.status(), Arc::<Mutex<Vec<Report>>>::default());
     let heard = Arc::clone(&reports);
@@ -143,7 +174,6 @@ impl Run {
 #[tokio::test]
 async fn a_passage_youtube_left_out_is_reported() {
     let out = output(&[secs(2.0, 13.0), secs(17.0, 29.0)]);
-    let before = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let run = watch(youtube(700, &out, false).await, program());
     let s = run.until("a jump", |s| !s.jumps.is_empty()).await;
     assert_eq!(s.video, "DXfirv_vT-E");
@@ -152,9 +182,9 @@ async fn a_passage_youtube_left_out_is_reported() {
     assert_eq!(j.kind, Kind::Skip);
     assert!((j.secs - 4.0).abs() < 0.1, "{j:?}");
     assert!(j.between_secs < 0.2, "{j:?}");
-    // Found a few seconds of sound after it happened.
-    let late = before.as_millis() as i64 - j.at_ms;
-    assert!((-25_000..15_000).contains(&late), "{late}");
+    // 11 s after the output began, by YouTube's clock.
+    let at = j.at_ms - CLOCK * 1000;
+    assert!((10_800..11_200).contains(&at), "{at}");
     // At the end of the output: the program is 1 s further.
     let s = run
         .until("at the end", |s| s.behind_secs.is_some_and(|b| b < 2.0))
@@ -207,6 +237,7 @@ async fn a_segment_that_never_comes_is_no_jump() {
             .await;
     }
     let live = Live {
+        clock: None,
         first: 0,
         looks: AtomicU32::new(0),
         count: out.len() as u32,
@@ -227,22 +258,40 @@ async fn a_segment_that_never_comes_is_no_jump() {
     assert_eq!(*run.reports.lock().unwrap(), []);
 }
 
-/// The address expires after some hours. The segments keep their numbers, so
-/// a jump over that moment is still seen.
+/// The address expires after some hours, and an outage makes the next yt-dlp
+/// fail too. The segments keep their numbers, so a jump over that time is
+/// still seen.
 #[tokio::test]
 async fn a_new_address_goes_on_where_the_old_one_ended() {
     let out = output(&[secs(2.0, 14.0), secs(18.0, 29.0)]);
     let server = youtube(0, &out, false).await;
-    Mock::given(path_regex("/live.m3u8"))
+    // The last segment before the jump.
+    Mock::given(path("/seg/5"))
         .respond_with(ResponseTemplate::new(403))
         .with_priority(1)
         .up_to_n_times(3)
         .mount(&server)
         .await;
-    // The first address dies at once; later ones every few looks.
-    let run = watch(server, program());
+    let outage = "if runs == 2: raise SystemExit('ERROR: no network')";
+    let run = watch_with(TIMING, outage, server, program());
     let s = run.until("a jump", |s| !s.jumps.is_empty()).await;
     assert!((s.jumps[0].secs - 4.0).abs() < 0.1, "{s:?}");
+}
+
+/// The ingest of YouTube got nothing more: the playlist is there and does not
+/// grow.
+#[tokio::test]
+async fn an_output_that_stands_still_is_no_verdict() {
+    let out = output(&[secs(1.0, 12.0)]);
+    let timing = Timing {
+        still: Duration::from_millis(50),
+        ..TIMING
+    };
+    let run = watch_with(timing, "", youtube(0, &out, false).await, program());
+    run.until("heard", |s| s.unknown.is_none()).await;
+    let still = Some("YouTube gives out no new sound".to_string());
+    let s = run.until("still", |s| s.unknown == still).await;
+    assert_eq!((s.behind_secs, s.jumps.len()), (None, 0));
 }
 
 #[tokio::test]
@@ -250,12 +299,8 @@ async fn no_address_is_told_and_asked_for_again() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("yt-dlp");
     std::fs::write(&file, "raise SystemExit('ERROR: Private video')").unwrap();
-    let timing = Timing {
-        poll: Duration::from_millis(10),
-        retry: Duration::from_millis(10),
-    };
     let finder = YtDlp { file: file.clone() };
-    let w = Watch::new(timing, finder, program(), "DXfirv_vT-E");
+    let w = Watch::new(TIMING, finder, program(), "DXfirv_vT-E");
     let status = w.status();
     assert_eq!(
         lock(&status).unknown.as_deref(),
@@ -284,5 +329,6 @@ async fn no_address_is_told_and_asked_for_again() {
 fn the_defaults_fit_youtubes_playlist() {
     let t = Timing::default();
     assert_eq!((t.poll.as_secs(), t.retry.as_secs()), (10, 60));
+    assert_eq!(t.still.as_secs(), 30);
     assert_eq!(Format::from_asc(&[0x12, 0x08]).unwrap().channels, 1);
 }
