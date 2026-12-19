@@ -59,6 +59,7 @@ let oauthSuggestByEndpoint = {}; // #199: { endpointId: {oauth_id, owners, probe
 //   - "last-endpoint"   — delivering_activated=true, 1 endpoint configured
 //   - "rtmp-gate-tick"  — rtmp_stable_secs ticks from 0 upward on each /status poll
 //   - "outage-rescue"   — 1 endpoint lifecycle="rescue" (survivable outage, calm blue UX)
+//   - "outage-silent"   — the same outage on an endpoint that sends nothing instead of the clip (#455)
 //   - "outage-attention" — 1 endpoint lifecycle="attention" (auth-reject, red, no calm banner)
 //   - "source-ended"    — 1 endpoint lifecycle="ended" (#408: OBS stopped on purpose, grey, no banner)
 //   - "fast-endpoint"   — a fast YT endpoint with skips + a lagging backup, and a clean normal one (#437)
@@ -1047,6 +1048,15 @@ function buildOutageDelivery(which) {
       rescue_eta_secs: 45,
       lifecycle: "rescue",
     };
+  } else if (which === "outage-silent") {
+    // #455: the same survivable outage, but YouTube gets nothing.
+    endpoint = {
+      ...base,
+      alive: true,
+      delivery_mode: "silent",
+      rescue_eta_secs: 120,
+      lifecycle: "rescue",
+    };
   } else {
     // Auth-reject: endpoint is dead and needs operator attention (red).
     endpoint = {
@@ -1495,6 +1505,7 @@ app.post("/api/v1/_test/scenario", (req, res) => {
     };
   } else if (
     scenario === "outage-rescue" ||
+    scenario === "outage-silent" ||
     scenario === "outage-attention" ||
     scenario === "source-ended"
   ) {
@@ -1502,6 +1513,7 @@ app.post("/api/v1/_test/scenario", (req, res) => {
     // delivering so the dashboard renders the endpoint tree. The endpoint's
     // `lifecycle` field drives the calm/blue vs. red semaphore:
     //   - outage-rescue:    lifecycle="rescue" -> blue node + calm banner.
+    //   - outage-silent:    the same, with delivery_mode="silent" (#455).
     //   - outage-attention: lifecycle="attention" -> red node, NO calm banner.
     events = events.map((e) =>
       e.id === 1
@@ -1841,6 +1853,7 @@ wss.on("connection", (ws) => {
   let deliveryData;
   if (
     scenario === "outage-rescue" ||
+    scenario === "outage-silent" ||
     scenario === "outage-attention" ||
     scenario === "source-ended"
   ) {
@@ -1933,6 +1946,7 @@ wss.on("connection", (ws) => {
     "zero-endpoints",
     "last-endpoint",
     "outage-rescue",
+    "outage-silent",
     "outage-attention",
     "source-ended",
     "fb-health",

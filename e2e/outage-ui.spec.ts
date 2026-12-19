@@ -29,42 +29,50 @@ const ALLOWED_CONSOLE = [
 // `page.route` that fulfilled only cached-status would be clobbered ~200ms
 // later by the mock's WS broadcast resetting lifecycle to the default "live".
 
-test("survivable outage shows calm blue banner, not red wall, clean console", async ({
-  page,
-  request,
-}) => {
-  const consoleMessages: string[] = [];
-  page.on("console", (msg) => {
-    if (msg.type() === "error" || msg.type() === "warning") {
-      consoleMessages.push(`[${msg.type()}] ${msg.text()}`);
-    }
+// #455: an outage with the rescue clip and one that sends nothing (YouTube) are
+// the same calm state; only the badge tells the operator what viewers get.
+for (const { scenario, badge } of [
+  { scenario: "outage-rescue", badge: "RESCUE ~45s" },
+  { scenario: "outage-silent", badge: "VÝPADOK, NEPOSIELA SA NIČ ~2m 0s" },
+]) {
+  test(`survivable outage (${scenario}) shows calm blue banner, not red wall, clean console`, async ({
+    page,
+    request,
+  }) => {
+    const consoleMessages: string[] = [];
+    page.on("console", (msg) => {
+      if (msg.type() === "error" || msg.type() === "warning") {
+        consoleMessages.push(`[${msg.type()}] ${msg.text()}`);
+      }
+    });
+
+    await page.addInitScript(tauriMockScript);
+    await request.post("http://127.0.0.1:8910/api/v1/__reset");
+    // Seed BEFORE navigating so cached-status + the WS connect payload both
+    // describe one endpoint in the survivable "rescue" lifecycle.
+    await request.post("http://127.0.0.1:8910/api/v1/_test/scenario", {
+      data: { scenario },
+    });
+
+    await page.goto("/");
+
+    // Calm, single blue banner — survivable outage, recovering automatically.
+    const banner = page.locator(".banner--recovering");
+    await expect(banner).toBeVisible({ timeout: 10000 });
+    await expect(banner).toContainText("No action needed");
+
+    // The endpoint node is blue (recovering), and NOTHING is red (attention).
+    await expect(page.locator(".endpoint-node.recovering")).toBeVisible();
+    await expect(page.locator(".endpoint-node.attention")).toHaveCount(0);
+    await expect(page.locator(".endpoint-mode-rescue")).toHaveText(badge);
+
+    // Zero browser console errors / warnings (subresource integrity exempted).
+    const real = consoleMessages.filter(
+      (m) => !ALLOWED_CONSOLE.some((r) => r.test(m)),
+    );
+    expect(real).toEqual([]);
   });
-
-  await page.addInitScript(tauriMockScript);
-  await request.post("http://127.0.0.1:8910/api/v1/__reset");
-  // Seed BEFORE navigating so cached-status + the WS connect payload both
-  // describe one endpoint in the survivable "rescue" lifecycle.
-  await request.post("http://127.0.0.1:8910/api/v1/_test/scenario", {
-    data: { scenario: "outage-rescue" },
-  });
-
-  await page.goto("/");
-
-  // Calm, single blue banner — survivable outage, recovering automatically.
-  const banner = page.locator(".banner--recovering");
-  await expect(banner).toBeVisible({ timeout: 10000 });
-  await expect(banner).toContainText("No action needed");
-
-  // The endpoint node is blue (recovering), and NOTHING is red (attention).
-  await expect(page.locator(".endpoint-node.recovering")).toBeVisible();
-  await expect(page.locator(".endpoint-node.attention")).toHaveCount(0);
-
-  // Zero browser console errors / warnings (subresource integrity exempted).
-  const real = consoleMessages.filter(
-    (m) => !ALLOWED_CONSOLE.some((r) => r.test(m)),
-  );
-  expect(real).toEqual([]);
-});
+}
 
 test("auth-reject endpoint is red and suppresses the calm banner", async ({
   page,
