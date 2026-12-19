@@ -8,8 +8,10 @@ use std::time::Duration;
 use reqwest::Url;
 use tokio::process::Command;
 
-/// The sound-only HLS renditions: 128 kbit/s AAC-LC, or 48 kbit/s HE-AAC.
-const FORMATS: &str = "234/233";
+/// The sound-only HLS renditions: 128 kbit/s AAC-LC, or 48 kbit/s HE-AAC. Any
+/// other one only so that yt-dlp still says the status: a broadcast that has
+/// just ended has no HLS.
+const FORMATS: &str = "234/233/b*[protocol!*=m3u8]";
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -58,7 +60,8 @@ fn answer(out: &str) -> Result<Url, String> {
     lines
         .next()
         .and_then(|u| Url::parse(u).ok())
-        .ok_or_else(|| "yt-dlp: no address".into())
+        .filter(|u| u.path().ends_with(".m3u8"))
+        .ok_or_else(|| "yt-dlp: no sound playlist".into())
 }
 
 /// The broadcast a Studio control room page shows; `None` on every other page

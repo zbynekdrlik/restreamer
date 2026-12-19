@@ -6,8 +6,16 @@ fn the_answer_is_a_status_and_an_address() {
     assert_eq!(ok.as_str(), "https://example.com/a.m3u8");
     for (out, why) in [
         ("", "yt-dlp: no answer"),
-        ("is_live\n", "yt-dlp: no address"),
-        ("is_live\nNA\n", "yt-dlp: no address"),
+        ("is_live\n", "yt-dlp: no sound playlist"),
+        ("is_live\nNA\n", "yt-dlp: no sound playlist"),
+        (
+            "is_live\nhttps://example.com/videoplayback?id=1.m3u8\n",
+            "yt-dlp: no sound playlist",
+        ),
+        (
+            "post_live\nhttps://example.com/videoplayback?id=1\n",
+            "the broadcast is not live (post_live)",
+        ),
         (
             "was_live\nhttps://example.com/a.m3u8\n",
             "the broadcast is not live (was_live)",
@@ -53,7 +61,7 @@ mod run {
     async fn asks_for_the_sound_of_the_broadcast() {
         let code = "import sys\n\
             assert sys.argv[-1] == 'https://www.youtube.com/watch?v=DXfirv_vT-E'\n\
-            assert sys.argv[sys.argv.index('-f') + 1] == '234/233'\n\
+            assert sys.argv[sys.argv.index('-f') + 1].startswith('234/233/')\n\
             print('is_live\\nhttps://example.com/a.m3u8')";
         let url = find(code).await.unwrap();
         assert_eq!(url.as_str(), "https://example.com/a.m3u8");
