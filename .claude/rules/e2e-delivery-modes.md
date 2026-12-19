@@ -9,7 +9,12 @@ paths:
 # VPS `delivery_mode` in CI gates
 
 Each endpoint's `delivery_mode` comes from the VPS: `warmup`, `normal`, `refilling`,
-`rescue`, `recovering`, `ended`.
+`rescue`, `silent`, `recovering`, `ended`.
+
+- **`silent` is `rescue` without the clip** (#455): an outage longer than the buffer on
+  a YouTube endpoint. Same state machine, same audit rows (`rescue_activated` carries
+  `clip: false`), but nothing is sent, so `last_push_ok_age_ms` GROWS. A gate that
+  lists `rescue` must decide about `silent` too.
 
 - **`ended` is a deliberate OBS stop, not an outage** (#408). The endpoint played its
   buffer out to the end the host announced, then stopped sending. Every E2E job's
@@ -32,7 +37,7 @@ Each endpoint's `delivery_mode` comes from the VPS: `warmup`, `normal`, `refilli
 - **The CI gates still accept `normal` OR `refilling`** for "warmup is over" /
   "it is live", so an older VPS binary passes too. Waiting for `normal` alone
   raced the old refill (run 37692367442, fixed in 057eb35d).
-- Only `warmup` (not started yet) and `rescue`/`recovering` (an outage) are
+- Only `warmup` (not started yet) and `rescue`/`silent`/`recovering` (an outage) are
   "not delivering the live stream".
 - To read what the VPS did, use the host's mirrored audit rows:
   `GET /api/v1/audit?limit=N` on stream.lan, actions `disk_cache_prefill_*`,

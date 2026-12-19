@@ -162,7 +162,8 @@ pub struct EndpointDeliveryStatus {
     /// field's introduction.
     #[serde(default)]
     pub restart_history: Vec<EndpointRestartRecord>,
-    /// Current delivery mode: "normal", "warmup", "rescue", or "recovering".
+    /// Current delivery mode: "normal", "warmup", "rescue",
+    /// "silent" (an outage that sends nothing, #455), or "recovering".
     /// None when the rs-delivery binary on the VPS is older than the
     /// rescue-mode feature.
     #[serde(default)]

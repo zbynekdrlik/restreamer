@@ -63,7 +63,7 @@ pub(crate) fn fault_injection_enabled(event_name: &str, ci_event_name: &str) -> 
 /// `/api/endpoints/add`): `build_endpoint_init_entry` plus
 /// `youtube_backup_ingest` (the `delivery.youtube_backup_ingest` switch;
 /// the VPS applies it to YouTube endpoints only, the others have no backup
-/// ingest) and `fault_injection` (#469).
+/// ingest), `fault_injection` (#469) and `outage_clip` (#455).
 pub(crate) fn build_vps_endpoint_entry(
     ep: &EndpointConfig,
     chunk_format: &str,
@@ -73,6 +73,7 @@ pub(crate) fn build_vps_endpoint_entry(
     let mut entry = build_endpoint_init_entry(ep, chunk_format, start_chunk_id);
     entry["youtube_backup_ingest"] = serde_json::json!(switches.youtube_backup_ingest);
     entry["fault_injection"] = serde_json::json!(switches.fault_injection);
+    entry["outage_clip"] = serde_json::json!(!crate::outage_clip::is_silent(ep));
     entry
 }
 
@@ -474,6 +475,22 @@ mod tests {
             assert_eq!(v["pusher"], "rust", "the init entry is kept whole");
             assert_eq!(v["start_chunk_id"], 42);
             assert_eq!(v["alias"], "e2e rtmp");
+        }
+    }
+
+    /// #455: an outage sends nothing to YouTube; Facebook and the others keep
+    /// the rescue clip.
+    #[test]
+    fn vps_endpoint_entry_keeps_the_outage_clip_off_youtube() {
+        let switches = VpsEndpointSwitches {
+            youtube_backup_ingest: false,
+            fault_injection: false,
+        };
+        let mut ep = make_endpoint("any", PusherKind::Rust);
+        for (service, clip) in [("YT_RTMP", false), ("FB", true), ("CUSTOM_RTMP", true)] {
+            ep.service_type = service.to_string();
+            let v = build_vps_endpoint_entry(&ep, "flv", 42, switches);
+            assert_eq!(v["outage_clip"], clip, "{service}");
         }
     }
 

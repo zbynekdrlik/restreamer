@@ -2,6 +2,7 @@
 use crate::{Result, YouTubeError};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// Default YouTube Data API base URL. Overridable via the
 /// `YOUTUBE_API_BASE` environment variable for tests (wiremock).
@@ -118,7 +119,7 @@ pub struct BroadcastStatus {
 /// `nextPageToken` up to `MAX_PAGES` / `MAX_ITEMS`; emits a `warn!` if
 /// the cap kicks in. Issue #200.
 pub async fn list_live_streams(access_token: &str) -> Result<Vec<LiveStream>> {
-    paginate(access_token, "liveStreams", "id,snippet,status,cdn").await
+    paginate(access_token, "liveStreams", "id,snippet,status,cdn", MINE).await
 }
 
 /// Check if any live stream is actively receiving data.
@@ -130,16 +131,21 @@ pub async fn is_stream_receiving(access_token: &str) -> Result<bool> {
 /// List all live broadcasts (mine=true, all types, all states). Follows
 /// `nextPageToken` up to `MAX_PAGES` / `MAX_ITEMS`. Issue #200.
 pub async fn list_live_broadcasts(access_token: &str) -> Result<Vec<LiveBroadcast>> {
-    paginate(access_token, "liveBroadcasts", "id,snippet,status").await
+    paginate(access_token, "liveBroadcasts", "id,snippet,status", MINE).await
 }
 
-/// Shared pagination loop for `liveStreams` and `liveBroadcasts`. Sends
-/// `maxResults=50` plus `pageToken=<prev>` and accumulates `items`
+/// Everything the grant's channel owns. The API takes exactly one filter:
+/// this, or `broadcastStatus`.
+const MINE: &[(&str, &str)] = &[("mine", "true")];
+
+/// Shared pagination loop for `liveStreams` and `liveBroadcasts`. Sends the
+/// `filter`, `maxResults=50` plus `pageToken=<prev>` and accumulates `items`
 /// until the response omits `nextPageToken` or the hard cap fires.
 async fn paginate<T: for<'de> Deserialize<'de>>(
     access_token: &str,
     endpoint: &str,
     part: &str,
+    filter: &[(&str, &str)],
 ) -> Result<Vec<T>> {
     let client = Client::new();
     let url = format!("{}/{endpoint}", youtube_api_base());
@@ -147,11 +153,9 @@ async fn paginate<T: for<'de> Deserialize<'de>>(
     let mut page_token: Option<String> = None;
 
     for page_idx in 0..MAX_PAGES {
-        let mut params: Vec<(&str, String)> = vec![
-            ("part", part.to_string()),
-            ("mine", "true".to_string()),
-            ("maxResults", "50".to_string()),
-        ];
+        let mut params: Vec<(&str, String)> =
+            vec![("part", part.to_string()), ("maxResults", "50".to_string())];
+        params.extend(filter.iter().map(|&(k, v)| (k, v.to_string())));
         if let Some(t) = &page_token {
             params.push(("pageToken", t.clone()));
         }
@@ -226,6 +230,53 @@ pub async fn list_streams_for_label(
     pool: &sqlx::SqlitePool,
     label: &str,
 ) -> crate::Result<Vec<LiveStream>> {
+    list_live_streams(&access_token_for_label(pool, label).await?).await
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveNow {
+    #[serde(rename = "contentDetails")]
+    content_details: ContentDetails,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContentDetails {
+    bound_stream_id: Option<String>,
+    enable_auto_stop: Option<bool>,
+}
+
+/// #455: of every broadcast of the grant `label` that is live now, the
+/// stream key it takes and whether YouTube ends it by itself when the signal
+/// stops (`enableAutoStop`). Two API units, one while nothing is live.
+pub async fn live_auto_stop(
+    pool: &sqlx::SqlitePool,
+    label: &str,
+) -> crate::Result<HashMap<String, bool>> {
+    let token = access_token_for_label(pool, label).await?;
+    let filter = &[("broadcastStatus", "active"), ("broadcastType", "all")];
+    let live: Vec<LiveNow> =
+        paginate(&token, "liveBroadcasts", "id,contentDetails", filter).await?;
+    if live.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let keys: HashMap<String, String> = list_live_streams(&token)
+        .await?
+        .into_iter()
+        .filter_map(|s| Some((s.id, s.cdn?.ingestion_info?.stream_name?)))
+        .collect();
+    Ok(live
+        .into_iter()
+        .filter_map(|b| {
+            let d = b.content_details;
+            let key = keys.get(&d.bound_stream_id?)?;
+            Some((key.clone(), d.enable_auto_stop?))
+        })
+        .collect())
+}
+
+/// The access token of the grant `label`, refreshed first when it expired.
+async fn access_token_for_label(pool: &sqlx::SqlitePool, label: &str) -> crate::Result<String> {
     use rs_core::db::youtube_oauth as yo;
 
     let mut oauth = yo::get_oauth_by_label(pool, label)
@@ -264,7 +315,7 @@ pub async fn list_streams_for_label(
         oauth.expires_at = Some(new_expires_str);
     }
 
-    list_live_streams(&oauth.access_token).await
+    Ok(oauth.access_token)
 }
 
 #[cfg(test)]

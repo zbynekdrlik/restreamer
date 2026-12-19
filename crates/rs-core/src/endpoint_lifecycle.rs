@@ -165,8 +165,11 @@ mod lifecycle_tests {
 
     #[test]
     fn rescue_mode_is_blue_rescue() {
-        let i = input(true, Some("rescue"), None, None);
-        assert_eq!(EndpointLifecycle::compute(&i), EndpointLifecycle::Rescue);
+        // #455: with the clip or without it, the same survivable state.
+        for mode in ["rescue", SILENT_DELIVERY_MODE] {
+            let i = input(true, Some(mode), None, None);
+            assert_eq!(EndpointLifecycle::compute(&i), EndpointLifecycle::Rescue);
+        }
     }
 
     #[test]

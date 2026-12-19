@@ -6160,7 +6160,7 @@ jobs:
             $line = @()
             foreach ($ep in $st.endpoints) {
               $line += "$($ep.alias): mode=$($ep.delivery_mode) prod_active=$($ep.producer_active) push_age_ms=$($ep.last_push_ok_age_ms)"
-              if ($ep.delivery_mode -eq "rescue" -or $ep.delivery_mode -eq "recovering") { $inRescue[$ep.alias] = $true }
+              if ($ep.delivery_mode -in @("rescue", "silent", "recovering")) { $inRescue[$ep.alias] = $true }
             }
             Write-Host ("poll: " + ($line -join " | "))
             $missing = @($aliases | Where-Object { -not $inRescue[$_] })
@@ -6172,10 +6172,13 @@ jobs:
           }
           Write-Host "OK: every endpoint entered rescue"
 
-          # PHASE 2: rescue must be LIVE on every endpoint -- pushes flowing
-          # (viewers see the rescue clip, not dark air). last_push_ok_age_ms
-          # is stamped by the rescue push loop on every successful push
-          # (#284 telemetry).
+          # PHASE 2: every endpoint does what its service needs. YouTube gets
+          # NOTHING (#455, owner: no outage graphic in the recording): mode
+          # "silent" and, once the 12 s freeze tail is over, no push at all.
+          # Any other service shows the rescue clip with pushes flowing (not
+          # dark air). So does a YouTube broadcast with auto-stop on; the host
+          # logs that one ("outage clip: this broadcast has auto-stop on").
+          # last_push_ok_age_ms is stamped on every successful push (#284).
           #
           # #287: guard against a VACUOUS pass. Iterate the PRE-KILL $aliases
           # set (the authoritative "every endpoint" list, exactly as Phase 1
@@ -6184,6 +6187,19 @@ jobs:
           # when $st.endpoints comes back empty or short (a dropped endpoint
           # would silently slip the "every endpoint" rescue claim). Phase 1
           # already guards its own fetch this way (line ~4883).
+          $youtube = @(& $sqlite -readonly "$HOME/.local/share/restreamer/restreamer.db" "SELECT alias FROM endpoint_configs WHERE service_type = 'YT_RTMP';")
+          if ($LASTEXITCODE -ne 0) { throw "could not read the YouTube endpoints from the host DB" }
+          # The host reads auto-stop every 120 s: the last 5 min before the kill count.
+          $since = $killedAt.AddMinutes(-5).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss")
+          $autoStop = @(Select-String -Path "$HOME/.local/share/restreamer/restreamer.log" -Pattern "outage clip: this broadcast has auto-stop on" -SimpleMatch | ForEach-Object { $_.Line } | Where-Object { $_ -ge $since })
+          $silent = @($aliases | Where-Object {
+            $a = $_
+            ($youtube -contains $a) -and (@($autoStop | Where-Object { $_.Contains($a) }).Count -eq 0)
+          })
+          Write-Host "expected to send nothing: [$($silent -join ', ')]; auto-stop lines in the host log: $($autoStop.Count)"
+          # The last endpoint may have entered its outage just now: let its
+          # 12 s tail end, and 15 s of silence pass, before the first sample.
+          Start-Sleep -Seconds 20
           for ($smp = 1; $smp -le 3; $smp++) {
             Start-Sleep -Seconds 10
             $st = Invoke-RestMethod -Uri "$vpsBase/api/status" -Headers $vpsHeaders -TimeoutSec 10
@@ -6194,12 +6210,19 @@ jobs:
               $ep = $st.endpoints | Where-Object { $_.alias -eq $alias } | Select-Object -First 1
               if ($null -eq $ep) { throw "FAILED (#287): endpoint '$alias' missing from VPS status during rescue (sample $smp)" }
               $age = $ep.last_push_ok_age_ms
+              if ($silent -contains $alias) {
+                if ($ep.delivery_mode -ne "silent") { throw "FAILED (#455): $alias is in mode=$($ep.delivery_mode) during the outage, expected silent (sample $smp) - the outage graphic goes into the YouTube recording" }
+                if ($null -ne $age -and [int64]$age -lt 15000) { throw "FAILED (#455): $alias still pushes during the outage (last_push_ok_age_ms=$age, sample $smp) - YouTube must get nothing" }
+                Write-Host "sample ${smp}: $alias sends nothing (last push ${age}ms ago)"
+                continue
+              }
+              if ($ep.delivery_mode -eq "silent") { throw "FAILED (#455): $alias sends nothing, but its service needs the rescue clip (sample $smp)" }
               if ($null -eq $age) { throw "FAILED: $alias has NO successful push during rescue (sample $smp) - endpoint is dark" }
               if ([int64]$age -gt 15000) { throw "FAILED: $alias rescue push stalled (last_push_ok_age_ms=$age, sample $smp) - endpoint is dark" }
               Write-Host "sample ${smp}: $alias pushing (age=${age}ms, mode=$($ep.delivery_mode))"
             }
           }
-          Write-Host "OK: rescue clip is actively pushing on every endpoint"
+          Write-Host "OK: YouTube gets nothing, the rescue clip is actively pushing on every other endpoint"
 
           # PHASE 3: restart the host; boot-reconcile (#252) resumes
           # delivery; every endpoint must return to live ('normal'). This
@@ -6272,7 +6295,7 @@ jobs:
               # #318 stall check: once past rescue, chunks_processed must keep
               # advancing (a wedged S3 GET -- the b3ffa194 regression this gate
               # re-added for -- freezes it). 12 static polls (~120s) = stalled.
-              if ($ep.delivery_mode -ne "rescue") {
+              if ($ep.delivery_mode -notin @("rescue", "silent")) {
                 $prev = $lastChunks[$ep.alias]
                 if ($null -ne $prev -and $ep.chunks_processed -le $prev) {
                   $stallStreak[$ep.alias] = [int]$stallStreak[$ep.alias] + 1

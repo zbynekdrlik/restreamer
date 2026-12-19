@@ -390,6 +390,7 @@ impl ServiceCore {
         let boot_orphan_count = std::sync::Arc::clone(&api_state.vps_orphan_count);
         let boot_av_gate_state = api_state.clone();
         let output_watch_state = api_state.clone();
+        let outage_clip_pool = api_state.pool.clone();
         let (actual_addr, api_handle) = rs_api::serve(api_state, api_addr).await?;
         info!("API server running on {actual_addr}");
 
@@ -473,6 +474,12 @@ impl ServiceCore {
         // #467: compare what YouTube gives to a viewer with what we ingest.
         tokio::spawn(rs_api::output_watch::run_output_watch(
             output_watch_state,
+            shutdown.subscribe(),
+        ));
+
+        // #455: tell the VPS which YouTube broadcasts need the outage clip.
+        tokio::spawn(rs_api::outage_clip::run_outage_clip(
+            outage_clip_pool,
             shutdown.subscribe(),
         ));
 

@@ -288,6 +288,10 @@ pub fn EndpointTree() -> impl IntoView {
                                         let (badge_class, label) = match mode.as_str() {
                                             "warmup" => ("endpoint-mode-warmup", "WARMUP"),
                                             "rescue" => ("endpoint-mode-rescue", "RESCUE"),
+                                            // #455: an outage without the clip.
+                                            "silent" => {
+                                                ("endpoint-mode-rescue", "VÝPADOK, NEPOSIELA SA NIČ")
+                                            }
                                             "recovering" => {
                                                 ("endpoint-mode-recovering", "RECOVERING")
                                             }
