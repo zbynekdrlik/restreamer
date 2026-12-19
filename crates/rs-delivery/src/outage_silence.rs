@@ -34,6 +34,10 @@ const TICK: Duration = Duration::from_secs(1);
 /// (#467), and with it the rescue loop's exit.
 const PUSH_TIMEOUT: Duration = Duration::from_secs(crate::endpoint_task::WRITE_TIMEOUT_SECS);
 
+/// The end of the publish on such a session hangs the same way: its
+/// unpublish is a write that nothing else bounds.
+const END_TIMEOUT: Duration = crate::warmup_push::WARMUP_STOP_MAX_WAIT;
+
 /// The freeze tail an outage starts with, or none when the endpoint shows the
 /// clip (it publishes on a session of its own).
 pub(crate) fn tail_for(
@@ -76,14 +80,15 @@ impl<P: Pushable + Send> Pushable for Silence<P> {
                 Err(e) => {
                     tracing::warn!(
                         alias = %self.alias,
-                        "outage freeze tail push failed: {e}; ending the publish (#455)"
+                        "outage freeze tail push failed: {e}; dropping the publish (#455)"
                     );
+                    // No goodbye: the link may be dead.
                     self.tail.clear();
                 }
             }
         }
-        if let Some(mut live) = self.live.take() {
-            live.finish().await;
+        if self.live.is_some() {
+            self.finish().await;
             tracing::info!(
                 alias = %self.alias,
                 "outage: publish ended, sending nothing until the source is back (#455)"
@@ -100,8 +105,17 @@ impl<P: Pushable + Send> Pushable for Silence<P> {
     }
 
     async fn finish(&mut self) {
-        if let Some(mut live) = self.live.take() {
-            live.finish().await;
+        let Some(mut live) = self.live.take() else {
+            return;
+        };
+        if tokio::time::timeout(END_TIMEOUT, live.finish())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                alias = %self.alias,
+                "outage: the publish did not end in {END_TIMEOUT:?}, dropping it (#455)"
+            );
         }
     }
 

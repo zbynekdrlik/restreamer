@@ -24,6 +24,7 @@ enum Upstream {
     Takes,
     Refuses,
     Hangs,
+    HangsAtTheEnd,
 }
 
 /// The endpoint's live publish: records what reaches it, paced like a
@@ -37,7 +38,7 @@ impl Pushable for Live {
     async fn push_flv_bytes(&mut self, data: &[u8]) -> Result<(), PushError> {
         self.did.lock().unwrap().push(Did::Push(data.to_vec()));
         match self.upstream {
-            Upstream::Takes => {
+            Upstream::Takes | Upstream::HangsAtTheEnd => {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 Ok(())
             }
@@ -48,6 +49,10 @@ impl Pushable for Live {
     async fn close(&mut self) {}
     async fn finish(&mut self) {
         self.did.lock().unwrap().push(Did::Finish);
+        // Like the real one: a full send buffer blocks its unpublish too.
+        if let Upstream::Hangs | Upstream::HangsAtTheEnd = self.upstream {
+            std::future::pending().await
+        }
     }
     fn reconnect_count(&self) -> u32 {
         7
@@ -107,8 +112,8 @@ async fn a_failed_tail_push_ends_the_publish_at_once() {
     p.push_flv_bytes(CLIP).await.unwrap();
     assert_eq!(
         *did.lock().unwrap(),
-        vec![Did::Push(seg(1)), Did::Finish],
-        "no second segment on a publish that failed"
+        vec![Did::Push(seg(1))],
+        "no second segment and no goodbye on a publish that failed"
     );
 }
 
@@ -119,6 +124,17 @@ async fn a_dead_session_never_holds_the_outage() {
     let started = tokio::time::Instant::now();
     p.push_flv_bytes(CLIP).await.unwrap();
     assert_eq!(started.elapsed(), PUSH_TIMEOUT + TICK);
+    assert!(!p.sends());
+    assert_eq!(*did.lock().unwrap(), vec![Did::Push(seg(1))]);
+
+    // It died after the tail: its end is bounded too.
+    let (live, did) = self::live(Upstream::HangsAtTheEnd);
+    let mut p = Silence::new("ep", live, vec![seg(1)]);
+    p.push_flv_bytes(CLIP).await.unwrap();
+    let started = tokio::time::Instant::now();
+    p.push_flv_bytes(CLIP).await.unwrap();
+    assert_eq!(started.elapsed(), END_TIMEOUT + TICK);
+    assert!(!p.sends());
     assert_eq!(*did.lock().unwrap(), vec![Did::Push(seg(1)), Did::Finish]);
 }
 
