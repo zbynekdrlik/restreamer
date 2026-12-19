@@ -299,6 +299,8 @@ fn watching_frames(shown: ShownTabs) -> (Frames, mpsc::UnboundedReceiver<String>
         watch_after: Duration::ZERO,
         moving: (1, Duration::from_secs(60)),
         shot_every: 10 * MS,
+        // Not within a test: only what it does brings the screencast back.
+        shot_lost: Duration::from_secs(60),
         ..timing()
     };
     let f = Frames::new(t, tx, Arc::default(), "T1", shown);
