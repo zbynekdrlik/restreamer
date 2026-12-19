@@ -22,6 +22,11 @@ crate's tests. It is real since integ-b3 (`76d9517e`) and bounded since #367.
   - Every non-zero cargo-mutants exit fails the shard at once: 2 MISSED,
     3 TIMEOUT (3 wins when both happen), 4 the tests fail unmutated. There is
     no retry.
+- **Only the `pull_request` run has this gate.** The `push` run of the same commit
+  can be all green while the PR run fails on a MISSED mutant (0.29.76: two in
+  `activity.rs`, one cycle lost). Run the mutants of the diff locally before the push.
+- **cargo-mutants knows test code only by a plain `#[cfg(test)]`.** A module behind
+  `#[cfg(all(test, unix))]` is mutated like production code.
 - **The Rust CI Gate requires `mutation-testing` == success on PRs.** A matrix
   job is success only if every shard is. Branch protection requires only the
   gates, so this is what makes the mutation check binding.
