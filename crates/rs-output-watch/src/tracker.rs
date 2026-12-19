@@ -18,6 +18,11 @@ const STEP: u64 = RATE as u64;
 /// unrelated sound of the same service stays under 0.31.
 const MATCH: f32 = 0.36;
 
+/// Print by print, two sounds at a known place are the same when they are at
+/// least this alike. Lower than [`MATCH`]: there is no best of 45000 places to
+/// beat, and a passage that matches weakly is still no other sound.
+const LIKE: f32 = 0.2;
+
 /// A new place counts only when no other place comes this close: a clip that
 /// plays in a loop matches in every round.
 const MARGIN: f32 = 0.12;
@@ -41,17 +46,20 @@ pub enum Kind {
     Skip,
     /// A passage plays again.
     Repeat,
-    /// Something else, or nothing, played; then the program went on.
+    /// Something else, or nothing, played for a while.
     Pause,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Jump {
     pub kind: Kind,
-    /// How much was skipped or repeated; how long a [`Kind::Pause`] took.
+    /// How much is missing (at least) or played again; how long a
+    /// [`Kind::Pause`] took.
     pub secs: f32,
-    /// How long something else, or nothing, played in between.
-    pub pause: f32,
+    /// How far the output moved forward in the program.
+    pub moved: f32,
+    /// How long it played something in between that is not at either place.
+    pub between: f32,
     /// Where the program goes on, in prints since the start of the output.
     pub output: u64,
     /// The same moment in the program.
@@ -169,7 +177,7 @@ impl Tracker {
         let like = |t: u64, place: i64| {
             let o = self.output.window(t as i64, 1)?;
             let p = program.window(t as i64 + place, 1)?;
-            Some(dot(o.prints, p.prints) - MATCH * (o.energy + p.energy) / 2.0)
+            Some(dot(o.prints, p.prints) - LIKE * (o.energy + p.energy) / 2.0)
         };
         let w = WINDOW as u64;
         let held = self.good_until.saturating_sub(w);
@@ -189,19 +197,21 @@ impl Tracker {
                 began = t;
             }
         }
-        let pause = (began - ended) as i64;
-        let missing = new - old + pause;
-        let (kind, slots) = if missing > NEAR {
-            (Kind::Skip, missing)
-        } else if missing < -NEAR {
-            (Kind::Repeat, -missing)
+        let between = (began - ended) as i64;
+        let moved = new - old;
+        let (kind, slots) = if moved > NEAR {
+            (Kind::Skip, moved)
+        } else if -moved > between + NEAR {
+            (Kind::Repeat, -moved - between)
         } else {
-            (Kind::Pause, pause)
+            (Kind::Pause, between)
         };
+        let secs = |slots: i64| slots as f32 / RATE as f32;
         (slots > NEAR).then_some(Jump {
             kind,
-            secs: slots as f32 / RATE as f32,
-            pause: pause as f32 / RATE as f32,
+            secs: secs(slots),
+            moved: secs(moved),
+            between: secs(between),
             output: began,
             program: began.saturating_add_signed(new),
         })

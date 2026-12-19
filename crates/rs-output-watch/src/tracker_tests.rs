@@ -63,7 +63,7 @@ fn a_missing_passage_is_a_skip() {
     assert_eq!(j.len(), 1, "{j:?}");
     assert_eq!(j[0].kind, Kind::Skip);
     assert!((j[0].secs - 12.0).abs() < 0.1, "{j:?}");
-    assert!(j[0].pause < 0.1, "{j:?}");
+    assert!(j[0].between < 0.1, "{j:?}");
     close(j[0].output, 1500);
     close(j[0].program, 2600);
     assert_eq!(t.place(), Some(1100));
@@ -91,23 +91,36 @@ fn something_else_in_between_is_a_pause() {
         assert_eq!(j.len(), 1, "{j:?}");
         assert_eq!(j[0].kind, Kind::Pause);
         assert!((j[0].secs - 10.0).abs() < 0.2, "{j:?}");
-        assert_eq!(j[0].secs, j[0].pause);
+        assert_eq!((j[0].moved, j[0].between), (-10.0, j[0].secs));
         close(j[0].output, 2000);
         close(j[0].program, 2000);
     }
 }
 
-/// A break on 17.12.2026: 2.7 s of nothing, then the program went on 1.3 s
-/// too far.
+/// The length of what is missing is only sure without the stretch in between:
+/// that can be the program too, too weak to tell.
 #[test]
-fn a_skip_with_a_pause_tells_both() {
+fn other_sound_before_a_skip_is_told_beside_it() {
     let p = sound(1, 4000);
-    let gap = vec![SILENCE; 135];
-    let (j, _) = jumps(&p, &[&p[500..2000], &gap, &p[2065..3500]]);
+    for gap in [100, 300] {
+        let (j, _) = jumps(&p, &[&p[500..2000], &vec![SILENCE; gap], &p[2500..3500]]);
+        assert_eq!(j.len(), 1, "{j:?}");
+        assert_eq!(j[0].kind, Kind::Skip);
+        let between = gap as f32 / 50.0;
+        assert_eq!(j[0].secs, 10.0 - between, "{j:?}");
+        assert_eq!(j[0].moved, j[0].secs);
+        assert!((j[0].between - between).abs() < 0.2, "{j:?}");
+    }
+    // 4 s of nothing, then 2 s too far: the longer one gives it its name.
+    let (j, _) = jumps(&p, &[&p[500..2000], &[SILENCE; 200], &p[2100..3500]]);
     assert_eq!(j.len(), 1, "{j:?}");
-    assert_eq!(j[0].kind, Kind::Skip);
-    assert!((j[0].secs - 1.3).abs() < 0.2, "{j:?}");
-    assert!((j[0].pause - 2.7).abs() < 0.2, "{j:?}");
+    assert_eq!((j[0].kind, j[0].moved), (Kind::Pause, -2.0));
+    assert!((j[0].secs - 4.0).abs() < 0.2, "{j:?}");
+    // 2 s of nothing, then 6 s back.
+    let (j, _) = jumps(&p, &[&p[500..2000], &[SILENCE; 100], &p[1700..3500]]);
+    assert_eq!(j.len(), 1, "{j:?}");
+    assert_eq!((j[0].kind, j[0].moved), (Kind::Repeat, -8.0));
+    assert!((j[0].secs - 6.0).abs() < 0.2, "{j:?}");
 }
 
 #[test]

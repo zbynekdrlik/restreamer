@@ -35,13 +35,7 @@ fn main() {
         let next = (ahead + i * RATE).min(src.len());
         program.push(&src[next..(next + RATE).min(src.len())]);
         for j in t.push(sec, &program) {
-            println!(
-                "{i:5} s: {:?} {:.2} s, output {:.2}, program {:.2}",
-                j.kind,
-                j.secs,
-                j.output as f32 / RATE as f32,
-                j.program as f32 / RATE as f32
-            );
+            println!("{i:5} s: {j:?}");
         }
         if t.unmatched_secs() > 10.0 {
             dark += 1;
