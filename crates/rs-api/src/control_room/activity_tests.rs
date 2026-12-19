@@ -23,6 +23,16 @@ fn a_press_names_the_control_its_state_and_where() {
 }
 
 #[test]
+fn a_press_without_coordinates_is_logged_at_minus_one() {
+    // The hook reports where the viewer pressed; a report without the
+    // point must not pass for a press near the top-left corner.
+    assert_eq!(
+        press(json!({"k": "press", "tag": "button", "text": "Go live"})),
+        Some(r#"viewer pressed "Go live" (button) at -1,-1 (#466)"#.into())
+    );
+}
+
+#[test]
 fn dialogs_opening_and_closing_are_logged() {
     assert_eq!(
         press(json!({"k": "dialog", "text": "Something went wrong"})),
@@ -102,6 +112,11 @@ fn the_relay_turns_page_reports_into_log_lines() {
     assert_eq!(
         page_to_client(&called(ACTIVITY_BINDING, "junk")),
         PageOut::Ignore
+    );
+    assert_eq!(
+        page_to_client(&called("__someOtherBinding", &report)),
+        PageOut::Ignore,
+        "only the activity binding writes activity lines"
     );
     assert_eq!(
         page_to_client(&json!({"method": "Page.javascriptDialogOpening",
