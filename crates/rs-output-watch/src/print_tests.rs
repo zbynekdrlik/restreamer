@@ -73,6 +73,30 @@ fn the_gain_and_the_sample_rate_do_not_matter() {
     assert!(other < 0.3, "its dips are at other times: {other}");
 }
 
+/// The slots of the output lie anywhere between those of the program. Live on
+/// 19.12.2026: an advert that came a second time matched its first round better
+/// than itself, 10 ms beside the slots.
+#[test]
+fn between_the_slots_it_is_the_same_sound() {
+    let mut x = 1u32;
+    let noise: Vec<f32> = (0..10 * HZ)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as f32 / u32::MAX as f32 - 0.5
+        })
+        .collect();
+    let a = prints(&noise, HZ);
+    for late in [240, 480, 720] {
+        let b = prints(&noise[late..], HZ);
+        let n = b.len();
+        let dot = crate::history::dot;
+        let like = dot(&a[..n], &b) / (dot(&a[..n], &a[..n]) * dot(&b, &b)).sqrt();
+        assert!(like > 0.8, "{late} samples late: {like}");
+    }
+}
+
 #[test]
 fn codec_noise_in_a_silence_is_no_onset() {
     // -72 dB, switched on and off.
