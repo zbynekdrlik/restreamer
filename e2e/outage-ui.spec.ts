@@ -60,6 +60,8 @@ for (const { scenario, badge } of [
     const banner = page.locator(".banner--recovering");
     await expect(banner).toBeVisible({ timeout: 10000 });
     await expect(banner).toContainText("No action needed");
+    // What each endpoint sends is its own badge's business (#455).
+    await expect(banner).not.toContainText("rescue video");
 
     // The endpoint node is blue (recovering), and NOTHING is red (attention).
     await expect(page.locator(".endpoint-node.recovering")).toBeVisible();

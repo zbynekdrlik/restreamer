@@ -28,7 +28,7 @@ pub fn OutageBanner() -> impl IntoView {
     view! {
         <Show when=move || recovering.get() && !any_attention.get()>
             <div class="banner banner--recovering" role="status">
-                {"\u{1F6E1} Upstream outage detected \u{2014} all endpoints protected, rescue video live, recovering automatically. No action needed."}
+                {"\u{1F6E1} Upstream outage detected \u{2014} all endpoints protected, recovering automatically. No action needed."}
             </div>
         </Show>
     }
