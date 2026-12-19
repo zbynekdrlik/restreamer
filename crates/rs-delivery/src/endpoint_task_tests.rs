@@ -147,6 +147,7 @@ pub(crate) fn test_ep_cfg() -> EndpointConfig {
         pusher: PusherKind::Ffmpeg,
         youtube_backup_ingest: false,
         fault_injection: false,
+        outage_clip: true,
         rtmp_url: String::new(),
     }
 }

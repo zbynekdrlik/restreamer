@@ -104,6 +104,16 @@ const RESCUE_EXIT_MIN_FRESH_CHUNKS: i64 = {
     if half < 1 { 1 } else { half }
 };
 
+/// `delivery_mode` of an endpoint in an outage: with the clip, or sending
+/// nothing (#455).
+pub(crate) fn outage_mode(clip: bool) -> &'static str {
+    if clip {
+        "rescue"
+    } else {
+        rs_core::endpoint_lifecycle::SILENT_DELIVERY_MODE
+    }
+}
+
 /// Selects whether `rust_rescue_push` owns the stats fields it would
 /// otherwise overwrite each tick. See review finding #2 (warmup race).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,7 +138,7 @@ pub enum RescuePushMode {
 ///
 /// When `mode == RescuePushMode::Outage`, `stats.delivery_mode` is updated
 /// each tick:
-/// - `"rescue"` while the producer is stalled OR flapping active without
+/// - `"rescue"` (`"silent"` without the clip, #455) while the producer is stalled OR flapping active without
 ///   queuing fresh chunks (a bare flag flap — #289)
 /// - `"recovering"` while the producer is active AND fresh chunks are being
 ///   queued but the refill window has not yet completed
@@ -347,14 +357,15 @@ pub(crate) async fn rescue_push_loop<P: crate::pushable::Pushable>(
                     s.delivery_mode = if refilling {
                         "recovering".to_string()
                     } else {
-                        "rescue".to_string()
+                        outage_mode(pusher.shows_clip()).to_string()
                     };
                     s.rescue_eta_secs = Some(eta);
                     // #284/#238: a rescue-clip push IS a successful push —
                     // last_push_ok_age_ms keeps advancing during an outage,
                     // which is exactly what the crash-exhaustion E2E gate
                     // asserts ("rescue is live", not just "rescue flagged").
-                    if push_ok {
+                    // #455: a silent outage pushes nothing.
+                    if push_ok && pusher.sends() {
                         s.last_push_ok_unix_ms =
                             Some(crate::endpoint_stats::unix_ms_now());
                     }

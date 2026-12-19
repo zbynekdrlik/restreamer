@@ -63,6 +63,11 @@ fn chunk(base: u32, config: [u8; 2], with_key: bool, avc_seq: &[u8]) -> Vec<u8> 
     flv(&tags)
 }
 
+/// A 1 s chunk a tail can be built from, for the tests of its other user.
+pub(crate) fn sample_chunk() -> Vec<u8> {
+    chunk(0, AAC_LC_48K_STEREO, true, AVC_SEQ)
+}
+
 fn last_media_ts(bytes: &[u8]) -> u64 {
     parse(bytes)
         .iter()
@@ -408,9 +413,9 @@ fn no_tail_without_a_safe_picture_or_known_silence() {
     );
 
     let some = |b: &Vec<u8>| Some(Arc::new(b.clone()));
-    assert!(tail_for("ep", &None, &some(&ok)).is_empty());
-    assert!(tail_for("ep", &some(&ok), &None).is_empty());
-    assert!(!tail_for("ep", &some(&ok), &some(&ok)).is_empty());
+    assert!(tail_for("ep", &None, &some(&ok), TAIL_HOLD).is_empty());
+    assert!(tail_for("ep", &some(&ok), &None, TAIL_HOLD).is_empty());
+    assert!(!tail_for("ep", &some(&ok), &some(&ok), TAIL_HOLD).is_empty());
 }
 
 /// Real encoder output through the tail, decoded by ffmpeg: no decode

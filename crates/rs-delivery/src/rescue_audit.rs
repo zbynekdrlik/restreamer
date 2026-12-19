@@ -7,9 +7,14 @@ use rs_core::audit::{Action, Severity, Source};
 use std::sync::Arc;
 
 /// Push a RescueActivated row if a ring is present (no-op otherwise).
-pub fn emit_activated(ring: &Option<Arc<AuditRing>>, alias: &str, stalled_at_chunk_id: i64) {
+pub fn emit_activated(
+    ring: &Option<Arc<AuditRing>>,
+    alias: &str,
+    stalled_at_chunk_id: i64,
+    clip: bool,
+) {
     if let Some(r) = ring {
-        r.push_parts(rescue_activated_row(alias, stalled_at_chunk_id));
+        r.push_parts(rescue_activated_row(alias, stalled_at_chunk_id, clip));
     }
 }
 
@@ -21,13 +26,14 @@ pub fn emit_recovered(ring: &Option<Arc<AuditRing>>, alias: &str, gap_secs: u64)
 }
 
 /// Row emitted when an endpoint enters rescue (chunk supply dried up).
-pub fn rescue_activated_row(alias: &str, stalled_at_chunk_id: i64) -> RingRowParts {
+/// `clip`: whether viewers see the rescue clip, or nothing is sent (#455).
+pub fn rescue_activated_row(alias: &str, stalled_at_chunk_id: i64, clip: bool) -> RingRowParts {
     RingRowParts {
         severity: Severity::Warn,
         source: Source::Vps,
         endpoint: Some(alias.to_string()),
         action: Action::RescueActivated,
-        detail: serde_json::json!({ "stalled_at_chunk_id": stalled_at_chunk_id }),
+        detail: serde_json::json!({ "stalled_at_chunk_id": stalled_at_chunk_id, "clip": clip }),
     }
 }
 
@@ -87,11 +93,12 @@ mod tests {
 
     #[test]
     fn activated_row_is_warn_with_chunk() {
-        let r = rescue_activated_row("yt-main", 4242);
+        let r = rescue_activated_row("yt-main", 4242, false);
         assert_eq!(r.action, Action::RescueActivated);
         assert_eq!(r.severity, Severity::Warn);
         assert_eq!(r.endpoint.as_deref(), Some("yt-main"));
         assert_eq!(r.detail["stalled_at_chunk_id"], 4242);
+        assert_eq!(r.detail["clip"], false);
     }
 
     #[test]

@@ -149,6 +149,80 @@ pub enum OutageRescueOutcome {
     Recovered,
 }
 
+/// Both rescues up to their exit: audit the activation, take over the live
+/// publish, and run the rescue loop on the clip, or on silence when the
+/// endpoint shows no clip (#455). Returns `true` on a stop signal.
+///
+/// Review #1: the legacy ffmpeg child is killed AND the live pusher taken
+/// before the loop pushes. The clip goes out through a pusher of its own on
+/// the SAME URL+stream_key; if the live one still held its `Session`,
+/// YouTube/FB would see two concurrent publishes and reject/kill one. Both
+/// takes are no-ops when None.
+#[allow(clippy::too_many_arguments)]
+async fn push_outage(
+    alias: &str,
+    rescue_video_url: Option<&str>,
+    service_type: rs_ffmpeg::ServiceType,
+    stream_key: &str,
+    buffer_state: &std::sync::Arc<crate::buffer_state::BufferState>,
+    stats: &crate::endpoint_task::Stats,
+    stop_rx: &mut tokio::sync::watch::Receiver<bool>,
+    audit_ring: &Option<std::sync::Arc<crate::audit_ring::AuditRing>>,
+    last_delivered_chunk_id: i64,
+    proc: &mut Option<Box<dyn crate::endpoint_task::OutputProcess>>,
+    rust_pusher: &mut Option<crate::backup_mirror::EndpointPusher>,
+    backup_ingest: bool,
+    tail: Vec<Vec<u8>>,
+) -> bool {
+    let clip = buffer_state
+        .outage_clip
+        .load(std::sync::atomic::Ordering::Relaxed);
+    crate::rescue_audit::emit_activated(audit_ring, alias, last_delivered_chunk_id, clip);
+    if let Some(mut p) = proc.take() {
+        p.kill().await;
+    }
+    let mut live = rust_pusher.take();
+    if clip && let Some(p) = live.as_mut() {
+        // #368: returns once the backup mirror's session is gone too, so the
+        // rescue mirror never overlaps it on the same key.
+        p.shutdown().await;
+    }
+    {
+        let mut s = stats.lock().await;
+        s.delivery_mode = crate::rust_rescue_push::outage_mode(clip).to_string();
+        s.rescue_eta_secs = Some(RESCUE_REFILL_TARGET_SECS);
+    }
+    if clip {
+        return run_rescue_loop(
+            alias,
+            rescue_video_url,
+            service_type,
+            stream_key,
+            buffer_state,
+            stats,
+            stop_rx,
+            audit_ring,
+            backup_ingest,
+        )
+        .await;
+    }
+    tracing::info!(
+        alias,
+        tail_segments = tail.len(),
+        "outage: no rescue clip, the publish ends after the freeze tail (#455)"
+    );
+    crate::rust_rescue_push::rust_rescue_push_with_pusher(
+        crate::outage_silence::Silence::new(alias, live, tail),
+        alias,
+        crate::rescue_segments::RescueClipSource::Fixed(std::sync::Arc::new(Vec::new())),
+        buffer_state.clone(),
+        stats.clone(),
+        stop_rx,
+        crate::rust_rescue_push::RescuePushMode::Outage,
+    )
+    .await
+}
+
 /// Cache-drain outage rescue invoked from `consumer_task` when the buffer
 /// is empty AND the producer has stalled.
 ///
@@ -181,32 +255,10 @@ pub(crate) async fn run_outage_rescue(
     rust_pusher: &mut Option<crate::backup_mirror::EndpointPusher>,
     use_rust_pusher: bool,
     backup_ingest: bool,
+    tail: Vec<Vec<u8>>,
 ) -> OutageRescueOutcome {
     let rescue_started = std::time::Instant::now();
-    crate::rescue_audit::emit_activated(audit_ring, alias, last_delivered_chunk_id);
-
-    // Review #1: kill the legacy ffmpeg child AND drop the existing
-    // rust_pusher BEFORE entering rescue. The rescue loop constructs its
-    // own `RtmpPusher` to the SAME URL+stream_key; if our pre-existing
-    // rust_pusher still holds the original `Session` open, YouTube/FB
-    // sees two concurrent publishes and rejects/kills one of them. Both
-    // takes are no-ops when None.
-    if let Some(mut p) = proc.take() {
-        p.kill().await;
-    }
-    if let Some(mut p) = rust_pusher.take() {
-        // #368: returns once the backup mirror's session is gone too, so the
-        // rescue mirror never overlaps it on the same key.
-        p.shutdown().await;
-    }
-
-    {
-        let mut s = stats.lock().await;
-        s.delivery_mode = "rescue".to_string();
-        s.rescue_eta_secs = Some(RESCUE_REFILL_TARGET_SECS);
-    }
-
-    let should_stop = run_rescue_loop(
+    let should_stop = push_outage(
         alias,
         rescue_video_url,
         service_type,
@@ -215,7 +267,11 @@ pub(crate) async fn run_outage_rescue(
         stats,
         stop_rx,
         audit_ring,
+        last_delivered_chunk_id,
+        proc,
+        rust_pusher,
         backup_ingest,
+        tail,
     )
     .await;
     if should_stop {
@@ -283,33 +339,12 @@ pub(crate) async fn run_defensive_rescue(
     proc: &mut Option<Box<dyn crate::endpoint_task::OutputProcess>>,
     rust_pusher: &mut Option<crate::backup_mirror::EndpointPusher>,
     backup_ingest: bool,
+    tail: Vec<Vec<u8>>,
 ) {
-    crate::rescue_audit::emit_activated(audit_ring, alias, last_delivered_chunk_id);
-
-    // Review #1: kill any orphaned ffmpeg child AND drop the existing
-    // rust_pusher so its RTMP `Session` is closed BEFORE `run_rescue_loop`
-    // constructs a fresh pusher to the same URL+stream_key. Two concurrent
-    // publishes to the same key trigger publish-busy on YouTube/FB and
-    // break the stream.
-    if let Some(mut p) = proc.take() {
-        p.kill().await;
-    }
-    if let Some(mut p) = rust_pusher.take() {
-        // #368: returns once the backup mirror's session is gone too, so the
-        // rescue mirror never overlaps it on the same key.
-        p.shutdown().await;
-    }
-
-    {
-        let mut s = stats.lock().await;
-        s.delivery_mode = "rescue".to_string();
-        s.rescue_eta_secs = Some(RESCUE_REFILL_TARGET_SECS);
-    }
-
     // Returns when stop_rx fires (endpoint_task tearing us down via the
     // select-loop consumer-drain timeout). No producer respawn in this
     // scoped fix, so refill never completes and rescue runs until stop.
-    let _should_stop = run_rescue_loop(
+    let _should_stop = push_outage(
         alias,
         rescue_video_url,
         service_type,
@@ -318,7 +353,11 @@ pub(crate) async fn run_defensive_rescue(
         stats,
         stop_rx,
         audit_ring,
+        last_delivered_chunk_id,
+        proc,
+        rust_pusher,
         backup_ingest,
+        tail,
     )
     .await;
 

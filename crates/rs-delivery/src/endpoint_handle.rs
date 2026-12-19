@@ -59,6 +59,7 @@ impl EndpointHandle {
         }));
         let buffer_state = Arc::new(BufferState {
             start_kind,
+            outage_clip: ep_cfg.outage_clip.into(),
             ..BufferState::with_source_end(disk_cache.source_end.clone())
         });
         // Fast endpoints skip the delay entirely.
@@ -154,6 +155,22 @@ impl EndpointHandle {
         Some((from, to))
     }
 
+    /// #455: whether the next outage shows the rescue clip or sends nothing.
+    pub fn outage_clip(&self) -> bool {
+        self.buffer_state
+            .outage_clip
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// #455: choose what the next outage sends ([`Self::outage_clip`]). Kept in the config too, so a respawn (`update_start`) goes on with it.
+    /// Returns the choice it replaces.
+    pub fn set_outage_clip(&mut self, clip: bool) -> bool {
+        self.buffer_state
+            .outage_clip
+            .store(clip, std::sync::atomic::Ordering::Relaxed);
+        std::mem::replace(&mut self.cfg.outage_clip, clip)
+    }
+
     pub fn start_chunk_id(&self) -> i64 {
         self.start_chunk_id
     }
@@ -196,6 +213,7 @@ impl EndpointHandle {
             pusher: Default::default(),
             youtube_backup_ingest: false,
             fault_injection: false,
+            outage_clip: true,
             rtmp_url: String::new(),
         };
         Self::stub_with_config_for_test(cfg, start_chunk_id)
@@ -277,9 +295,13 @@ mod tests {
             .unwrap(),
         );
         for kind in [StartKind::MidRunAdd, StartKind::EventStart] {
-            let cfg = EndpointHandle::stub_for_test(1).cfg;
+            let mut cfg = EndpointHandle::stub_for_test(1).cfg;
+            // #455: and the outage choice of its config.
+            let clip = kind == StartKind::EventStart;
+            cfg.outage_clip = clip;
             let h = EndpointHandle::spawn(cfg, 1, 120_000, None, None, Arc::clone(&cache), kind);
             assert_eq!(h.buffer_state.start_kind, kind);
+            assert_eq!(h.outage_clip(), clip);
             h.stop().await;
         }
     }

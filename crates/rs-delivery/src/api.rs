@@ -35,6 +35,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             post(crate::api_fast_delay::set_fast_delay),
         )
         .route(
+            "/api/endpoints/outage_clip",
+            post(crate::api_outage_clip::set_outage_clip),
+        )
+        .route(
             "/api/fault/sever_ingest",
             post(crate::api_fault::sever_ingest),
         )
@@ -137,6 +141,15 @@ pub struct EndpointConfig {
     /// older host) leaves the hooks off.
     #[serde(default)]
     pub fault_injection: bool,
+    /// #455: show the rescue clip during an outage (`true`), or send nothing
+    /// (`false`, the host's choice for YouTube). A payload without it (an
+    /// older host) keeps the clip.
+    #[serde(default = "default_outage_clip")]
+    pub outage_clip: bool,
+}
+
+fn default_outage_clip() -> bool {
+    true
 }
 
 fn default_chunk_format() -> String {
@@ -395,7 +408,8 @@ struct EndpointStatusEntry {
     /// the moment of death, lifetime, reason, stderr tail, and the
     /// backoff applied before the next spawn.
     restart_history: Vec<crate::endpoint_task::FfmpegRestartRecord>,
-    /// Current delivery mode: "normal", "warmup", "rescue", "recovering".
+    /// Current delivery mode: "normal", "warmup", "rescue",
+    /// "silent" (#455), "recovering".
     delivery_mode: String,
     /// ETA in seconds until rescue mode ends (warmup or buffer refill).
     #[serde(skip_serializing_if = "Option::is_none")]
