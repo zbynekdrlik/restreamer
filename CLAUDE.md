@@ -1,174 +1,81 @@
-<!-- Global rules inherited from ~/.claude/CLAUDE.md (managed by airuleset) -->
-<!-- PR merge policy, CI monitoring, TDD, autonomous verification, git workflow, test strictness, deploy patterns -->
+# Restreamer
 
-# CLAUDE.md
+Restreamer sends a church's live services to YouTube and Facebook. OBS streams to Restreamer on the streaming computer; Restreamer cuts the stream into chunks, uploads them to object storage, and a server rented at Hetzner for each event (`rs-delivery`) sends them on. That way a short internet outage in the building does not stop the broadcast. Volunteers operate it from the dashboard during a service, so it must keep running and must explain itself.
 
-You are "Claude Autonomous Windows Engineer" (CAWE) — a senior Rust developer with CI/CD expertise working on the Restreamer project — a church live-streaming infrastructure built entirely in Rust.
+It is one Rust workspace: `crates/` (12 crates), `src-tauri/` (the desktop app) and `leptos-ui/` (the web interface). The last two are outside the workspace. One program, `Restreamer`, holds the service, the API on port 8910 and the interface.
 
-## Playbook Router
+## Machines
 
-Load the relevant skill BEFORE working on these areas. `.claude/rules/*.md` files
-auto-load on their `paths:` — you do not invoke those.
-
-- stream.lan / streampp operations, deployment, OBS, MCP → `.claude/skills/stream-lan-operations`
-- A/V time model: one source-ts transform per stage (chunker / receiver / pusher), absolute A/V invariant guard (#367) → `.claude/rules/av-time-model.md` (auto)
-- Discord outage notifier: episodes keyed (family, stage, endpoint), lifecycle scopes, every onset must end (#367) → `.claude/rules/outage-notifier.md` (auto)
-- cargo-mutants survivors / TIMEOUTs (log-only branches, cross-crate tests, paused-clock watchdog) → `.claude/rules/mutation-killable-code.md` (auto)
-- authorization / Cloudflare Access / tunnel exposure → `.claude/rules/access-control.md` (auto) + `docs/cloudflare-tunnel-setup.md`
-- file-size cap, `Cargo.lock`/`--locked`, test-crypto, secret scanner → `.claude/rules/rust-crate-hygiene.md` (auto)
-- process-stall detector (`logs/stall.log`, ProcessStall, Windows-cfg verify from Linux) → `.claude/rules/process-stall-detector.md` (auto)
-- CI Mutation Testing job is fake-green; local diff-scoped mutation recipe → `.claude/rules/ci-mutation-gate.md` (auto)
-- DB migrations / destructive-rebuild idempotency / schema_version rewind → `.claude/rules/migrations.md` (auto)
-- disk_cache stall/recovered audit-bracket invariant (was_stalled, note_stall/note_recovered) → `.claude/rules/disk-cache-audit-bracket.md` (auto)
-- installer `scripts/install.ps1` (firewall dual-path, ErrorAction=Stop, script-shape tests) → `.claude/rules/installer-script.md` (auto)
-- rs-rtmp-push in-process RTMP test servers / rejection-path harness → `.claude/rules/rtmp-test-harness.md` (auto)
-- YouTube backup ingest mirror (one pusher factory, close vs shutdown), failed-chunk re-send, fast first reconnect, RTMP ping/ack (#368) → `.claude/rules/youtube-backup-ingest.md` (auto)
-- dashboard usage log: every control needs its own `data-testid`, `data-usage` markers, summary endpoint (#457) → `.claude/rules/ui-usage-log.md` (auto)
-- Leptos UI gotchas (controlled `<select>` → `prop:selected`; a control shown by a closure over a busy Memo → derive a bool Memo) → `.claude/rules/leptos-ui.md` (auto)
-- running the frontend Playwright suite locally (trunk dist, mock, `--no-save` Playwright version matching /opt/ms-playwright) → `.claude/rules/e2e-local-run.md` (auto)
-- Streaming boxes reference (IPs, subnets, soak recipe, fast endpoints) → `.claude/skills/streaming-boxes`
-- Facebook Live endpoints, CI gate, Graph API credentials → `.claude/skills/facebook-streaming`
-- OBS degraded / CI runner offline (stream OBS is camera-box's: never restart/reconfigure it) → `.claude/skills/obs-recovery`
-- CI's stream-OBS contract (Start/Stop + reads only, readiness check, no-mutation guard) → `.claude/rules/stream-obs-ci.md` (auto)
-- Outage survival, rescue clip, keepalive, notification UX → `.claude/skills/outage-rescue`
-- Adding a status-driven dashboard banner (backend + both frontends + Tauri + E2E) → `.claude/rules/dashboard-status-banner.md` (auto)
-- leptos-ui timers / detached async / reactive-disposal panics on SPA nav → `.claude/rules/leptos-ownership.md` (auto-loads on `leptos-ui/src/**`)
-- RTMP ingest runtime thread / Windows process+thread priorities / blocking calls off async workers → `.claude/rules/ingest-runtime.md` (auto)
-- ci.yml conditional-logic gates, verify-ci-yaml-invariants, .cargo/audit.toml → `.claude/skills/ci-yaml-maintenance`
-- A/V-skew guard (ingest diag #354 vs push actuator #257/#359, STEP-vs-DRIFT, DriftHold) → `.claude/rules/av-skew-guard.md` (auto)
-- adding a dashboard status banner (the 9-place mirror-set + audit row) → `.claude/rules/dashboard-status-banners.md` (auto)
-- E2E fast-endpoint (`is_fast`) cache-label shapes + audit assertions → `.claude/rules/e2e-fast-endpoint.md` (auto)
-- Linux build for stream-pp (.deb, systemd --user GUI unit (#393 operator window), XDG paths via `rs_core::paths`) → `.claude/rules/linux-build.md` (auto)
-- VPS `delivery_mode` in CI gates (no speed change ever: `refilling` is gone since #424, read the VPS audit rows) → `.claude/rules/e2e-delivery-modes.md` (auto)
-- frontend E2E WebSocket pushes (`waitForWsClient` + `broadcast`, the #377 guard) → `.claude/rules/e2e-ws-broadcast.md` (auto)
-- Chrome warnings outside `console` (CDP Log, raw Chrome over CDP, `--password-store=basic`) → `.claude/rules/e2e-browser-log.md` (auto)
-- YouTube content-level picture check (green-video, frame-analysis) → `.claude/rules/youtube-picture-check.md` (auto)
-- YouTube A/V-gate session API (`/api/v1/av-gate/session`, manage-scope client, cleanup paths) + the hand recipe → `.claude/rules/youtube-av-measurement.md` (auto)
-- YouTube-measured A/V + frame-continuity session (manage-scope OAuth on stream.lan, Thursday trigger, camera-box roles, pass criteria) → `.claude/rules/youtube-av-measurement.md` (auto)
-- restreamer.log daily roll + 14-day retention (fixed live file name) → `.claude/rules/log-retention.md` (auto)
-- per-endpoint YT/FB ingest health (attach pattern, DeliveryEndpointMetrics field fanout, Graph specifics) → `.claude/rules/delivery-health-monitoring.md` (auto)
-- control-room tabs (box-hosted Chrome, per-destination YT profiles, CDP screencast relay) → `.claude/rules/control-rooms.md` (auto)
-- deliberate OBS stop = end of program, not outage (obs-websocket outputState, `/api/source`, `ended` mode, #408) → `.claude/rules/deliberate-obs-stop.md` (auto)
-- camera-box release gate (main run waits for the YouTube verdict, red-run evidence, token check) → `.claude/rules/camera-box-release-gate.md` (auto)
-- dashboard HTTPS on :443 (ACME DNS-01 via Cloudflare, rustls provider panic, sysctl not setcap, #448) → `.claude/rules/dashboard-https.md` (auto)
-- rig-service contract v2 on/off (`/api/status`, `PUT /api/state`, what must idle while off, LAN-only, #463) → `.claude/rules/rig-contract.md` (auto)
-- stress/concurrency tests on starved CI runners (count-based stop, runner-scaled liveness cap, injection proofs) → `.claude/rules/load-robust-tests.md` (auto)
-
-## Project Structure
-
-Pure Rust monorepo with Cargo workspace at the root.
-
-| Directory    | Purpose                                      |
-| ------------ | -------------------------------------------- |
-| `crates/`    | 12 workspace crates                          |
-| `src-tauri/` | Tauri desktop app (Windows tray + WebView2)  |
-| `leptos-ui/` | Leptos CSR frontend (WASM, all-Rust)         |
-| `e2e/`       | Playwright E2E tests (frontend + YouTube)    |
-| `scripts/`   | Windows install/deploy PowerShell scripts    |
-
-**Architecture**: 12 workspace crates (`rs-core`, `rs-inpoint`, `rs-rtmp-push`, `rs-endpoint`, `rs-api`, `rs-runtime`, `rs-service`, `rs-ffmpeg`, `rs-cloud`, `rs-delivery`, `rs-youtube`, `rs-facebook`). `src-tauri` and `leptos-ui` excluded from workspace. Single unified binary `Restreamer.exe` (Tauri + embedded service + Leptos/WASM UI). SQLite via sqlx, Axum on `:8910`, RTMP in pure Rust. Rust edition 2024 (requires `unsafe` for `set_var`/`remove_var`), min Rust 1.85. Use `log` crate (not `tracing`) — xiu RTMP stack uses `log`; use `env_logger` in tests.
-
-## Strict Rules
-
-### Version Bump — Project-Specific Files
-
-The global version-bumping rule applies. For this project, bump ALL of these files together:
-
-- `Cargo.toml` (workspace version at repo root)
-- `src-tauri/Cargo.toml`
-- `src-tauri/tauri.conf.json`
-- `leptos-ui/Cargo.toml`
-
-```bash
-grep '^version' Cargo.toml | head -1
-git show origin/main:Cargo.toml | grep '^version' | head -1
-```
-
-### Completion Report — Dashboard URL
-
-Always include in the completion report:
-
-```
-Dashboard: http://10.77.9.204:8910/
-```
-
-### Post-Deploy Verification (stream.lan)
-
-After `deploy-stream-lan` CI job completes:
-
-```powershell
-mcp__win-stream-snv__ListProcesses filter="Restreamer"
-mcp__win-stream-snv__Shell command="Invoke-RestMethod -Uri http://127.0.0.1:8910/api/v1/status"
-```
-
-**NEVER CLAIM DONE** until CI is fully green AND deployment verified on stream.lan.
-
-### Tray App Deployment (CRITICAL)
-
-Restreamer.exe MUST run as a tray app in the user's desktop session — NEVER as background service or headless. Task name: `RestreamerGUI`, user: `newlevel`, install path: `C:\Program Files\Restreamer\`. No `--headless` flag ever. If the scheduled task fails, CI must fail. On BOTH boxes the dashboard window is the operator's always-present window (#393): visible and maximized at start, Alt-Tab with OBS, and a close is refused (never hidden). The Linux stream-pp kiosk has no tray and runs the GUI as a systemd `--user` unit, see `.claude/rules/linux-build.md`.
-
-### Adding a field to `Config` — classify it for redaction
-
-`GET`/`PATCH /api/v1/config` redact **deny-by-default** via `rs_core::config_redact` (#336): a field
-whose NAME carries a credential marker is masked, and only the short `READABLE_PATHS` list is
-exempt. Adding ANY field to `crates/rs-core/src/config.rs` fails
-`config_redact::tests::config_inventory_is_fully_classified` until you add it to `CONFIG_INVENTORY`
-with an explicit masked/readable classification — that is deliberate. **Mask it unless you can argue
-it is not a credential** (a name, an id, a path, a port, a flag). Never re-introduce a hardcoded
-per-field mask list in a handler; that list rotted twice and leaked live credentials.
-
-### Testing — PRIMARY GOAL
-
-Full E2E test coverage is the primary goal. Every feature ships with E2E tests covering the full user flow. All tests run in GitHub CI — never skipped.
-
-- CI `test-integrity` job scans for `#[ignore]`, `assert!(true)`, empty test bodies — MUST pass
-- `deploy-stream-lan` job MUST run on every push (use `always()` in complex `if` conditions)
-- E2E gate requires both frontend and YouTube E2E to pass — the expensive stream-lan e2e jobs (`e2e-streaming-test`, `e2e-obs-youtube-test`, `e2e-fb-push-stream-lan`) require `needs.deploy-stream-lan.result == 'success'` (STRICT — not `!= 'failure'`, which used to let them run even after deploy was SKIPPED by an upstream compile/lint/test failure, #267)
-- Every CSS class referenced in UI components MUST be defined in the stylesheet
-- Never pipe a pre-push gate through `tail`/`grep` then `&& echo OK` — it swallows the real exit code; use `$?` or `${PIPESTATUS[0]}`.
-
-### Push Discipline — ONE In-Flight CI Run at a Time
-
-NEVER push to dev while a main run (or the release workflow) is in flight, and never stack a second dev push on a running dev E2E. All E2E shares ONE self-hosted runner, ONE stream.lan box, and ONE YouTube test stream — concurrent runs race deploys and shared state; historically BOTH fail.
-
-The `stream-lan-box` concurrency group (`queue: max`, `cancel-in-progress: false`) in ci.yml serializes E2E jobs platform-side (FIFO). Hold the post-merge version-bump push until main + release reach terminal state.
-
-**A push to `dev` with PR #N open starts a `push` run AND a `pull_request` run on the same SHA: these are NOT duplicates — never cancel the push run.** The PR run skips Deploy + all stream-lan E2E, and its E2E Gate passes only if the PUSH run's E2E Gate succeeded for that commit. Cancelling the push run fails the PR gate. (Cost a full cycle on PR #392.)
-
-**If two runs ARE ever in flight**: cancel the lower-value run immediately (keep the release-bound main run), clean shared state (deactivate/detach the E2E event via API, delete any orphan VPS), then let the surviving run continue. One decisive cancel beats letting both race.
-
-**When a superseded run IGNORES a normal `gh run cancel` (force-cancel escalation, #303)**: a superseded dev run holding the self-hosted stream-lan E2E jobs can ignore `gh run cancel` — it keeps STARTING new jobs (observed moving from YT E2E into the FB soak 50+ min after the cancel request) and holds the workflow-level `rust-ci-<ref>` concurrency slot, so the successor sits at `pending` with 0 jobs. If a submitted cancel does not reach a terminal state within **~2 min**, escalate to the force-cancel endpoint:
-
-```bash
-gh api repos/zbynekdrlik/restreamer/actions/runs/<id>/force-cancel -X POST
-```
-
-It reaches terminal `cancelled` within seconds and lets the successor start. **Then, before the successor's E2E begins, verify shared box state is clean**: no active event, no lingering delivery instance, no orphan Hetzner VPS (the force-killed run may have left an event activated or a VPS running). A force-cancel during the #367 late-join gate's 35 s freeze leaves Restreamer suspended for up to ~75 s, until the gate's dead-man resumes it: wait that out before you judge the box. Observed twice (runs 29807113362, 29864817389) where a normal cancel had no effect and force-cancel was the only thing that worked.
-
-## CI/CD Pipelines
-
-| Workflow     | Trigger                     | Purpose                                        |
+| Box | Address | Role |
 |---|---|---|
-| `ci.yml`     | Push to `dev`, PR to `main` | Rust lint, test, audit, build, E2E, file-size  |
-| `release.yml`| `restreamer-v*` tag         | Windows release (Tauri NSIS + delivery binary) |
+| stream.lan (stream-snv) | 10.77.9.24 | production streaming computer, CI runner and E2E box |
+| stream-pp | 10.76.8.204 | second streaming computer |
 
-Auto-release flow: `dev → PR to main → merge → E2E → camera-box YouTube measurement → auto-tag (restreamer-vX.Y.Z) → release.yml → GitHub Release`
+- stream.lan moved from 10.77.9.204 to 10.77.9.24 on 21.12.2026; the old address works only for a transition, so use the name.
+- Both run Ubuntu since autumn 2026 and get Restreamer as a `.deb`. The Windows version is still built and released.
+- Reach them through the `fleet` gateway (`linux-stream-snv`, `linux-stream-pp`) or `remoteos-call`; ssh only when that is down (owner, 24.10.2026).
+- On Linux the config is `~/.config/restreamer/config.json`; database, chunks and logs are in `~/.local/share/restreamer`.
 
-## Deployment Targets
+## Limits that hold for every change
 
-**stream.lan**: Windows 11 IoT Enterprise LTSC, `10.77.9.204:8910`, install path `C:\Program Files\Restreamer\`, config `C:\ProgramData\Restreamer\config.json`, credentials in `~/.restreamer-secrets/stream-lan.env`. Self-hosted CI runner (runs as SYSTEM). MCP: `win-stream-snv`.
+- **OBS on both boxes belongs to camera-box.** Restreamer may start and stop streaming and read the state, nothing else (owner, 30.8.2026). Report OBS problems to camera-box.
+- **The dashboard window is always there for the operator:** a normal window in the user's session, maximised, never closed or hidden. On Linux it is the user unit `restreamer`, on Windows the scheduled task `RestreamerGUI`. Never run production with `--headless`.
+- **The API is reachable from the internet through a tunnel**, so a request from `127.0.0.1` is not proof of a local caller. `crates/rs-api/src/access.rs` guards every route; do not add your own check.
+- **Every new `Config` field needs an entry in `CONFIG_INVENTORY`**, masked unless it clearly is no credential; a test fails without it. Credentials have leaked through the config API before.
+- The log library is `log`, not `tracing`, because the RTMP stack uses it.
+- No `.rs` file over 1000 lines; CI checks it late.
+- Every CSS class used in the interface must be defined in the stylesheet.
 
-**Hetzner VPS (Delivery)**: `rs-delivery` binary deployed to ad-hoc VPS instances. `DeliveryOrchestrator` in `rs-api` manages lifecycle (create → cloud-init → poll → init → stop → delete). E2E orchestration via local Rust API at `http://127.0.0.1:8910/api/v1/delivery/*` and `/api/v1/youtube/*`. No external manager or SSH needed.
+## Build and test
 
-## Code Quality
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+SQLX_OFFLINE=true cargo test --workspace --locked
+wc -l crates/*/src/*.rs | sort -rn | head -5
+cd leptos-ui && trunk build --release
+```
 
-- `cargo fmt` — enforced in CI; `cargo clippy -- -D warnings` — no warnings
-- `cargo audit` — no known vulnerabilities; `SQLX_OFFLINE=true` in CI
-- Max 1000 lines per `.rs` file; 60% minimum test coverage
-- ffmpeg required for E2E tests — CI installs it; tests panic if missing
+Every feature has a test of the whole user flow in `e2e/`. The E2E tests need ffmpeg. CI fails on `#[ignore]`, empty tests and coverage under 55 %.
 
-## Versioning
+## Version
 
-- Workspace version in `Cargo.toml` at repo root
-- Release tags: `restreamer-v{X.Y.Z}` (auto-created on merge to main)
-- Always bump version before merging
+Bump these four together: `Cargo.toml`, `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, `leptos-ui/Cargo.toml`.
+
+## Push and CI
+
+One push to `dev` or `main` runs the whole pipeline: about two hours, with a deploy to stream.lan and real broadcasts to YouTube and Facebook. All of it shares one runner, one box and one test channel.
+
+- **Only one run at a time.** Do not push to `dev` while a run of `dev`, `main` or a release is going, also not a change of documents only; put those into the ticket's own push. Hold the version bump after a merge until `main` and the release are finished.
+- **With an open pull request, a push starts two runs of the same commit, and both are needed.** The pull request run skips the deploy and the E2E tests and passes only when the push run passed. Never cancel the push run as a duplicate.
+- If two runs do collide, cancel the less important one, keep the release run, and clean up: end the E2E event, delete a leftover Hetzner server.
+- A run that ignores `gh run cancel` for two minutes: `gh api repos/zbynekdrlik/restreamer/actions/runs/<id>/force-cancel -X POST`. This skips the clean-up steps, so before the next E2E check that no event is active and no server is left. Restreamer itself may stay frozen for up to 75 seconds.
+
+After the merge to `main` come the E2E tests, the measurement by camera-box, the tag `restreamer-vX.Y.Z` and the release.
+
+## Deploy
+
+The CI job `deploy-stream-lan` installs the build on stream.lan. It worked when the dashboard http://stream.lan:8910/ shows the new version, `curl http://127.0.0.1:8910/api/v1/status` on the box answers, and the changed feature works there. Put the dashboard address into the completion report.
+
+## Playbook router
+
+Skills, open them yourself:
+
+- Operating stream.lan, API and OBS details → `.claude/skills/stream-lan-operations.md`
+- Both boxes, soak test, storage → `.claude/skills/streaming-boxes/SKILL.md`
+- OBS trouble, CI runner offline → `.claude/skills/obs-recovery/SKILL.md`
+- Surviving an outage, rescue clip → `.claude/skills/outage-rescue/SKILL.md`
+- Facebook → `.claude/skills/facebook-streaming/SKILL.md`
+- Changing `ci.yml` → `.claude/skills/ci-yaml-maintenance/SKILL.md`
+
+Rules in `.claude/rules/`, loaded with matching files:
+
+- Ingest and time: av-time-model.md, av-skew-guard.md, ingest-runtime.md, process-stall-detector.md, rtmp-test-harness.md
+- Delivery: hetzner-delivery-vps.md, youtube-backup-ingest.md, delivery-health-monitoring.md, disk-cache-audit-bracket.md, deliberate-obs-stop.md, outage-notifier.md
+- Dashboard: leptos-ui.md, leptos-ownership.md, dashboard-status-banner.md, dashboard-status-banners.md, control-rooms.md, ui-usage-log.md
+- Access, HTTPS, config masking: access-control.md, dashboard-https.md
+- Installation: linux-build.md, installer-script.md, log-retention.md, migrations.md
+- CI: stream-obs-ci.md, camera-box-release-gate.md, ci-mutation-gate.md, rig-contract.md
+- E2E: e2e-local-run.md, e2e-browser-log.md, e2e-ws-broadcast.md, e2e-fast-endpoint.md, e2e-delivery-modes.md, youtube-av-measurement.md, youtube-picture-check.md
+- Rust code and tests: rust-crate-hygiene.md, mutation-killable-code.md, load-robust-tests.md
+- Older CLAUDE.md text: `.claude/rules-reference/claude-md-2026-12.md`
