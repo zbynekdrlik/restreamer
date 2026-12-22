@@ -63,6 +63,7 @@ Skills, open them yourself:
 
 - Operating stream.lan, API and OBS details → `.claude/skills/stream-lan-operations.md`
 - Both boxes, soak test, storage → `.claude/skills/streaming-boxes/SKILL.md`
+  Both were written for the old Windows box; where they differ, this file and `.claude/rules/linux-build.md` are right.
 - OBS trouble, CI runner offline → `.claude/skills/obs-recovery/SKILL.md`
 - Surviving an outage, rescue clip → `.claude/skills/outage-rescue/SKILL.md`
 - Facebook → `.claude/skills/facebook-streaming/SKILL.md`
