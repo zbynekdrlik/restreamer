@@ -36,7 +36,8 @@ pub(crate) fn build_endpoint_init_entry(
 /// The per-endpoint switches the host sends with every VPS endpoint entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VpsEndpointSwitches {
-    /// #368: the `delivery.youtube_backup_ingest` switch.
+    /// #368: the `delivery.youtube_backup_ingest` switch; always on for the
+    /// CI event (#470).
     pub youtube_backup_ingest: bool,
     /// #469: arm the VPS ingest fault hooks (the CI event only).
     pub fault_injection: bool,
@@ -45,9 +46,12 @@ pub(crate) struct VpsEndpointSwitches {
 impl VpsEndpointSwitches {
     /// The switches of an endpoint of event `event_name`.
     pub(crate) fn for_event(config: &Config, event_name: &str) -> Self {
+        let ci_event = fault_injection_enabled(event_name, &config.av_gate.event_name);
         Self {
-            youtube_backup_ingest: config.delivery.youtube_backup_ingest,
-            fault_injection: fault_injection_enabled(event_name, &config.av_gate.event_name),
+            // #470: the owner keeps the backup off on both boxes. The CI event
+            // runs it anyway, or nothing would test it until it goes back on.
+            youtube_backup_ingest: config.delivery.youtube_backup_ingest || ci_event,
+            fault_injection: ci_event,
         }
     }
 }
