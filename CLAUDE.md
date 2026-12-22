@@ -2,7 +2,7 @@
 
 Restreamer sends a church's live services to YouTube and Facebook. OBS streams to Restreamer on the streaming computer; Restreamer cuts the stream into chunks, uploads them to object storage, and a server rented at Hetzner for each event (`rs-delivery`) sends them on. That way a short internet outage in the building does not stop the broadcast. Volunteers operate it from the dashboard during a service, so it must keep running and must explain itself.
 
-It is one Rust workspace: `crates/` (12 crates), `src-tauri/` (the desktop app) and `leptos-ui/` (the web interface). The last two are outside the workspace. One program, `Restreamer`, holds the service, the API on port 8910 and the interface.
+It is one Rust workspace: `crates/` (13 crates), `src-tauri/` (the desktop app) and `leptos-ui/` (the web interface). The last two are outside the workspace. One program, `Restreamer`, holds the service, the API on port 8910 and the interface.
 
 ## Machines
 
@@ -72,7 +72,7 @@ Skills, open them yourself:
 Rules in `.claude/rules/`, loaded with matching files:
 
 - Ingest and time: av-time-model.md, av-skew-guard.md, ingest-runtime.md, process-stall-detector.md, rtmp-test-harness.md
-- Delivery: hetzner-delivery-vps.md, youtube-backup-ingest.md, delivery-health-monitoring.md, disk-cache-audit-bracket.md, deliberate-obs-stop.md, outage-notifier.md
+- Delivery: hetzner-delivery-vps.md, youtube-backup-ingest.md, delivery-health-monitoring.md, output-watch.md, disk-cache-audit-bracket.md, deliberate-obs-stop.md, outage-notifier.md
 - Dashboard: leptos-ui.md, leptos-ownership.md, dashboard-status-banner.md, dashboard-status-banners.md, control-rooms.md, ui-usage-log.md
 - Access, HTTPS, config masking: access-control.md, dashboard-https.md
 - Installation: linux-build.md, installer-script.md, log-retention.md, migrations.md

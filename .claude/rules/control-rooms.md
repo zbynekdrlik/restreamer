@@ -30,6 +30,11 @@ paths:
     becomes it): it stays scoped, and is never restarted in the service cgroup. Chrome and Xvfb stderr go to
     `<data_dir>/browser-profiles/{chrome,xvfb}.stderr.log` (truncated per start;
     read them first when a room never comes up).
+  - Chrome and Xvfb run at `--nice=10` (#465), so OBS and the program ingest win a short
+    CPU. Chrome moves its browser process into its own `app-com.google.Chrome-<pid>.scope`
+    (renderers and gpu-process stay in ours): a scope property such as `CPUWeight` or
+    `MemoryMax` does not cover that one process. A new launch option applies only at the
+    next Chrome start.
   - `RESTREAMER_CHROME` overrides the binary. stream-pp uses the system
     `google-chrome-stable`, installed by camera-box setup-strih step 16j.
 - **Memory (stream-pp OOM, 2026-10-14).** Each room tab costs ~500 MB; 7 tabs (4.4 GB)
@@ -218,8 +223,38 @@ paths:
   drawing, never on queueing: acking on queueing let a playing video (a YouTube seek, a
   freshly opened tab) flood an unbounded queue, and the room froze (stream-pp,
   2026-10-14).
-- **The screencast stops on a cross-site navigation** (renderer swap). The relay
-  restarts `Page.startScreencast` on every main-frame `Page.frameNavigated`.
+- **A room nobody touches is watched by screenshots (#465, `pacing.rs`).** While a page
+  moves, a running screencast costs ~1.6 cores on stream-pp (q75, 1920x1000, 30 fps),
+  against 0.3 for the visible page alone. Chrome captures EVERY frame of the whole page
+  in the gpu-process (~45 points) and only then drops what it does not send, so
+  `everyNthFrame`, a smaller `maxWidth`, a lower quality or a late ack save only the JPEG
+  encoding (browser process) and never get under ~80 %. Only stopping the screencast, or a
+  smaller viewport, saves the capture.
+  - **Live** = the screencast. After 10 s without any message of the viewer but `drawn`,
+    and only while at least 8 frames came in 2 s, the relay stops it and asks for
+    `Page.captureScreenshot` (same size, q75), at most 5/s, the next one only after the
+    last was drawn: ~0.6 core. The first mouse or key message starts the screencast again.
+  - A page that (almost) stands still, fewer than 4 new pictures in 2 s, gets its screencast
+    back: there it costs next to nothing, screenshots would not. An unanswered, refused or
+    never drawn screenshot also goes back to the screencast.
+  - A tab with a second viewer keeps the screencast: a screenshot puts the viewport of its
+    own session on the page for a moment, under the other viewer's clicks.
+  - Chrome puts the viewport of the moment it was ASKED back when a screenshot is done. A
+    resize meanwhile is sent again with the answer (`Shot::resized`).
+  - `Pacer` decides (pure, own clock in the tests), `Frames` sends. Never call
+    `Page.startScreencast` elsewhere: `frames.restart()` keeps the two in step.
+- **Restart a screencast with `Page.stopScreencast` + `Page.startScreencast`.** Chrome
+  (155-157, checked live on 157) answers a start of a running one with "Screencast is
+  already active" and does nothing: it goes on waiting for acks of its old frames (at most
+  3 in flight). A restart that also forgot the undrawn frame froze the room for good.
+  `playing_page` in `relay_pacing_tests.rs` follows these rules; the relay logs every
+  request Chrome refuses.
+  - `grep "(#465)" restreamer.log` shows every change of a room.
+  - Measure a room's CPU per Chrome process type from `/proc/<pid>/stat`: Chrome rewrites
+    its title, so `/proc/<pid>/cmdline` is ONE space-joined string. Use a tab of your own
+    with a local page that plays a video, never the operator's room.
+- **A cross-site navigation swaps the renderer.** The relay restarts the screencast on
+  every main-frame `Page.frameNavigated` (older Chromes stopped it with the old renderer).
 - **Drags (#419).** A `mouseMoved` must name the held button (`button` + the
   `buttons` bitmask, both whitelisted): Chrome drags a scrollbar thumb only then, a
   move with `button: none` is a hover. A press on the canvas keeps sending its moves

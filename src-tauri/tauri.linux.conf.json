@@ -7,12 +7,14 @@
     "resources": {
       "rs-delivery-linux": "rs-delivery-linux",
       "rs-delivery-linux.sha256": "rs-delivery-linux.sha256",
+      "yt-dlp": "yt-dlp",
       "../dist/": "www/"
     },
     "linux": {
       "deb": {
         "depends": [
           "ffmpeg",
+          "python3",
           "xvfb"
         ],
         "files": {

@@ -10,19 +10,24 @@ paths:
 
 ## Query what is ACTUALLY billing — run it ON the box, never copy the token out
 
-The Hetzner token lives in `config.hetzner.api_token` in `C:\ProgramData\Restreamer\config.json`
-(env override `RESTREAMER_HETZNER_API_TOKEN`; CI secret `HETZNER_API_TOKEN`). Read it on the box so
-the value never enters a transcript — via the `win-stream-snv` MCP `Shell`:
+The Hetzner token lives in `config.hetzner.api_token` in `~/.config/restreamer/config.json`
+on the box (env override `RESTREAMER_HETZNER_API_TOKEN`; CI secret `HETZNER_API_TOKEN`). Read it
+on the box so the value never enters a transcript — through the fleet gateway
+(`mcp__fleet__Call`, machine `linux-stream-snv` or `linux-stream-pp`, tool `Shell`):
 
-```powershell
-$cfg = Get-Content 'C:\ProgramData\Restreamer\config.json' -Raw | ConvertFrom-Json
-$h = @{ Authorization = "Bearer $($cfg.hetzner.api_token)" }
-(Invoke-RestMethod -Uri 'https://api.hetzner.cloud/v1/servers' -Headers $h).servers |
-  Select-Object id,name,status,created,@{n='labels';e={ $_.labels | ConvertTo-Json -Compress }}
+```bash
+python3 - <<'PY'
+import json, pathlib, urllib.request
+cfg = json.loads((pathlib.Path.home() / '.config/restreamer/config.json').read_text())
+req = urllib.request.Request('https://api.hetzner.cloud/v1/servers?label_selector=app=restreamer',
+                             headers={'Authorization': 'Bearer ' + cfg['hetzner']['api_token']})
+for s in json.load(urllib.request.urlopen(req, timeout=30))['servers']:
+    print(s['id'], s['name'], s['status'], s['created'], json.dumps(s['labels']))
+print('done')
+PY
 ```
 
-`$_.labels` is a `PSCustomObject`, **not** a hashtable — `.GetEnumerator()` on it throws. Pipe it
-through `ConvertTo-Json -Compress` instead.
+Only `done` = no restreamer VPS exists. Drop the `label_selector` for the full server list.
 
 A full "am I paying for anything" sweep is five endpoints, not one: `/servers`, `/volumes`,
 `/floating_ips`, `/primary_ips`, `/load_balancers` (plus `/images?type=snapshot`, which on this
@@ -124,7 +129,8 @@ runs on **`cargo check` too**, not just `cargo tauri build`. Consequences:
   strong guard: a broken wiring fails the build LOUD, never ships an installer silently missing the
   binary.
 - To `cargo check` src-tauri you must stage two placeholders first (`truncate -s 0
-  rs-delivery-linux; : > rs-delivery-linux.sha256`).
+  rs-delivery-linux; : > rs-delivery-linux.sha256`). On Linux also `yt-dlp`
+  (`src-tauri/tauri.linux.conf.json`): run `scripts/fetch-yt-dlp.sh`.
 - The one silent-failure point is DROPPING the `bundle.resources` declaration itself (Tauri then just
   won't bundle it, no error) — guarded by the `test-integrity` `jq` self-check in ci.yml.
 ## create_server retries transient errors + adopts-on-409 (#223)

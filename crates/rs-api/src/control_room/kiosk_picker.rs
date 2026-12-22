@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::WeakUnboundedSender;
 
 use super::cdp;
-use super::relay::file_actions;
+use super::uploads::file_actions;
 
 /// The box's own dialog, and whether it is open: one for the whole box,
 /// whichever room or viewer asked.

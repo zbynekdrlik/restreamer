@@ -373,6 +373,41 @@ def recovery_cases() -> None:
           and "sample 28" in out, (code, out))
 
 
+def issue_print_cases() -> None:
+    """Write-YtSampleIssues prints what YouTube reports for every stream on a sample
+    that is not good, before the tolerated blip's `continue` skips the issue check
+    (#469: dev run 50401764232 attempt 2 failed on health 'ok' after the severs, and
+    the log could not say which issue YouTube saw)."""
+    def call(streams: list) -> tuple[int, str]:
+        doc = json.dumps({"streams": streams})
+        return run_ps(f"$yt = '{doc}' | ConvertFrom-Json\n"
+                      "Write-YtSampleIssues -Streams @($yt.streams) -Sample 8")
+
+    ok_stream = fx.yt_stream(fx.ALIAS, "ok")
+    ok_stream["configuration_issues"] = [
+        {"type": "bitrateHigh", "severity": "warning", "reason": "Check video settings",
+         "description": "The current bitrate is higher than recommended."},
+        {"type": "audioBitrateLow", "severity": "info", "reason": "Check audio settings"}]
+    code, out = call([ok_stream, fx.yt_stream("other", "good", status="inactive")])
+    check("issues: every stream with its status, health and each issue is printed", code == 0
+          and "sample 8: YouTube 'e2e rtmp' active health=ok issues: bitrateHigh: "
+              "Check video settings (warning) - The current bitrate is higher "
+              "than recommended.; audioBitrateLow: Check audio settings (info)" in out
+          and "sample 8: YouTube 'other' inactive health=good issues: none" in out, (code, out))
+
+    code, out = call([])
+    check("issues: no stream at all is said so", code == 0
+          and "sample 8: YouTube lists no stream" in out, (code, out))
+
+    bare = fx.yt_stream(fx.ALIAS, "noData")
+    del bare["configuration_issues"]
+    bare["health_status"] = None
+    code, out = call([bare])
+    check("issues: a stream without health or issues still prints its line", code == 0
+          and "sample 8: YouTube 'e2e rtmp' active health=none issues: none" in out,
+          (code, out))
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -383,6 +418,7 @@ def main() -> int:
         unreadable_input_case(tmp)
         excuse_cases(tmp)
         recovery_cases()
+        issue_print_cases()
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall ingest-fault.ps1 cases pass")
     return 1 if FAILS else 0
 

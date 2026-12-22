@@ -625,6 +625,8 @@ jobs:
           echo "Bundled rs-delivery-linux: $size bytes"
           if [ "$size" -lt 1000000 ]; then echo "bundled binary suspiciously small ($size bytes)"; exit 1; fi
           (cd src-tauri && sha256sum rs-delivery-linux | awk '{printf "%s  rs-delivery-linux", $1}' > rs-delivery-linux.sha256)
+      - name: Bundle yt-dlp for the output watch (#467)
+        run: scripts/fetch-yt-dlp.sh src-tauri/yt-dlp
       - name: Install trunk, wasm-bindgen-cli and wasm-opt
         uses: taiki-e/install-action@v2
         with:
@@ -661,7 +663,8 @@ jobs:
           # Tauri writes the paths without a leading "./"; strip it if present.
           dpkg-deb -c "$deb" | awk '{print $6}' | sed 's#^\./##' > deb-files.txt
           for want in usr/bin/Restreamer usr/lib/Restreamer/www/index.html \
-                      usr/lib/Restreamer/rs-delivery-linux usr/lib/systemd/user/restreamer.service \
+                      usr/lib/Restreamer/rs-delivery-linux usr/lib/Restreamer/yt-dlp \
+                      usr/lib/systemd/user/restreamer.service \
                       usr/lib/systemd/system/restreamer-upgrade.service \
                       usr/lib/systemd/system/restreamer-upgrade.timer; do
             grep -qx "$want" deb-files.txt || { echo "MISSING in .deb: $want"; cat deb-files.txt; exit 1; }
@@ -675,6 +678,8 @@ jobs:
           dpkg-deb -f "$deb" Depends | grep -q ffmpeg || { echo ".deb does not depend on ffmpeg"; exit 1; }
           # #388: the control-room Chrome draws on Restreamer's own Xvfb display.
           dpkg-deb -f "$deb" Depends | grep -q xvfb || { echo ".deb does not depend on xvfb (#388)"; exit 1; }
+          # #467: yt-dlp runs with the box's python3.
+          dpkg-deb -f "$deb" Depends | grep -q python3 || { echo ".deb does not depend on python3 (#467)"; exit 1; }
           # #393: the box runs the operator WINDOW (Alt-Tab with OBS), not --headless.
           dpkg-deb -x "$deb" deb-root
           unit=deb-root/usr/lib/systemd/user/restreamer.service
@@ -1673,6 +1678,7 @@ jobs:
             'foreach ($s in $judgedStreams) {' \
             '$postStallBlips = 0' \
             '$postStallBlips = Get-PostStallBlips -Count $postStallBlips -Sample $i -StallCheckSample $stallCheckSample -Blip $ytBlip' \
+            'Write-YtSampleIssues -Streams @($yt.streams) -Sample $i' \
             '$deathsByEp = Get-NetPushDeaths -HostBase "http://127.0.0.1:8910" -EventId $eventId -Since $startTs -Dir $faultDir' \
             '$cnt = $deathsByEp[$k]'; do
             if ! grep -qxF -- "$needle" <<<"$STEP_LINES"; then
@@ -1687,6 +1693,13 @@ jobs:
           order=$(awk '/for \(\$i = 1; \$i -le \$samples; \$i\+\+\)/{inloop=1} inloop && /Invoke-IngestSever -HostBase/{print "sever"} inloop && /-Check log }$/{print "log"} inloop && /Invoke-IngestStall -HostBase/{print "stall"} inloop && /-Check stall }$/{print "stall-check"} inloop && /^ *try \{$/{print "try"; exit} inloop && /^ *continue$/{print "continue"; exit}' <<<"$STEP" | tr '\n' ' ')
           if [ "$order" != "sever log stall stall-check try " ]; then
             echo "ERROR (#469): the severs, the backup stall and their log checks must open each sample, before the first try / continue (got: $order)."
+            fail=1
+          fi
+          # What YouTube reports opens the blip branch, so the tolerated blip's
+          # `continue` can never skip the printout (#469, dev run 50401764232).
+          first_in_blip=$(grep -v '^#' <<<"$STEP_LINES" | grep -A1 -xF 'if ($ytBlip) {' | sed -n 2p)
+          if [ "$first_in_blip" != 'Write-YtSampleIssues -Streams @($yt.streams) -Sample $i' ]; then
+            echo "ERROR (#469): Write-YtSampleIssues must be the first statement of the YT blip branch (got: $first_in_blip)."
             fail=1
           fi
           tail_order=$(awk '/Write-Host "  sample \$i\/\$samples ok/{print "loop-end"} /-Check align$/{print "align"} /= Get-NetPushDeaths /{print "deaths"}' <<<"$STEP" | tr '\n' ' ')
@@ -5273,6 +5286,11 @@ jobs:
               }
             }
             if ($ytBlip) {
+              # #469: what YouTube itself reports for each stream, printed before
+              # the tolerated blip's `continue` skips the issue check below, so a
+              # health 'ok' after a deliberate sever can be told apart from drift
+              # (dev run 50401764232 attempt 2 said nothing about it).
+              Write-YtSampleIssues -Streams @($yt.streams) -Sample $i
               $postStallBlips = Get-PostStallBlips -Count $postStallBlips -Sample $i -StallCheckSample $stallCheckSample -Blip $ytBlip
               $consecutiveYtBlip += 1
               if ($consecutiveYtBlip -ge 2) {

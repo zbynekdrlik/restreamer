@@ -1,6 +1,7 @@
 //! #399: files (thumbnails) the operator puts into a control room.
 
 use super::*;
+use crate::control_room::uploads::*;
 use base64::engine::general_purpose::STANDARD;
 use rs_core::native_picker::NativeFilePicker;
 

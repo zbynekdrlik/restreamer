@@ -222,3 +222,33 @@ async fn the_frame_interval_is_cleared_when_the_stream_ends() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(state.ingest_gaps().snapshot().frame_interval_us, 0);
 }
+
+/// #467: the output watch hears every audio tag as it came, and only those.
+#[tokio::test(start_paused = true)]
+async fn the_audio_tags_reach_the_listener_of_the_ingest() {
+    let _wd = watchdog("the_audio_tags_reach_the_listener_of_the_ingest");
+    let state = InpointState::new();
+    let mut sound = state.sound().listen().unwrap();
+    let (event_tx, slot, mut log_rx) =
+        running_receiver(Arc::new(FlvChunkSink::new_null()), state.clone());
+    let tx = publish(&slot, &event_tx, &test_identifier());
+    next_accepted(&mut log_rx, Duration::from_secs(5))
+        .await
+        .expect("publish must be subscribed");
+    let tags: [&[u8]; 2] = [&[0xAF, 0, 0x12, 0x10], &[0xAF, 1, 0x21]];
+    for (k, tag) in (0..).zip(tags) {
+        tx.send(a_frame(ts30(k))).unwrap();
+        tx.send(FrameData::Audio {
+            timestamp: ts30(k),
+            data: bytes::BytesMut::from(tag),
+        })
+        .unwrap();
+    }
+    for tag in tags {
+        let got = tokio::time::timeout(Duration::from_secs(5), sound.recv()).await;
+        let got = got.expect("no audio tag").unwrap();
+        assert_eq!((got.lost, got.data.as_slice()), (0, tag));
+    }
+    assert!(sound.try_recv().is_err());
+    drop(tx);
+}

@@ -37,7 +37,12 @@ impl ShownTabs {
     }
 
     pub fn is_shown(&self, tab: &str) -> bool {
-        self.lock().contains_key(tab)
+        self.viewers(tab) > 0
+    }
+
+    /// How many relays show `tab` now.
+    pub fn viewers(&self, tab: &str) -> u32 {
+        self.lock().get(tab).copied().unwrap_or_default()
     }
 
     fn snapshot(&self) -> HashMap<String, u32> {

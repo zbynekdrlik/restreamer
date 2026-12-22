@@ -6,7 +6,7 @@
 //! Dashboard -> Chrome: `{"t":"m"}` mouse, `{"t":"k"}` key,
 //! `{"t":"paste","text"}`, `{"t":"copy"}`, `{"t":"nav","url"}`, `{"t":"back"}`,
 //! `{"t":"reload","hard"?}`, `{"t":"drawn"}` (the last frame was drawn: only
-//! then does Chrome get its ack and send the next), and
+//! then does the next one come, see [`super::pacing`]), and
 //! `{"t":"size","w","h"}` (the canvas size in CSS pixels: the page viewport
 //! follows it, so the room fills the operator's window at full sharpness).
 //! Anything else is dropped, and only the listed fields are forwarded.
@@ -29,8 +29,10 @@ use tokio_tungstenite::tungstenite::Message as TgMessage;
 use super::activity::{self, ACTIVITY_BINDING, activity_hook_source};
 use super::cdp::{self, Cdp, TargetInfo};
 use super::kiosk_picker::{BoxDialog, PickTarget, is_own_press, opens_box_dialog, spawn_pick};
+use super::pacing::{Frames, Timing};
 use super::page_hooks::{copy_hook_source, hls_cors_hook_source};
 use super::popups::{PopupEnd, PopupMove, popup_end, popup_message, popup_moves, switch_notices};
+use super::uploads::put_file;
 use super::visibility::{ShownTabs, hide_if_visible, hide_others};
 
 const MOUSE_FIELDS: &[&str] = &[
@@ -79,125 +81,6 @@ pub fn viewport(w: f64, h: f64) -> Value {
 pub const CLIP_BINDING: &str = "__restreamerCopy";
 /// The longest copied text relayed to the dashboard, in bytes.
 pub const CLIP_MAX: usize = 64 * 1024;
-
-/// The largest file the operator can put into a room (a thumbnail is a few MB).
-pub const FILE_MAX: usize = 20 * 1024 * 1024;
-/// How long an uploaded file stays on the box.
-pub const UPLOAD_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
-
-/// A file the dashboard sent into the room, and where it was dropped.
-#[derive(Debug, PartialEq)]
-pub struct Upload {
-    pub name: String,
-    pub bytes: Vec<u8>,
-    pub x: f64,
-    pub y: f64,
-}
-
-/// A safe file name for an uploaded file: one path component of ASCII
-/// letters, digits, `.`, `_` and `-`, no leading dot, at most 80 bytes with
-/// the end (the extension) kept.
-pub fn upload_name(name: &str) -> String {
-    let safe: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let safe = safe.trim_start_matches('.');
-    // ASCII only by now, so any byte offset is a char boundary.
-    let safe = &safe[safe.len().saturating_sub(80)..];
-    if safe.is_empty() {
-        "file".into()
-    } else {
-        safe.into()
-    }
-}
-
-/// The file in a dashboard `{t:"file"}` message.
-pub fn decode_file(v: &Value) -> Result<Upload, String> {
-    let b64 = v["b64"].as_str().ok_or("chýba obsah súboru")?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .map_err(|e| format!("poškodený súbor ({e})"))?;
-    if bytes.is_empty() {
-        return Err("prázdny súbor".into());
-    }
-    if bytes.len() > FILE_MAX {
-        return Err(format!("súbor je väčší ako {} MB", FILE_MAX >> 20));
-    }
-    Ok(Upload {
-        name: upload_name(v["name"].as_str().unwrap_or_default()),
-        bytes,
-        x: v["x"].as_f64().unwrap_or(0.0),
-        y: v["y"].as_f64().unwrap_or(0.0),
-    })
-}
-
-/// The CDP calls that put the file at `path` into the page: into the pending
-/// file chooser `chooser`, else dropped on the page at (x, y).
-pub fn file_actions(
-    path: &str,
-    chooser: Option<i64>,
-    x: f64,
-    y: f64,
-) -> Vec<(&'static str, Value)> {
-    if let Some(node) = chooser {
-        return vec![(
-            "DOM.setFileInputFiles",
-            json!({ "files": [path], "backendNodeId": node }),
-        )];
-    }
-    let data = json!({ "items": [], "files": [path], "dragOperationsMask": 1 });
-    ["dragEnter", "dragOver", "drop"]
-        .into_iter()
-        .map(|t| {
-            (
-                "Input.dispatchDragEvent",
-                json!({ "type": t, "x": x, "y": y, "data": data }),
-            )
-        })
-        .collect()
-}
-
-/// An upload of this age is past `max_age` (exactly `max_age` still stays).
-pub fn is_expired(age: std::time::Duration, max_age: std::time::Duration) -> bool {
-    age > max_age
-}
-
-/// Delete uploaded files older than `max_age`. A missing directory is fine.
-pub fn prune_uploads(dir: &std::path::Path, max_age: std::time::Duration) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in entries.flatten() {
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| is_expired(age, max_age));
-        if old && let Err(err) = std::fs::remove_file(e.path()) {
-            tracing::warn!(
-                "control rooms: cannot delete old upload {:?}: {err}",
-                e.path()
-            );
-        }
-    }
-}
-
-/// Write an uploaded file into `dir` under a unique name.
-fn store_upload(dir: &std::path::Path, up: &Upload) -> std::io::Result<std::path::PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    prune_uploads(dir, UPLOAD_MAX_AGE);
-    let path = dir.join(format!("{}-{}", uuid::Uuid::new_v4().simple(), up.name));
-    std::fs::write(&path, &up.bytes)?;
-    Ok(path)
-}
 
 /// The CDP method that sizes the page viewport.
 pub const SET_VIEWPORT: &str = "Emulation.setDeviceMetricsOverride";
@@ -337,56 +220,12 @@ pub fn same_document_url(m: &Value, main_frame: &str) -> Option<String> {
 /// How often the relay looks for tabs the room opened.
 const POPUP_POLL: std::time::Duration = std::time::Duration::from_secs(1);
 
-fn screencast_params() -> Value {
-    json!({ "format": "jpeg", "quality": 75, "maxWidth": MAX_VIEW_W, "maxHeight": MAX_VIEW_H })
-}
-
 /// Told every main-frame URL the page reaches.
 pub type UrlSink = Arc<dyn Fn(String) + Send + Sync>;
 
 /// [`relay_with`], keeping no URLs.
 pub async fn relay(client: WebSocket, cdp: Cdp, target_id: String, start_url: String) {
     relay_with(client, cdp, target_id, start_url, Arc::new(|_| {})).await;
-}
-
-/// Put the file of a dashboard `{t:"file"}` message into the page (#399):
-/// into the pending file chooser, else dropped where it was let go. Returns
-/// the reply for the dashboard, `file-done` or `file-error`.
-fn put_file(
-    v: &Value,
-    uploads: &std::path::Path,
-    chooser: &std::sync::Mutex<Option<i64>>,
-    call: &impl Fn(&str, Value),
-    tab: &str,
-) -> Value {
-    let up = match decode_file(v) {
-        Ok(up) => up,
-        Err(e) => {
-            tracing::warn!("control rooms: tab {tab}: file refused: {e}");
-            return json!({ "t": "file-error", "error": e });
-        }
-    };
-    let path = match store_upload(uploads, &up) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::error!(
-                "control rooms: tab {tab}: cannot store {} in {uploads:?}: {e}",
-                up.name
-            );
-            return json!({ "t": "file-error", "error": format!("súbor sa nedal uložiť ({e})") });
-        }
-    };
-    let node = chooser.lock().unwrap_or_else(|p| p.into_inner()).take();
-    let how = if node.is_some() { "chooser" } else { "drop" };
-    tracing::info!(
-        "control rooms: tab {tab}: {} ({} bytes) into the page by {how}",
-        up.name,
-        up.bytes.len()
-    );
-    for (method, params) in file_actions(&path.to_string_lossy(), node, up.x, up.y) {
-        call(method, params);
-    }
-    json!({ "t": "file-done", "name": up.name, "how": how })
 }
 
 /// [`relay_room`], with uploads in the system temp directory.
@@ -620,10 +459,6 @@ async fn relay_tab(
     // When the viewer last clicked or pressed a key in the page: only a
     // chooser that followed it opens the box's dialog (#414).
     let last_press: Arc<std::sync::Mutex<Option<std::time::Instant>>> = Arc::default();
-    // The screencast session of the frame the dashboard has not drawn yet.
-    // Chrome sends the next frame only after an ack, so acking on "drawn"
-    // paces the frames to the viewer (no queue grows behind a slow one).
-    let unacked: Arc<std::sync::Mutex<Option<i64>>> = Arc::default();
     // A file is being put into this tab right now.
     let uploading = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -687,7 +522,16 @@ async fn relay_tab(
     if let Some(size) = size {
         call(SET_VIEWPORT, size);
     }
-    call("Page.startScreencast", screencast_params());
+    // The pictures of this tab: the screencast, or screenshots while the
+    // viewer only watches (#465).
+    let frames = Arc::new(Frames::new(
+        Timing::default(),
+        to_page.clone(),
+        Arc::clone(&seq),
+        tab,
+        shown_tabs.clone(),
+    ));
+    frames.restart();
     if let Some(url) = navigate_to {
         call("Page.navigate", json!({ "url": url }));
     }
@@ -697,7 +541,7 @@ async fn relay_tab(
         let to_client = to_client.clone();
         let view = Arc::clone(view);
         let chooser = Arc::clone(&chooser);
-        let unacked = Arc::clone(&unacked);
+        let frames = Arc::clone(&frames);
         let (dialog, last_press, seq) = (dialog.clone(), Arc::clone(&last_press), Arc::clone(&seq));
         let (page_weak, viewer_weak) = (to_page.downgrade(), to_client.downgrade());
         let main_frame = tab.to_string();
@@ -712,6 +556,27 @@ async fn relay_tab(
                 if v.get("id").and_then(Value::as_u64) == Some(front_id) {
                     let (cdp, shown) = (hide_cdp.clone(), hide_shown.clone());
                     tokio::spawn(async move { hide_others(&cdp, &shown).await });
+                    continue;
+                }
+                if let Some(e) = v.get("error") {
+                    tracing::warn!(
+                        "control rooms: tab {main_frame}: Chrome refused request {}: {e}",
+                        v["id"]
+                    );
+                }
+                if let Some(shot) = frames.shot(&v) {
+                    if shot.resized {
+                        let size = view.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        if let Some(size) = size {
+                            call(SET_VIEWPORT, size);
+                            frames.restart();
+                        }
+                    }
+                    if let Some(jpeg) = shot.picture
+                        && to_client.send(AxMessage::Binary(jpeg.into())).is_err()
+                    {
+                        break;
+                    }
                     continue;
                 }
                 if let Some(u) = same_document_url(&v, &main_frame) {
@@ -729,6 +594,9 @@ async fn relay_tab(
                         jpeg,
                         session_id,
                     } => {
+                        if !frames.frame(session_id) {
+                            continue;
+                        }
                         if (w, h) != last {
                             last = (w, h);
                             let meta = json!({ "t": "meta", "w": w, "h": h }).to_string();
@@ -739,8 +607,6 @@ async fn relay_tab(
                         if to_client.send(AxMessage::Binary(jpeg.into())).is_err() {
                             break;
                         }
-                        // Acked when the dashboard reports it drawn.
-                        *unacked.lock().unwrap_or_else(|p| p.into_inner()) = Some(session_id);
                     }
                     PageOut::Url(u) => {
                         // A new document: a file chooser of the old one is gone.
@@ -761,7 +627,7 @@ async fn relay_tab(
                         if let Some(size) = size {
                             call(SET_VIEWPORT, size);
                         }
-                        call("Page.startScreencast", screencast_params());
+                        frames.restart();
                         on_url(u.clone());
                         let m = json!({ "t": "url", "url": u }).to_string();
                         if to_client.send(AxMessage::Text(m.into())).is_err() {
@@ -869,6 +735,7 @@ async fn relay_tab(
             }
         }
     };
+    let input_frames = Arc::clone(&frames);
     let (chooser_left, uploading_left) = (Arc::clone(&chooser), Arc::clone(&uploading));
     let tab = tab.to_string();
     let to_viewer = to_client.clone();
@@ -880,15 +747,10 @@ async fn relay_tab(
                 continue;
             };
             if v["t"] == "drawn" {
-                let pending = unacked.lock().unwrap_or_else(|p| p.into_inner()).take();
-                if let Some(session_id) = pending {
-                    call(
-                        "Page.screencastFrameAck",
-                        json!({ "sessionId": session_id }),
-                    );
-                }
+                input_frames.drawn();
                 continue;
             }
+            input_frames.input();
             if v["t"] == "close-popup" {
                 if is_popup {
                     return TabEnd::LeavePopup;
@@ -933,8 +795,7 @@ async fn relay_tab(
                     );
                     *view.lock().unwrap_or_else(|p| p.into_inner()) = Some(params.clone());
                     call(method, params);
-                    // The frames follow the new size from the next start on.
-                    call("Page.startScreencast", screencast_params());
+                    input_frames.resized();
                 } else {
                     call(method, params);
                 }
@@ -947,6 +808,7 @@ async fn relay_tab(
         e = from_page => e,
         e = from_client => e,
         e = follow_popups => e,
+        never = frames.pace() => match never {},
     };
     let chooser_pending = chooser_left
         .lock()

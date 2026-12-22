@@ -143,17 +143,13 @@ const BUNDLED_BINARY_NAME: &str = "rs-delivery-linux";
 /// bare-filename `bundle.resources` entry at `$INSTDIR\<name>` (candidate 1,
 /// the real one); the `resources/` subdir (candidate 2) is belt-and-braces
 /// against a future placement change and never hurts.
-fn bundled_candidates(exe_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+fn bundled_candidates(exe_dir: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
     vec![
-        exe_dir.join(BUNDLED_BINARY_NAME),
-        exe_dir.join("resources").join(BUNDLED_BINARY_NAME),
+        exe_dir.join(name),
+        exe_dir.join("resources").join(name),
         // The Linux .deb (stream-pp): the exe is /usr/bin/Restreamer and Tauri
         // puts `bundle.resources` under /usr/lib/<productName>/.
-        exe_dir
-            .join("..")
-            .join("lib")
-            .join("Restreamer")
-            .join(BUNDLED_BINARY_NAME),
+        exe_dir.join("..").join("lib").join("Restreamer").join(name),
     ]
 }
 
@@ -163,7 +159,12 @@ fn bundled_candidates(exe_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// installs, or an unexpected placement) so the caller falls back to the
 /// GitHub release.
 fn find_bundled_binary(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    bundled_candidates(exe.parent()?)
+    find_bundled(exe, BUNDLED_BINARY_NAME)
+}
+
+/// Where the install whose executable is `exe` has its bundled file `name`.
+pub(crate) fn find_bundled(exe: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    bundled_candidates(exe.parent()?, name)
         .into_iter()
         .find(|p| p.is_file())
 }
@@ -676,7 +677,7 @@ mod tests {
     #[test]
     fn bundled_candidates_are_relative_to_exe_dir() {
         let dir = std::path::Path::new("/opt/restreamer");
-        let c = bundled_candidates(dir);
+        let c = bundled_candidates(dir, BUNDLED_BINARY_NAME);
         assert!(c.contains(&dir.join("rs-delivery-linux")));
         assert!(c.contains(&dir.join("resources").join("rs-delivery-linux")));
     }
@@ -684,7 +685,7 @@ mod tests {
     #[test]
     fn bundled_candidates_include_the_linux_deb_resource_dir() {
         let dir = std::path::Path::new("/usr/bin");
-        let c = bundled_candidates(dir);
+        let c = bundled_candidates(dir, BUNDLED_BINARY_NAME);
         assert!(c.contains(&dir.join("../lib/Restreamer/rs-delivery-linux")));
     }
 

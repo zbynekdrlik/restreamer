@@ -102,6 +102,8 @@ pub struct AppState {
     /// Control rooms (#388): the box-hosted Chrome and the account mapping.
     /// Chrome starts only when a room is first opened.
     pub control_rooms: Arc<crate::control_room::ControlRooms>,
+    /// The watch of what YouTube gives to a viewer (#467).
+    pub output_watch: Arc<crate::output_watch::OutputWatch>,
     /// The dashboard's own HTTPS certificate state (#448): written by the
     /// ACME renewal task, read by `get_status`.
     pub tls: Arc<crate::acme::TlsState>,
@@ -194,6 +196,7 @@ impl AppState {
             control_rooms: Arc::new(crate::control_room::ControlRooms::new(
                 &rs_core::paths::data_dir(),
             )),
+            output_watch: Arc::default(),
             tls: Arc::new(crate::acme::TlsState::default()),
             rig,
             run_id: uuid::Uuid::new_v4().to_string(),

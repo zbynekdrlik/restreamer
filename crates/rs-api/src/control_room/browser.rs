@@ -323,8 +323,15 @@ pub fn scope_runner(under_systemd: bool, systemd_run: &Path) -> Option<PathBuf> 
 /// renderer (a "tab crashed" page), never the whole scope.
 pub const CHROME_SCOPE_PROPS: &[&str] = &["MemoryHigh=3G", "MemoryMax=3584M", "OOMPolicy=continue"];
 
+/// The nice value of the room Chrome and its Xvfb (#465): when the CPU is
+/// short, the program's OBS and its ingest come first. Not `CPUWeight`: that
+/// turns the cpu controller on for every unit of the session, OBS included,
+/// and Chrome moves its browser process to a scope of its own
+/// (`app-com.google.Chrome-<pid>.scope`), out of reach of our properties.
+pub const ROOM_NICE: &str = "--nice=10";
+
 /// The program and arguments that start `program args`, in a scope of its own
-/// (with `props`) when `systemd_run` is set.
+/// (with `props`, and [`ROOM_NICE`]) when `systemd_run` is set.
 pub fn scoped_command(
     systemd_run: Option<&Path>,
     what: &str,
@@ -335,7 +342,7 @@ pub fn scoped_command(
     let Some(runner) = systemd_run else {
         return (program.to_path_buf(), args.to_vec());
     };
-    let mut out: Vec<String> = ["--user", "--scope", "--collect", "--quiet"]
+    let mut out: Vec<String> = ["--user", "--scope", "--collect", "--quiet", ROOM_NICE]
         .iter()
         .map(|s| s.to_string())
         .collect();

@@ -73,7 +73,7 @@ as long as the items IT touches stay in the parent. `handlers.rs` went 955 →
 
 Five workspace commands carry `--locked` (#322). A stale lock fails Lint + Test +
 Test-integrity together within ~1 min. Regenerate in the SAME commit as the bump:
-`cargo update --workspace --offline` (diff must be exactly the 12 local member
+`cargo update --workspace --offline` (diff must be exactly the 13 local member
 versions — any transitive churn means you resolved online).
 `Restreamer.exe` is built from the separate `src-tauri/Cargo.lock`, which `cargo audit`
 never scans: repeat a SECURITY bump there (`cargo update -p <crate>@<old> --precise <new>`

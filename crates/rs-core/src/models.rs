@@ -594,6 +594,8 @@ pub struct InpointState {
     /// Ingest frame-gap counters (#368): arrival gaps and source-ts jumps,
     /// written lock-free by the `MediaReceiver`, read by `/status`.
     ingest_gaps: Arc<crate::ingest_gaps::IngestGapCounters>,
+    /// The ingested sound, for the watch of the outputs (#467).
+    sound: Arc<crate::ingest_sound::IngestSound>,
 }
 
 impl InpointState {
@@ -607,7 +609,13 @@ impl InpointState {
             ingest_skew_active: Arc::new(AtomicBool::new(false)),
             rtmp_bind_error: Arc::new(std::sync::Mutex::new(None)),
             ingest_gaps: Arc::default(),
+            sound: Arc::default(),
         }
+    }
+
+    /// The ingested sound (#467), shared by every clone.
+    pub fn sound(&self) -> &crate::ingest_sound::IngestSound {
+        &self.sound
     }
 
     /// The ingest frame-gap counters (#368), shared by every clone.
