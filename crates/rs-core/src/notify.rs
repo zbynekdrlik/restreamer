@@ -287,6 +287,10 @@ pub fn is_e2e_event_name(name: &str) -> bool {
     name.starts_with("E2E-")
 }
 
+/// The outage alert of an endpoint that sends nothing instead of the clip.
+const OUTAGE_WITHOUT_CLIP: &str = "⚠️ Výpadok potvrdený — zásoba streamu došla, na tento cieľ sa teraz neposiela nič. \
+     Keď sa zdroj vráti, vysielanie bude pokračovať, riešime.";
+
 /// Human, Slovak, operator-facing alert text for an outage action.
 fn slovak_text(action: Action) -> &'static str {
     match action {
@@ -559,7 +563,13 @@ impl OutageNotifier {
 /// Compose the alert content: the Slovak transition text, plus the endpoint
 /// alias when the row carries one.
 fn build_alert(action: Action, row: &AuditRow) -> DiscordAlert {
-    let mut content = slovak_text(action).to_string();
+    // #455: an endpoint that sends nothing shows the viewers no clip.
+    let silent = action == Action::RescueActivated && row.detail["clip"] == false;
+    let mut content = if silent {
+        OUTAGE_WITHOUT_CLIP.to_string()
+    } else {
+        slovak_text(action).to_string()
+    };
     if let Some(ep) = &row.endpoint {
         content.push_str(&format!(" (endpoint: {ep})"));
     }

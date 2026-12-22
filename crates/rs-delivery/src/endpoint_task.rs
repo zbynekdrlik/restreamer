@@ -352,6 +352,7 @@ async fn consumer_task<P: OutputProcessFactory>(
                                 &mut proc,
                                 &mut rust_pusher,
                                 push_target.backup_ingest,
+                                crate::outage_silence::tail_for(&buffer_state, &alias, &last_chunk_bytes, &last_keyframe_chunk),
                             )
                             .await;
                             break;
@@ -399,7 +400,7 @@ async fn consumer_task<P: OutputProcessFactory>(
                         // delivered the last chunk: stop sending until the
                         // source is back, then go on with a fresh session.
                         KeepaliveOutcome::SourceEnded(end) => {
-                            let tail = crate::source_end_tail::tail_for(&alias, &last_chunk_bytes, &last_keyframe_chunk);
+                            let tail = crate::source_end_tail::tail_for(&alias, &last_chunk_bytes, &last_keyframe_chunk, crate::source_end_tail::TAIL_HOLD);
                             last_keyframe_chunk = None;
                             let Some(c) = crate::source_end::idle_until_resume(
                                 &push_target, end, &mut rx, &mut stop_rx, &stats, &audit_ring, &mut rust_pusher, tail,
@@ -440,6 +441,7 @@ async fn consumer_task<P: OutputProcessFactory>(
                                 &mut rust_pusher,
                                 use_rust_pusher,
                                 push_target.backup_ingest,
+                                crate::outage_silence::tail_for(&buffer_state, &alias, &last_chunk_bytes, &last_keyframe_chunk),
                             )
                             .await;
                             match outcome {
@@ -514,6 +516,7 @@ async fn consumer_task<P: OutputProcessFactory>(
                             &mut proc,
                             &mut rust_pusher,
                             push_target.backup_ingest,
+                            crate::outage_silence::tail_for(&buffer_state, &alias, &last_chunk_bytes, &last_keyframe_chunk),
                         )
                         .await;
                         break;
@@ -552,6 +555,7 @@ async fn consumer_task<P: OutputProcessFactory>(
                         &mut rust_pusher,
                         use_rust_pusher,
                         push_target.backup_ingest,
+                        crate::outage_silence::tail_for(&buffer_state, &alias, &last_chunk_bytes, &last_keyframe_chunk),
                     )
                     .await;
                     match outcome {

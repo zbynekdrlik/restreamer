@@ -103,6 +103,16 @@ pub(crate) trait Pushable {
     fn mirrors(&self) -> bool {
         false
     }
+    /// #455: whether this pusher still puts bytes on a wire. `false` only for
+    /// an outage without the clip (`outage_silence`) whose publish ended: its
+    /// "pushes" must not count as successful ones.
+    fn sends(&self) -> bool {
+        true
+    }
+    /// #455: whether viewers see the rescue clip this pusher is handed.
+    fn shows_clip(&self) -> bool {
+        true
+    }
     /// #467: when the pusher's pacing clock reaches the end of its mapped
     /// timeline. `None` = no timeline yet, or unknown (a mock).
     fn timeline_end_at(&self) -> Option<tokio::time::Instant> {
