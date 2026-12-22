@@ -48,13 +48,6 @@ fn twin_config() -> PusherConfig {
     }
 }
 
-async fn free_addr() -> std::net::SocketAddr {
-    let probe = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind probe listener");
-    probe.local_addr().expect("probe local_addr")
-}
-
 async fn handshake(pusher: &mut RtmpPusher, sub_ready: tokio::sync::oneshot::Receiver<()>) {
     pusher.push_flv_bytes(&[]).await.expect("handshake failed");
     tokio::time::timeout(Duration::from_secs(5), sub_ready)

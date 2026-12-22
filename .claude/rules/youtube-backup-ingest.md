@@ -171,7 +171,8 @@ a ~2 s content hole. Three layers fix it; keep all three.
   `fast_delay_set`). Playwright: `e2e/fast-endpoint-state.spec.ts`.
 - Kill switch: host `delivery.youtube_backup_ingest` (default true) is sent
   per endpoint as `youtube_backup_ingest` (`build_vps_endpoint_entry`, init
-  AND add); a VPS payload without it keeps the backup ON.
+  AND add); a VPS payload without it keeps the backup ON. OFF on both boxes
+  by the owner's order (#470); the CI event always runs with it.
 - Limit: one VPS feeds both ingests (no protection against a VPS loss), and
   the backup is fed at the primary's cadence plus one chunk, so a primary
   stuck in a 30 s write timeout starves the backup after that chunk.

@@ -653,7 +653,7 @@ test(testName, async () => {
         // mixed-content problem, and asserts exactly the same thing.
         const body = await (
           await page.request.get(
-            "http://10.77.9.204:8910/api/v1/delivery/status/cached",
+            "http://stream-snv.lan:8910/api/v1/delivery/status/cached",
           )
         ).json();
         const ep = (body?.endpoints || []).find(

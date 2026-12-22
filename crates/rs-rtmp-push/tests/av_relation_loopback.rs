@@ -21,7 +21,6 @@ use av_flv::*;
 
 use rs_rtmp_push::{PusherConfig, RtmpPusher};
 use std::time::Duration;
-use tokio::net::TcpListener;
 
 /// Re-anchor path: same RTMP session, the chunker starts a new session
 /// (backward content ts). The new chunk opens with a video keyframe at 0 and
@@ -78,14 +77,7 @@ async fn reanchor_keeps_wire_av_relation_equal_to_content_relation() {
 /// 700 ms after the keyframe.
 #[tokio::test]
 async fn reconnect_keeps_wire_av_relation_equal_to_content_relation() {
-    let addr = {
-        let probe = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind probe listener");
-        let a = probe.local_addr().expect("probe local_addr");
-        drop(probe);
-        a
-    };
+    let addr = free_addr().await;
     let url = format!("rtmp://{addr}/live/rel");
 
     let (_recorded_a, server_a, sub_ready_a) = spawn_recording_xiu_server_at(addr).await;

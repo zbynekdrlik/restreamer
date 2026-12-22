@@ -45,31 +45,41 @@ pub struct RecordedTag {
 }
 
 // ---------------------------------------------------------------------------
+// Test addresses
+// ---------------------------------------------------------------------------
+
+/// An address for a server that binds it itself, now or after a restart
+/// (xiu takes an address string, never a bound listener).
+///
+/// Every call gets its own loopback host (127.x.y.z), so the port cannot be
+/// taken in between: other tests and outgoing connections use 127.0.0.1, and
+/// the host is unique per call and per process (#474).
+pub async fn free_addr() -> std::net::SocketAddr {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    assert!(n < 254, "one test process picks at most 254 addresses");
+    let [_, _, pid_hi, pid_lo] = std::process::id().to_be_bytes();
+    // 127.0.x.y is left alone: 127.0.0.1 is everybody's.
+    let host = std::net::Ipv4Addr::new(127, pid_hi | 0x80, pid_lo, n as u8 + 1);
+    let probe = TcpListener::bind((host, 0))
+        .await
+        .expect("bind probe listener");
+    probe.local_addr().expect("probe local_addr")
+}
+
+// ---------------------------------------------------------------------------
 // Simple xiu server (no recording subscriber)
 // ---------------------------------------------------------------------------
 
-/// Spin up a real xiu RTMP server bound to `127.0.0.1:0`.
+/// Spin up a real xiu RTMP server on a loopback address of its own.
 ///
 /// Returns the `rtmp://` URL the pusher should connect to (stream key
 /// `live/test`) and a `JoinHandle` that keeps the server alive for the
 /// duration of the test.
 ///
-/// Port-discovery strategy: bind a `TcpListener` to get an ephemeral port,
-/// capture the address, then drop the listener so xiu can bind to the same
-/// address.  There is a small TOCTOU window between the drop and xiu's
-/// `TcpListener::bind`; on a loopback interface this is negligible.  If it
-/// ever bites (see issue #148), set `RTMP_TEST_PORT` to a fixed port number
-/// as an escape hatch.
+/// The address comes from `free_addr`.
 pub async fn spawn_xiu_server() -> (String, tokio::task::JoinHandle<()>) {
-    // Discover an available ephemeral port.
-    let addr = {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind 127.0.0.1:0");
-        let a = listener.local_addr().expect("local_addr");
-        drop(listener); // release so xiu can bind
-        a
-    };
+    let addr = free_addr().await;
 
     // Build the StreamsHub and xiu RtmpServer.
     //
@@ -91,7 +101,7 @@ pub async fn spawn_xiu_server() -> (String, tokio::task::JoinHandle<()>) {
             _ = hub.run() => {}
             result = rtmp_server.run() => {
                 if let Err(e) = result {
-                    log::debug!("xiu test server stopped: {e}");
+                    eprintln!("[server] xiu test server stopped: {e}");
                 }
             }
         }
@@ -126,7 +136,7 @@ pub async fn spawn_xiu_server() -> (String, tokio::task::JoinHandle<()>) {
 /// 5. Return to the caller only after the `oneshot` fires (subscriber ready).
 ///
 /// Returns:
-/// - `url`          -- `rtmp://127.0.0.1:<port>/live/test` for the pusher
+/// - `url`          -- `rtmp://127.x.y.z:<port>/live/test` for the pusher
 /// - `recorded`     -- shared accumulator; filled by the subscriber task
 /// - `_server`      -- `JoinHandle` keeping the server + hub alive
 /// - `sub_ready_rx` -- fires when the subscriber has obtained its frame receiver
@@ -136,15 +146,7 @@ pub async fn spawn_recording_xiu_server() -> (
     tokio::task::JoinHandle<()>,
     tokio::sync::oneshot::Receiver<()>,
 ) {
-    // Discover an available ephemeral port (same TOCTOU caveat as spawn_xiu_server).
-    let addr = {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind 127.0.0.1:0");
-        let a = listener.local_addr().expect("local_addr");
-        drop(listener);
-        a
-    };
+    let addr = free_addr().await;
 
     let recorded: Arc<Mutex<Vec<RecordedTag>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -280,7 +282,7 @@ pub async fn spawn_recording_xiu_server() -> (
             _ = hub.run() => {}
             result = rtmp_server.run() => {
                 if let Err(e) = result {
-                    log::debug!("xiu recording test server stopped: {e}");
+                    eprintln!("[server] xiu recording test server stopped: {e}");
                 }
             }
         }
@@ -427,7 +429,7 @@ pub async fn spawn_recording_xiu_server_at(
             _ = hub.run() => {}
             result = rtmp_server.run() => {
                 if let Err(e) = result {
-                    log::debug!("xiu recording-at test server stopped: {e}");
+                    eprintln!("[server] xiu recording-at test server stopped: {e}");
                 }
             }
         }

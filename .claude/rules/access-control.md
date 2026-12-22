@@ -4,6 +4,7 @@ paths:
   - "crates/rs-api/src/router.rs"
   - "crates/rs-api/src/diag.rs"
   - "crates/rs-core/src/config_redact.rs"
+  - "crates/rs-core/src/config.rs"
 ---
 
 # Access control (`access.rs`) — invariants you must not break
@@ -78,3 +79,12 @@ parsed. Simulate a tunneled request from the box itself:
 curl.exe -s -o NUL -w "%{http_code}" -H "cf-connecting-ip: 203.0.113.7" `
   http://127.0.0.1:8910/api/v1/status      # expect 403
 ```
+
+## Adding a field to `Config`
+
+`GET` and `PATCH /api/v1/config` mask by default (`rs_core::config_redact`): a field whose name looks like a
+credential is masked, and only the short `READABLE_PATHS` list is exempt. A new field in
+`crates/rs-core/src/config.rs` fails `config_inventory_is_fully_classified` until it is in `CONFIG_INVENTORY`
+as masked or readable. Mask it unless it is clearly no credential, such as a name, an id, a path, a port or a
+flag. Do not add a list of masked fields to a handler: such a list went out of date twice and leaked live
+credentials.

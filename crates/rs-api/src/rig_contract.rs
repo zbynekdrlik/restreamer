@@ -14,7 +14,7 @@
 //! sits on the rig LAN.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{ConnectInfo, Request, State};
@@ -126,6 +126,50 @@ pub fn judge_event(event: Option<&StreamingEvent>, obs: Option<&ObsFacts>) -> Ve
     problems
 }
 
+/// How long the received byte count may stand still. A chunk is written
+/// every 2 s, so this is ten missed ones.
+const STANDSTILL: Duration = Duration::from_secs(20);
+
+/// Whether the program of the live event still arrives (#473): OBS can say
+/// it streams while nothing comes out of it. Compares the event's received
+/// bytes between two status reads, so it needs no poller of its own.
+#[derive(Debug, Default)]
+pub struct ArrivalWatch {
+    /// The event, its byte count, and when that count was first seen.
+    seen: Option<(i64, i64, Instant)>,
+}
+
+impl ArrivalWatch {
+    /// The problem to report, if the count stood still for [`STANDSTILL`].
+    pub fn judge(
+        &mut self,
+        event: Option<&StreamingEvent>,
+        obs: Option<&ObsFacts>,
+        now: Instant,
+    ) -> Option<String> {
+        let sending = obs.is_some_and(|o| o.connected && o.streaming);
+        let Some(event) = live_event(event).filter(|e| e.receiving_activated && sending) else {
+            self.seen = None;
+            return None;
+        };
+        let since = match self.seen {
+            Some((id, bytes, at)) if (id, bytes) == (event.id, event.received_bytes) => at,
+            _ => {
+                self.seen = Some((event.id, event.received_bytes, now));
+                now
+            }
+        };
+        let still = now.duration_since(since);
+        (still >= STANDSTILL).then(|| {
+            format!(
+                "event \"{}\": stream OBS says it streams, but nothing has arrived for {} s",
+                event.name,
+                still.as_secs()
+            )
+        })
+    }
+}
+
 /// Judge health from what `/api/v1/status` already reports, one plain line
 /// per problem. `extra` are problems found outside it (the machine file).
 pub fn judge(status: &ServiceStatus, extra: &[String]) -> (Health, Vec<String>) {
@@ -199,7 +243,18 @@ pub(crate) async fn contract_status(state: &AppState) -> Result<ContractStatus, 
         }
         None => None,
     };
-    let event_problems = judge_event(status.streaming_event.as_ref(), obs.as_ref());
+    let mut event_problems = judge_event(status.streaming_event.as_ref(), obs.as_ref());
+    event_problems.extend(
+        state
+            .arrival
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .judge(
+                status.streaming_event.as_ref(),
+                obs.as_ref(),
+                Instant::now(),
+            ),
+    );
     if !event_problems.is_empty() {
         health = Health::Bad;
         problems.extend(event_problems);

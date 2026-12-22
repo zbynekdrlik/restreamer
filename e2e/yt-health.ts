@@ -8,7 +8,7 @@ import type { Page } from "@playwright/test";
 
 export async function assertYtHealthGood(page: Page): Promise<void> {
   const ytStatus = await page.evaluate(async () => {
-    const res = await fetch("http://10.77.9.204:8910/api/v1/youtube/status");
+    const res = await fetch("http://stream-snv.lan:8910/api/v1/youtube/status");
     return res.json();
   });
   const activeStreams = (

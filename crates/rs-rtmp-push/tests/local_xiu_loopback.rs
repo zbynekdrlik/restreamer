@@ -12,7 +12,6 @@ use common::*;
 
 use rs_rtmp_push::{PusherConfig, RtmpPusher};
 use std::time::Duration;
-use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn handshake_completes_with_local_xiu_server() {
@@ -204,14 +203,7 @@ async fn publish_rejected_on_invalid_stream_key() {
 #[tokio::test]
 async fn monotonic_ts_across_reconnect() {
     // --- Step 1: discover ephemeral port ------------------------------------
-    let addr = {
-        let probe = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind probe listener");
-        let a = probe.local_addr().expect("probe local_addr");
-        drop(probe);
-        a
-    };
+    let addr = free_addr().await;
 
     let url = format!("rtmp://{}/live/rec", addr);
 

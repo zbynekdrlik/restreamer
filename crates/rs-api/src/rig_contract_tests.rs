@@ -770,3 +770,91 @@ async fn a_ci_event_never_makes_the_status_bad() {
     assert_eq!(body["health"], "ok", "{body}");
     assert_eq!(body["event_live"], false);
 }
+
+// --- #473: OBS says it streams, but nothing arrives ------------------------
+
+#[test]
+fn bytes_that_stand_still_during_an_event_are_a_problem() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let ev = |bytes: i64| StreamingEvent {
+        received_bytes: bytes,
+        ..event("Nedeľa PP", true, true)
+    };
+    let mut w = ArrivalWatch::default();
+    assert_eq!(w.judge(Some(&ev(10)), Some(&ON_AIR), at(0)), None);
+    assert_eq!(w.judge(Some(&ev(10)), Some(&ON_AIR), at(19)), None);
+    assert_eq!(
+        w.judge(Some(&ev(10)), Some(&ON_AIR), at(20)).as_deref(),
+        Some(r#"event "Nedeľa PP": stream OBS says it streams, but nothing has arrived for 20 s"#)
+    );
+    // It moves again: fine at once, and the time counts from there.
+    assert_eq!(w.judge(Some(&ev(11)), Some(&ON_AIR), at(30)), None);
+    assert_eq!(w.judge(Some(&ev(11)), Some(&ON_AIR), at(49)), None);
+    assert!(w.judge(Some(&ev(11)), Some(&ON_AIR), at(50)).is_some());
+    // Another event with the same count starts its own time.
+    let other = StreamingEvent { id: 2, ..ev(11) };
+    assert_eq!(w.judge(Some(&other), Some(&ON_AIR), at(60)), None);
+}
+
+#[test]
+fn a_standstill_counts_only_while_obs_streams_into_a_receiving_event() {
+    let t0 = Instant::now();
+    let late = t0 + Duration::from_secs(60);
+    let ev = event("Nedeľa PP", true, true);
+    let not_streaming = ObsFacts {
+        streaming: false,
+        ..ON_AIR
+    };
+    let gone = ObsFacts {
+        connected: false,
+        ..ON_AIR
+    };
+    for (e, obs) in [
+        (Some(event("Nedeľa PP", false, true)), Some(ON_AIR)),
+        (Some(event("E2E-Test", true, true)), Some(ON_AIR)),
+        (None, Some(ON_AIR)),
+        (Some(ev.clone()), Some(not_streaming)),
+        (Some(ev.clone()), Some(gone)),
+        (Some(ev.clone()), None),
+    ] {
+        let mut w = ArrivalWatch::default();
+        assert_eq!(w.judge(Some(&ev), Some(&ON_AIR), t0), None);
+        assert_eq!(w.judge(e.as_ref(), obs.as_ref(), late), None, "{e:?}");
+        // The pause forgot the old time.
+        assert_eq!(w.judge(Some(&ev), Some(&ON_AIR), late), None, "{e:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_status_is_bad_while_nothing_arrives_from_a_streaming_obs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    with_obs(
+        &state,
+        Some(crate::obs::ObsState {
+            connected: true,
+            streaming: true,
+            recording: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    add_event(&state, "Nedeľa PP", true, false).await;
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "ok", "{body}");
+
+    // The first read was 21 s ago and the count is the same.
+    {
+        let mut w = state.arrival.lock().unwrap();
+        let (_, _, seen) = w.seen.as_mut().expect("the read was kept");
+        *seen = seen.checked_sub(Duration::from_secs(21)).unwrap();
+    }
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "bad", "{body}");
+    let problem = body["problems"][0].as_str().unwrap();
+    assert!(
+        problem.contains("nothing has arrived for 21 s"),
+        "{problem}"
+    );
+}
