@@ -111,6 +111,8 @@ pub struct AppState {
     /// process; the runtime loads the stored state into it before the ingest
     /// starts, and hands it to the ingest loop and the pollers.
     pub rig: Arc<rs_core::rig::RigSwitch>,
+    /// Whether the live event's program still arrives (#473).
+    pub arrival: Arc<std::sync::Mutex<crate::rig_contract::ArrivalWatch>>,
     /// Changes on every start of the process (contract `run_id`).
     pub run_id: String,
     /// The machine identity file mediabox writes (contract §2). Tests point
@@ -199,6 +201,7 @@ impl AppState {
             output_watch: Arc::default(),
             tls: Arc::new(crate::acme::TlsState::default()),
             rig,
+            arrival: Arc::default(),
             run_id: uuid::Uuid::new_v4().to_string(),
             machine_file: PathBuf::from(rs_core::rig::MACHINE_FILE),
         }
