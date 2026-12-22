@@ -61,3 +61,21 @@ async fn an_unknown_endpoint_and_a_wrong_token_are_refused() {
     );
     assert!(state.endpoints.read().await["yt"].outage_clip());
 }
+
+/// An older host sends no `outage_clip`: its endpoints keep the clip.
+#[test]
+fn a_payload_without_the_choice_keeps_the_clip() {
+    let clip = |mut cfg: serde_json::Value, choice: Option<bool>| {
+        if let Some(choice) = choice {
+            cfg["outage_clip"] = choice.into();
+        }
+        serde_json::from_value::<crate::api::EndpointConfig>(cfg)
+            .unwrap()
+            .outage_clip
+    };
+    let cfg = serde_json::json!({
+        "alias": "yt", "service_type": "YT_RTMP", "stream_key": "k",
+    });
+    assert!(clip(cfg.clone(), None));
+    assert!(!clip(cfg, Some(false)));
+}

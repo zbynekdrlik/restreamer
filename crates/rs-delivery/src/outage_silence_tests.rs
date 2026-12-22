@@ -13,9 +13,15 @@ use crate::rust_rescue_push::{RescuePushMode, rust_rescue_push_with_pusher};
 
 const CLIP: &[u8] = b"the rescue clip";
 
+const SPAN: rs_rtmp_push::WireSpan = rs_rtmp_push::WireSpan {
+    first_ts_ms: 1,
+    last_ts_ms: 1_000,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Did {
     Push(Vec<u8>),
+    Close,
     Finish,
 }
 
@@ -46,7 +52,9 @@ impl Pushable for Live {
             Upstream::Hangs => std::future::pending().await,
         }
     }
-    async fn close(&mut self) {}
+    async fn close(&mut self) {
+        self.did.lock().unwrap().push(Did::Close);
+    }
     async fn finish(&mut self) {
         self.did.lock().unwrap().push(Did::Finish);
         // Like the real one: a full send buffer blocks its unpublish too.
@@ -61,7 +69,10 @@ impl Pushable for Live {
         -3
     }
     fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
-        Vec::new()
+        vec![rs_rtmp_push::AvInvariantEvent::Restored { delta_ms: 5 }]
+    }
+    fn last_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
+        Some(SPAN)
     }
 }
 
@@ -156,6 +167,34 @@ async fn finish_ends_the_live_publish_once() {
     p.finish().await;
     assert_eq!(*did.lock().unwrap(), vec![Did::Finish]);
     assert!(!p.sends());
+}
+
+/// What the live session measured is passed on while there is one.
+#[tokio::test(start_paused = true)]
+async fn the_live_sessions_measurements_pass_through() {
+    let (live, _) = live(Upstream::Takes);
+    let mut p = Silence::new("ep", live, vec![seg(1)]);
+    assert_eq!(p.last_wire_span(), Some(SPAN));
+    assert!(matches!(
+        p.take_av_invariant_events()[..],
+        [rs_rtmp_push::AvInvariantEvent::Restored { delta_ms: 5 }]
+    ));
+    p.finish().await;
+    assert_eq!(p.last_wire_span(), None);
+    assert!(p.take_av_invariant_events().is_empty());
+}
+
+/// The rescue loop force-closes a pusher by `close`: it must reach the live
+/// session, and find nothing once the publish has ended.
+#[tokio::test(start_paused = true)]
+async fn close_reaches_the_live_session() {
+    let (live, did) = live(Upstream::Takes);
+    let mut p = Silence::new("ep", live, vec![seg(1)]);
+    p.close().await;
+    assert_eq!(*did.lock().unwrap(), vec![Did::Close]);
+    p.finish().await;
+    p.close().await;
+    assert_eq!(*did.lock().unwrap(), vec![Did::Close, Did::Finish]);
 }
 
 #[test]
