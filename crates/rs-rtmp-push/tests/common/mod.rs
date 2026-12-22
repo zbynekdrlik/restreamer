@@ -45,6 +45,18 @@ pub struct RecordedTag {
 }
 
 // ---------------------------------------------------------------------------
+// Test addresses
+// ---------------------------------------------------------------------------
+
+/// An address for a server that binds it itself, now or after a restart.
+pub async fn free_addr() -> std::net::SocketAddr {
+    let probe = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind probe listener");
+    probe.local_addr().expect("probe local_addr")
+}
+
+// ---------------------------------------------------------------------------
 // Simple xiu server (no recording subscriber)
 // ---------------------------------------------------------------------------
 
@@ -62,14 +74,7 @@ pub struct RecordedTag {
 /// as an escape hatch.
 pub async fn spawn_xiu_server() -> (String, tokio::task::JoinHandle<()>) {
     // Discover an available ephemeral port.
-    let addr = {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind 127.0.0.1:0");
-        let a = listener.local_addr().expect("local_addr");
-        drop(listener); // release so xiu can bind
-        a
-    };
+    let addr = free_addr().await;
 
     // Build the StreamsHub and xiu RtmpServer.
     //
@@ -137,14 +142,7 @@ pub async fn spawn_recording_xiu_server() -> (
     tokio::sync::oneshot::Receiver<()>,
 ) {
     // Discover an available ephemeral port (same TOCTOU caveat as spawn_xiu_server).
-    let addr = {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind 127.0.0.1:0");
-        let a = listener.local_addr().expect("local_addr");
-        drop(listener);
-        a
-    };
+    let addr = free_addr().await;
 
     let recorded: Arc<Mutex<Vec<RecordedTag>>> = Arc::new(Mutex::new(Vec::new()));
 

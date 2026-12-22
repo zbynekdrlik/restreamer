@@ -498,7 +498,9 @@ mod tests {
             }
         );
         config.delivery.youtube_backup_ingest = false;
-        assert!(!VpsEndpointSwitches::for_event(&config, "E2E-Test").youtube_backup_ingest);
+        // #470: the boxes run without the backup; the CI gate still tests it.
+        assert!(VpsEndpointSwitches::for_event(&config, "E2E-Test").youtube_backup_ingest);
+        assert!(!VpsEndpointSwitches::for_event(&config, "Nedeľa 10:00").youtube_backup_ingest);
         assert!(fault_injection_enabled("E2E-Test", "E2E-Test"));
         assert!(!fault_injection_enabled("E2E-Test-2", "E2E-Test"));
         assert!(

@@ -28,7 +28,6 @@ use rs_rtmp_push::{
 };
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
 /// One chunk of a scenario: content ts span in ms and its publisher session.
@@ -122,13 +121,6 @@ fn twin_config() -> PusherConfig {
         keep_mapping_on_reconnect: true,
         ..PusherConfig::default()
     }
-}
-
-async fn free_addr() -> std::net::SocketAddr {
-    let probe = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind probe listener");
-    probe.local_addr().expect("probe local_addr")
 }
 
 async fn handshake(pusher: &mut RtmpPusher, sub_ready: tokio::sync::oneshot::Receiver<()>) {

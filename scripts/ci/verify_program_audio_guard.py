@@ -94,7 +94,7 @@ def check_obs_stream(root: Path) -> list[str]:
     return errs
 
 
-SAMPLER_DEFAULT = "http://strih-snv.lan:8891/program-audio.json"
+SAMPLER_DEFAULT = "http://stream-snv.lan:8891/program-audio.json"
 
 
 def check_guard_file(root: Path) -> list[str]:
@@ -428,7 +428,7 @@ GUARD_MUTATIONS: list[tuple[str, str, str, str]] = [
      "sets $script:ProgramAudioOrphaned before it"),
     ("the watchdog exits as an orphan while its job lives", '      Write-ProgramAudioLog "ok"',
      '      Write-ProgramAudioLog "ok"\n      Invoke-ProgramAudioOrphanExit "x"', "must sit right under"),
-    ("the sampler default goes back to a typed-in IP", 'return "http://strih-snv.lan:8891/program-audio.json"',
+    ("the sampler default goes back to a typed-in IP", 'return "http://stream-snv.lan:8891/program-audio.json"',
      'return "http://10.77.9.22:8891/program-audio.json"', "must default to"),
     ("a non-CI event is added to the CI list", '$script:ProgramAudioCiEvents = @("E2E-Test", "E2E-FB-Test")',
      '$script:ProgramAudioCiEvents = @("E2E-Test", "E2E-FB-Test", "Nedelna bohosluzba")', "must equal the OBS-streaming"),
