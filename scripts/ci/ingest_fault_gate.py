@@ -50,6 +50,11 @@ This script judges what the VPS did with it.
           proof of it, and when ANY active stream of the alias carries
           something else nothing is excused (the caller drops by title).
           Everything not excused is judged by the gate as usual.
+  severed The same for a sample between the first sever and the stall: only the
+          grade excuse. YouTube grades a stream 'ok' instead of 'good' for a
+          while around an ingest's death (#476). 'ok' with no issue, or with
+          only GRADE_NOTES, is excused, here and inside the stall window; 'bad',
+          'noData' and every real issue are not.
   deaths  The host audit rows: each primary `fault_injected` row EXCUSES the
           one `endpoint_rtmp_push_died` row of its endpoint that it caused,
           and each backup one must match an `endpoint_backup_push_died` row
@@ -117,6 +122,8 @@ STARVED = "videoIngestionStarved"
 # YouTube may add these to the starvation (dev run 51196643366, at the same
 # 19.25 Mbps as the green runs). Alone they are never excused.
 STARVED_COMPANIONS = frozenset({"bitrateLow", "audioBitrateLow"})
+# Issues that may stand next to the grade 'ok' after a planned death (#476).
+GRADE_NOTES = frozenset({"typeUnspecified", "audioBitrateLow"})
 # A primary death is written when the failed push returns, which can race the
 # handler's `fault_injected` row by a moment either way.
 DEATH_SLACK = timedelta(seconds=5)
@@ -401,8 +408,9 @@ def judge_stall(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str]
     return fails, summary
 
 
-def judge_starved(doc: object, alias: str) -> dict:
-    """The active streams of `alias` whose issues are only the starvation and its companions."""
+def judge_starved(doc: object, alias: str, stalled: bool) -> dict:
+    """The active streams of `alias` that a planned fault explains: the grade 'ok'
+    after a sever, and with `stalled` only the starvation and its companions."""
     if not isinstance(doc, dict) or not isinstance(doc.get("streams"), list):
         raise InputError("the YouTube status is not {\"streams\": [...]}")
     excused, judged = [], 0
@@ -416,7 +424,8 @@ def judge_starved(doc: object, alias: str) -> dict:
             raise InputError(f"unreadable configuration_issues of '{alias}': {issues!r}")
         types = [str(x.get("type")) for x in issues]
         health = str(s.get("health_status"))
-        if STARVED in types and set(types) <= STARVED_COMPANIONS | {STARVED}:
+        starved = stalled and STARVED in types and set(types) <= STARVED_COMPANIONS | {STARVED}
+        if starved or (health == "ok" and set(types) <= GRADE_NOTES):
             excused.append({"title": alias, "health": health, "issues": types})
         elif health != "good" or types:
             judged += 1
@@ -545,6 +554,9 @@ def main(argv: list[str] | None = None) -> int:
     sv = sub.add_parser("starved", help="name the stream whose starvation the stall explains")
     sv.add_argument("--youtube", required=True, help="the host /api/v1/youtube/status JSON")
     sv.add_argument("--alias", required=True, help="the stalled endpoint (= its stream title)")
+    se = sub.add_parser("severed", help="name the stream whose grade ok a sever explains")
+    se.add_argument("--youtube", required=True, help="the host /api/v1/youtube/status JSON")
+    se.add_argument("--alias", required=True, help="the severed endpoint (= its stream title)")
     de = sub.add_parser("deaths", help="match the injected deaths, print the excused counts")
     de.add_argument("--faults", required=True, help="host audit JSON, action fault_injected")
     de.add_argument("--deaths", required=True, help="host audit JSON, endpoint_rtmp_push_died")
@@ -557,8 +569,9 @@ def main(argv: list[str] | None = None) -> int:
             facts = collect(log_messages(read_json(args.log)), args.alias)
             judge = {"log": judge_log, "align": judge_align, "stall": judge_stall}[args.cmd]
             return report(*judge(facts, args.alias, args.min_common))
-        if args.cmd == "starved":
-            return report([], judge_starved(read_json(args.youtube), args.alias))
+        if args.cmd in ("starved", "severed"):
+            return report([], judge_starved(read_json(args.youtube), args.alias,
+                                            args.cmd == "starved"))
         faults = audit_rows(read_json(args.faults), "fault_injected")
         primary = audit_rows(read_json(args.deaths), "endpoint_rtmp_push_died")
         backup = audit_rows(read_json(args.backup_deaths), "endpoint_backup_push_died")

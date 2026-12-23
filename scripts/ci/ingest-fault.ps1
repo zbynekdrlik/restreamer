@@ -141,7 +141,8 @@ function Get-NetPushDeaths {
 # Inside the stall window: the titles of the YouTube streams whose issue is the
 # backup's injected hole (videoIngestionStarved on the stalled endpoint's
 # stream, at most with YouTube's bitrate advice, and no other active stream of that title with anything
-# else; ingest_fault_gate.py starved decides). The caller judges every other
+# else; ingest_fault_gate.py starved decides). -Window severed, between the first
+# sever and the stall, excuses only YouTube's grade 'ok' of that stream (#476). The caller judges every other
 # stream as usual, and the stall check at the window's end proves the primary
 # kept real time over the same span. Emits zero or more titles.
 function Get-StallExcusedStreams {
@@ -149,11 +150,12 @@ function Get-StallExcusedStreams {
     [Parameter(Mandatory = $true)]$Status,
     [Parameter(Mandatory = $true)][string]$Alias,
     [Parameter(Mandatory = $true)][string]$Dir,
-    [Parameter(Mandatory = $true)][int]$Sample
+    [Parameter(Mandatory = $true)][int]$Sample,
+    [ValidateSet("severed", "starved")][string]$Window = "starved"
   )
   $file = Join-Path $Dir "youtube-status-$Sample.json"
   $Status | ConvertTo-Json -Depth 8 | Set-Content -Path $file -Encoding utf8
-  $out = python3 $script:IngestFaultGate starved --youtube $file --alias $Alias
+  $out = python3 $script:IngestFaultGate $Window --youtube $file --alias $Alias
   if ($LASTEXITCODE -ne 0) {
     throw "FAILED: (#469) the stall excuse could not read the YouTube status of sample $Sample (exit $LASTEXITCODE, reasons above)"
   }
@@ -161,7 +163,8 @@ function Get-StallExcusedStreams {
   $result = $out | Out-String | ConvertFrom-Json
   foreach ($e in @($result.excused)) {
     if ($null -eq $e) { continue }
-    Write-Host "  sample ${Sample}: #469 excused: '$($e.title)' health=$($e.health) issues=$(@($e.issues) -join ',') (the injected backup stall's hole; the stall check proves the primary kept real time)"
+    $why = if ($e.health -eq "ok") { "a planned death; the log check proves the twin pushed every chunk" } else { "the injected backup stall's hole; the stall check proves the primary kept real time" }
+    Write-Host "  sample ${Sample}: #469 excused: '$($e.title)' health=$($e.health) issues=$(@($e.issues) -join ',') ($why)"
     [string]$e.title
   }
 }

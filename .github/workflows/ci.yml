@@ -1672,6 +1672,7 @@ jobs:
             'if ($i -eq $stallCheckSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check stall }' \
             'Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check align' \
             '$stallExcused = @()' \
+            'if ($i -ge 3 -and $i -lt $stallSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i -Window severed) }' \
             'if ($i -ge $stallSample -and $i -le $stallCheckSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i) }' \
             '$judgedStreams = @($activeStreams | Where-Object { $stallExcused -notcontains [string]$_.title })' \
             '$badHealth = @($judgedStreams | Where-Object { $_.health_status -ne "good" })' \
@@ -5270,6 +5271,8 @@ jobs:
             # #469: inside the stall window, the stalled stream's starvation alone is
             # excused (see above); every other stream and issue is judged as usual.
             $stallExcused = @()
+            # #476: YouTube's grade 'ok' of that stream after a sever, before the stall.
+            if ($i -ge 3 -and $i -lt $stallSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i -Window severed) }
             if ($i -ge $stallSample -and $i -le $stallCheckSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i) }
             $judgedStreams = @($activeStreams | Where-Object { $stallExcused -notcontains [string]$_.title })
             # A single transient YT blip (no active stream, or health momentarily

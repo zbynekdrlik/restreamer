@@ -423,6 +423,10 @@ does, and a #467-class regression turns it red.
   sample (`Get-PostStallBlips`; the general one-blip tolerance alone let
   bad/good/bad pass forever). Review of 31ebc614..b8e0ab3f, fixed in the
   next RED/GREEN pair.
+- **YouTube grades the stream `ok` for a while around a planned death** (run
+  50401764232, and a test broadcast ~95 s after the backup's death, #476).
+  From the first sever to the stall check that grade is excused on the
+  severed stream, alone or with `typeUnspecified` / `audioBitrateLow` only.
 - **The parsed lines have ONE golden copy:**
   `tests/ci/fixtures/vps_log_lines.json` (a `chunk_push`, a
   `fault_injected`, a carries, a re-send, a `fault_stalled` and a
