@@ -495,7 +495,15 @@ def starved_cases(tmp: Path) -> None:
     check("starved: a good stream without issues needs no excuse", code == 0
           and excused(out) == [], (code, out, err))
 
-    for types, name in (((starved, "bitrateLow"), "starved + bitrateLow"),
+    # Dev run 51196643366: YouTube added its two bitrate advices to the same hole.
+    for types in ((starved, "bitrateLow", "audioBitrateLow"), ("bitrateLow", starved)):
+        code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", *types)])
+        check(f"starved: {'+'.join(types)} is the stall's hole -> excused", code == 0
+              and titles(out) == [ALIAS], (code, out, err))
+
+    for types, name in ((("bitrateLow", "audioBitrateLow"), "a low bitrate without starvation"),
+                        ((starved, "videoIngestionFasterThanRealtime"), "starved + too fast"),
+                        ((starved, "bitrateLow", "videoResolutionMismatch"), "starved + mismatch"),
                         (("videoIngestionFasterThanRealtime",), "faster than real time"),
                         (("videoResolutionMismatch",), "a primary/backup mismatch")):
         code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", *types)])

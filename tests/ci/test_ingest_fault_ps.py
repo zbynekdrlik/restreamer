@@ -333,7 +333,12 @@ def excuse_cases(tmp: Path) -> None:
           and "sample 15: #469 excused: 'e2e rtmp' health=bad issues=videoIngestionStarved" in out,
           (code, out))
 
-    code, out = call([fx.yt_stream(fx.ALIAS, "bad", starved, "bitrateLow")])
+    code, out = call([fx.yt_stream(fx.ALIAS, "bad", starved, "bitrateLow", "audioBitrateLow")])
+    check("excuse: YouTube's bitrate advice next to the starvation is excused with it", code == 0
+          and "titles=[e2e rtmp] count=1" in out
+          and "issues=videoIngestionStarved,bitrateLow,audioBitrateLow" in out, (code, out))
+
+    code, out = call([fx.yt_stream(fx.ALIAS, "bad", starved, "videoResolutionMismatch")])
     check("excuse: any other issue -> nothing excused", code == 0
           and "titles=[] count=0" in out and "#469 excused" not in out, (code, out))
 
