@@ -27,15 +27,22 @@ pub(crate) struct IngestRest {
 impl IngestRest {
     pub(crate) fn begin(&mut self, now: Instant) {
         self.until = Some(now + INGEST_REST);
+        tracing::info!(
+            rest_secs = INGEST_REST.as_secs(),
+            "a YouTube ingest that was on air died: it stays away while its twin carries (#476)"
+        );
     }
 
     /// Whether the ingest skips its next chunk. The rest ends for good when
-    /// its time is over or the twin is not `carrying` any more: with both
+    /// its time is over or the twin does not deliver any more: with both
     /// ingests away a jump beats darkness.
-    pub(crate) fn holds(&mut self, now: Instant, carrying: bool) -> bool {
-        let holds = carrying && self.until.is_some_and(|until| now < until);
-        if !holds {
-            self.until = None;
+    pub(crate) fn holds(&mut self, now: Instant, twin_delivers: bool) -> bool {
+        let holds = twin_delivers && self.until.is_some_and(|until| now < until);
+        if !holds && self.until.take().is_some() {
+            tracing::info!(
+                twin_delivers,
+                "the YouTube ingest that died comes back with this chunk (#476)"
+            );
         }
         holds
     }

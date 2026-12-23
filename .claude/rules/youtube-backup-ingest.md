@@ -2,6 +2,7 @@
 paths:
   - "crates/rs-delivery/src/backup_mirror.rs"
   - "crates/rs-delivery/src/backup_mirror_tests.rs"
+  - "crates/rs-delivery/src/ingest_rest.rs"
   - "crates/rs-delivery/src/backup_mirror_aligned_tests.rs"
   - "crates/rs-delivery/src/endpoint_task_resend_tests.rs"
   - "crates/rs-rtmp-push/tests/aligned_reconnect_loopback.rs"
@@ -111,6 +112,16 @@ a ~2 s content hole. Three layers fix it; keep all three.
   `shutdown()` closes both and awaits the backup task; the rescue paths use
   it before building the next pusher on the same key (no overlap). Dropping
   the tee aborts the backup task.
+- **An ingest that died stays away for a minute while its twin carries**
+  (`ingest_rest.rs`, #476). YouTube joins a session that is back within
+  seconds to the dead one, with the hole of the unsent chunk rest: a jump
+  forward in the finished video and a jump back when it later changes over to
+  the twin (54 and 11 pictures, 23.12.2026). Re-sending the chunk repeats
+  pictures instead. Measure such a change on a finished YouTube video with
+  numbered pictures; VPS logs and stream health were green throughout. While
+  it rests, chunks only move its mapping, and the primary's calls still take
+  their real time, because the consumer runs at their pace. The rest ends at
+  once when the twin stops delivering.
 - **`finish()` is the endpoint's END** (#424): the source end (#408) and the
   consumer's stop. The primary sends FCUnpublish + deleteStream and waits up to
   `FINISH_MAX_WAIT` (15 s) until the socket's unacknowledged bytes
@@ -340,8 +351,8 @@ does, and a #467-class regression turns it red.
   the exception display at the terminal width (`ingest-fault.ps1:97 ... faul …`
   on the next line), so a long expected message never matches the captured
   output; match `FAILED: (#469) the injected deaths do not match`, not the
-  whole sentence. Sample 6 severs the primary of
-  `e2e rtmp`, sample 8 (60 s later) its backup, both first in the sample so a
+  whole sentence. Sample 3 severs the primary of
+  `e2e rtmp`, sample 7 (2 min later, after the primary's rest) its backup, both first in the sample so a
   tolerated YT blip's `continue` never skips them. A 409 `no_live_session`
   (the ingest is between two sessions) gets ONE retry 5 s later; any other
   refusal fails at once. Sample 11 fetches the VPS `/api/logs?limit=20000` and
@@ -349,7 +360,8 @@ does, and a #467-class regression turns it red.
   first), every chunk id pushed on both ingests at the SAME `first_ts` (the
   whole log, not only the fault window), >= 5 ids on both ingests after each
   sever, a "the backup ingest carries the failed chunk" line and no
-  "re-sending the failed chunk" line for the endpoint. An eviction gap after a
+  "re-sending the failed chunk" line for the endpoint, and each severed ingest
+  away for 55-70 s with its twin pushing every chunk of that time (#476). An eviction gap after a
   sever fails the check (the window is incomplete). After the loop,
   `ingest_fault_gate.py align` re-checks the alignment over the log of the
   whole window (no fault lines needed).
