@@ -47,6 +47,8 @@ struct Mock {
     /// #449: the ingest address of a session that "connected" since the
     /// last `take_connected_peer`.
     connected: Option<std::net::SocketAddr>,
+    /// #476: the end of the mock's mapped timeline.
+    timeline_end: Option<Instant>,
 }
 
 /// Set when the mock (and so its "session") is dropped.
@@ -127,6 +129,10 @@ impl Pushable for Mock {
 
     fn take_connected_peer(&mut self) -> Option<std::net::SocketAddr> {
         self.connected.take()
+    }
+
+    fn timeline_end_at(&self) -> Option<Instant> {
+        self.timeline_end
     }
 }
 
@@ -900,3 +906,6 @@ mod aligned_tests;
 
 #[path = "backup_mirror_skip_tests.rs"]
 mod skip_tests;
+
+#[path = "backup_mirror_rest_tests.rs"]
+mod rest_tests;
