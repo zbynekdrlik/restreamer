@@ -106,6 +106,9 @@ DROPPED = re.compile(
 # that YouTube could read as starvation is seconds.
 PRIMARY_SPREAD_MS = 500
 STARVED = "videoIngestionStarved"
+# YouTube may add these to the starvation (dev run 51196643366, at the same
+# 19.25 Mbps as the green runs). Alone they are never excused.
+STARVED_COMPANIONS = frozenset({"bitrateLow", "audioBitrateLow"})
 # A primary death is written when the failed push returns, which can race the
 # handler's `fault_injected` row by a moment either way.
 DEATH_SLACK = timedelta(seconds=5)
@@ -358,7 +361,7 @@ def judge_stall(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str]
 
 
 def judge_starved(doc: object, alias: str) -> dict:
-    """The active streams of `alias` whose bad health is only the starvation."""
+    """The active streams of `alias` whose issues are only the starvation and its companions."""
     if not isinstance(doc, dict) or not isinstance(doc.get("streams"), list):
         raise InputError("the YouTube status is not {\"streams\": [...]}")
     excused, judged = [], 0
@@ -372,7 +375,7 @@ def judge_starved(doc: object, alias: str) -> dict:
             raise InputError(f"unreadable configuration_issues of '{alias}': {issues!r}")
         types = [str(x.get("type")) for x in issues]
         health = str(s.get("health_status"))
-        if types and all(t == STARVED for t in types):
+        if STARVED in types and set(types) <= STARVED_COMPANIONS | {STARVED}:
             excused.append({"title": alias, "health": health, "issues": types})
         elif health != "good" or types:
             judged += 1

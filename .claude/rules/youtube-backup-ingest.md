@@ -397,7 +397,9 @@ does, and a #467-class regression turns it red.
   pushing in real time throughout. A real backup network stall reads the
   same, and viewers stay on the primary. So from the stall sample to the
   stall-check sample, `Get-StallExcusedStreams` (`ingest_fault_gate.py
-  starved`) excuses that one issue on the stalled endpoint's stream. A bare
+  starved`) excuses that one issue on the stalled endpoint's stream, also when
+  YouTube adds `bitrateLow` / `audioBitrateLow` to it (run 51196643366, at an
+  unchanged 19.25 Mbps); those two alone are not excused. A bare
   bad/noData health with no issue is NOT excused (YouTube lists the issue
   first: in run 50273021417 the issue came 98 s after the stall, the bad
   health ~50 s later). The caller drops excused streams by TITLE (the status

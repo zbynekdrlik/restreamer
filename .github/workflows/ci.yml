@@ -5183,7 +5183,8 @@ jobs:
           # backup-only gap). scripts/ci/ingest_fault_gate.py judges the result.
           # The backup's 14 s hole is starvation for YouTube, which reports it as
           # videoIngestionStarved on the stream ~90 s later and for ~2 min (dev run
-          # 50273021417). From the stall to its check, that issue on the stalled
+          # 50273021417), sometimes with its bitrate advice (51196643366). From the
+          # stall to its check, that issue (with or without the advice) on the stalled
           # stream alone is excused (Get-StallExcusedStreams: the issue itself,
           # never a bare bad health, and never when another active stream of that
           # title carries something else); the stall check at the window's last

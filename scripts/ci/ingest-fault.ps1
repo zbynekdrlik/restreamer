@@ -140,7 +140,7 @@ function Get-NetPushDeaths {
 
 # Inside the stall window: the titles of the YouTube streams whose issue is the
 # backup's injected hole (videoIngestionStarved on the stalled endpoint's
-# stream, nothing else, and no other active stream of that title with anything
+# stream, at most with YouTube's bitrate advice, and no other active stream of that title with anything
 # else; ingest_fault_gate.py starved decides). The caller judges every other
 # stream as usual, and the stall check at the window's end proves the primary
 # kept real time over the same span. Emits zero or more titles.
