@@ -1,6 +1,6 @@
 # #469: the ingest faults of the sustained YT gate (ci.yml), dot-sourced.
 #
-# The gate severs the YouTube primary ingest of one endpoint, then ~60 s later
+# The gate severs the YouTube primary ingest of one endpoint, then ~2 min later
 # its backup ingest, through the host's LAN-only relay; the VPS shuts the live
 # socket of that ingest down, so its in-flight write fails like the 17.12.2026
 # Broken pipe. Later it STALLS the backup ingest past its queue bound (its sends

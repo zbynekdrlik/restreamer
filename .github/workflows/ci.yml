@@ -1659,7 +1659,7 @@ jobs:
           for needle in \
             '. scripts/ci/ingest-fault.ps1' \
             "\$faultAlias = 'e2e rtmp'" \
-            "\$faultPlan = @{ 6 = 'primary'; 8 = 'backup' }" \
+            "\$faultPlan = @{ 3 = 'primary'; 7 = 'backup' }" \
             '$faultLogSample = 11' \
             'if ($faultLogSample -gt $samples) { throw "FAILED: (#469) the log check sample $faultLogSample lies past the $samples samples of the window" }' \
             '$stallSample = 12' \
@@ -5133,10 +5133,12 @@ jobs:
           # an active endpoint exceeds chunk_delay threshold, or FB endpoints
           # accumulate >50 rtmp_push_died audit rows, FAIL.
           # #469: it also KILLS one ingest of 'e2e rtmp' mid-stream, the primary at
-          # sample 6 and the backup ~60 s later at sample 8, and at sample 11 judges
-          # the VPS log: both ingests still put every chunk id at the same wire ts,
-          # the backup carried the primary's failed chunk, and the primary did not
-          # re-send it (#467). The death-rate check excuses exactly the deaths the
+          # sample 3 and the backup 2 min later at sample 7 (a dead ingest stays away
+          # for a minute, #476, and the primary must be back and settled first), and
+          # at sample 11 judges the VPS log: both ingests still put every chunk id at
+          # the same wire ts, the backup carried the primary's failed chunk, the
+          # primary did not re-send it (#467), and each dead ingest was away for
+          # about a minute while its twin pushed every chunk (#476). The death-rate check excuses exactly the deaths the
           # severs caused, keyed on their fault_injected audit rows.
           $samples = 30
           $intervalSecs = 30
@@ -5193,7 +5195,7 @@ jobs:
           # must have recovered.
           . scripts/ci/ingest-fault.ps1
           $faultAlias = 'e2e rtmp'
-          $faultPlan = @{ 6 = 'primary'; 8 = 'backup' }
+          $faultPlan = @{ 3 = 'primary'; 7 = 'backup' }
           $faultLogSample = 11
           if ($faultLogSample -gt $samples) { throw "FAILED: (#469) the log check sample $faultLogSample lies past the $samples samples of the window" }
           $stallSample = 12

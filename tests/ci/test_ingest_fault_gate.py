@@ -303,7 +303,9 @@ def rest_cases(tmp: Path) -> None:
             if back < last + 32:
                 moved = _insert_after(moved, fault(ingest, last), [push(ingest, back, ts(back))])
             else:
-                moved += both(range(85, 100))
+                twin = "backup" if ingest == "primary" else "primary"
+                moved += [push(twin, c, ts(c)) for c in range(85, back)]
+                moved += both(range(max(85, back), 100))
             code, _, err = run_log(tmp, moved)
             check(f"rest: the {ingest} ingest was away {secs} s -> fail", code == 1
                   and f"back {secs} s after its sever" in err, (code, err))

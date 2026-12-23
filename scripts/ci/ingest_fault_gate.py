@@ -2,7 +2,7 @@
 """#469: the ingest fault gate of the sustained YouTube gate (ci.yml).
 
 The gate severs the YouTube PRIMARY ingest of one endpoint ('e2e rtmp') once,
-and about 60 s later its BACKUP ingest once, through the host route
+and about 2 minutes later its BACKUP ingest once, through the host route
 `POST /api/v1/delivery/fault/sever-ingest`. The VPS shuts the live TCP socket
 of that ingest down, so the in-flight write fails like the 17.12.2026 death.
 This script judges what the VPS did with it.
@@ -20,6 +20,10 @@ This script judges what the VPS did with it.
             line names the endpoint for any id after that one. Both are
             keyed on chunk ids, not line order: the push task can log its
             decision a moment before the handler logs the sever.
+          - #476: after its sever each ingest stayed away for about a minute
+            (REST_MS) and its twin pushed every chunk of that time. YouTube
+            joins a session that is back within seconds to the dead one: a
+            jump in the finished video.
   align   The same log at the end of the window: every chunk id pushed on
           both ingests still has the same first_ts (no fault lines needed, so
           an evicted sever line cannot fail it).
@@ -101,6 +105,10 @@ DROPPED = re.compile(
     r"^backup ingest behind by a full queue: .*"
     r": dropped=(?P<n>\d+) alias=(?P<alias>.+) chunk_id=(?P<id>-?\d+|-)$"
 )
+# #476: the time from a sever to the severed ingest's next chunk. rs-delivery
+# ingest_rest.rs `INGEST_REST` is 60 s from the death; the ingest is back with
+# the next whole chunk (2 s), and a reconnect takes its moment.
+REST_MS = (55_000, 70_000)
 # A primary pushing in real time starts every chunk at the same wall-clock
 # offset from its wire ts (24 ms of spread in dev run 50273021417); a pause
 # that YouTube could read as starvation is seconds.
@@ -124,9 +132,11 @@ class LogFacts:
 
     faults: dict[str, int] = field(default_factory=dict)  # ingest -> line index
     last_pushed: dict[str, int | None] = field(default_factory=dict)  # ingest -> chunk id
+    fault_ms: dict[str, int] = field(default_factory=dict)  # ingest -> unix ms
     duplicate_faults: list[str] = field(default_factory=list)
     # (ingest, chunk id) -> [(line index, first_ts)]
     pushes: dict[tuple[str, int], list[tuple[int, int]]] = field(default_factory=dict)
+    starts: list[tuple[int, str, int, int]] = field(default_factory=list)  # (index, ingest, id, start)
     carries: list[tuple[int, int]] = field(default_factory=list)  # (index, chunk id)
     resends: list[tuple[int, int]] = field(default_factory=list)
     gaps: list[int] = field(default_factory=list)  # index of evicted-entries lines
@@ -170,6 +180,7 @@ def collect(messages: list[tuple[str, str]], alias: str) -> LogFacts:
             if m["alias"] == alias and m["id"] != "-":
                 key = (m["ingest"], int(m["id"]))
                 facts.pushes.setdefault(key, []).append((i, int(m["first"])))
+                facts.starts.append((i, m["ingest"], int(m["id"]), int(m["start"])))
             continue
         m = FAULT.match(msg)
         if m:
@@ -178,6 +189,7 @@ def collect(messages: list[tuple[str, str]], alias: str) -> LogFacts:
                     facts.duplicate_faults.append(m["ingest"])
                 else:
                     facts.faults[m["ingest"]] = i
+                    facts.fault_ms[m["ingest"]] = int(m["ms"])
                     facts.last_pushed[m["ingest"]] = None if m["id"] == "-" else int(m["id"])
             continue
         m = CARRIES.match(msg)
@@ -252,6 +264,31 @@ def severed_chunk(carried: list[int], last: int | None) -> list[int]:
     return [cid for cid in carried if last < cid <= last + SEVERED_SPAN]
 
 
+def judge_rest(facts: LogFacts, ingest: str) -> tuple[list[str], int | None]:
+    """#476: how long `ingest` stayed away after its sever, and that its twin
+    pushed every chunk of that time."""
+    severed_ms = facts.fault_ms[ingest]
+    back = min(((start, cid) for _, ing, cid, start in facts.starts
+                if ing == ingest and start >= severed_ms), default=None)
+    if back is None:
+        return [f"the {ingest} ingest never came back after its sever"], None
+    start, back_id = back
+    away = start - severed_ms
+    fails = []
+    if not REST_MS[0] <= away <= REST_MS[1]:
+        fails.append(f"the {ingest} ingest was back {away / 1000:.1f} s after its sever (need "
+                     f"{REST_MS[0] // 1000}-{REST_MS[1] // 1000} s): YouTube joins a session that "
+                     "is back early to the dead one, a jump in the finished video (#476)")
+    twin = "backup" if ingest == "primary" else "primary"
+    before = [cid for _, ing, cid, at in facts.starts if ing == ingest and at < severed_ms]
+    first = max(before) + 1 if before else back_id
+    missing = [cid for cid in range(first, back_id) if (twin, cid) not in facts.pushes]
+    if missing:
+        fails.append(f"the {twin} ingest did not push chunk(s) {missing[:5]} while the {ingest} "
+                     "one was away: nobody sent them (#476)")
+    return fails, away
+
+
 def judge_align(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], dict]:
     bad = misaligned(facts)
     common = len({c for (g, c) in facts.pushes if g == "primary"}
@@ -293,6 +330,10 @@ def judge_log(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], 
         if n < min_common:
             fails.append(f"only {n} chunk id(s) went out on both ingests after the {ingest} sever "
                          f"(need >= {min_common}): the ingests did not come back")
+    summary["away_ms"] = {}
+    for ingest in INGESTS:
+        rest_fails, summary["away_ms"][ingest] = judge_rest(facts, ingest)
+        fails += rest_fails
     last = facts.last_pushed["primary"]
     carried = after_sever(facts.carries, primary_at, last)
     resent = after_sever(facts.resends, primary_at, last)
