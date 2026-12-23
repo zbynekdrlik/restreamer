@@ -280,7 +280,7 @@ jobs:
           # its package's whole suite (rs-delivery ~28 s, rs-api ~20 s); a
           # caught one stops at its first failing test. 20 all-MISSED
           # rs-delivery mutants then still fit the cap.
-          MUTANTS_PER_SHARD=20
+          MUTANTS_PER_SHARD=15
           # 64 shards x MUTANTS_PER_SHARD mutants is the most one PR may carry.
           # A bigger diff is a dev branch that was not released for weeks:
           # release dev -> main more often; never widen the shards. If a
