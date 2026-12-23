@@ -56,6 +56,7 @@ use crate::chunk_push_log::{Ingest, chunk_push_line};
 use crate::endpoint_rtmp_url::{build_backup_rtmp_url, build_rtmp_url};
 use crate::endpoint_stats::Stats;
 use crate::endpoint_task::PrefetchedChunk;
+use crate::ingest_rest::IngestRest;
 use crate::pushable::{ChunkContinuity, Pushable};
 
 /// Whole chunks (~2 s each) the backup may lag behind before the tee drops
@@ -202,6 +203,9 @@ pub struct BackupMirrorState {
     last_error: std::sync::Mutex<Option<String>>,
     /// `NO_CHUNK_ID` until a labelled chunk was pushed.
     last_chunk_id: AtomicI64,
+    /// #476: the primary delivered its last chunk itself (it is not down,
+    /// not resting), so a dead backup may rest.
+    primary_carries: AtomicBool,
 }
 
 /// `BackupMirrorState::last_chunk_id` before any labelled chunk.
@@ -216,6 +220,7 @@ impl Default for BackupMirrorState {
             dropped_chunks: AtomicU64::new(0),
             last_error: std::sync::Mutex::new(None),
             last_chunk_id: AtomicI64::new(NO_CHUNK_ID),
+            primary_carries: AtomicBool::new(false),
         }
     }
 }
@@ -241,6 +246,19 @@ impl BackupMirrorState {
     fn note_dropped(&self, chunks: usize) {
         self.dropped_chunks
             .fetch_add(chunks as u64, Ordering::Relaxed);
+    }
+
+    /// #476: whether the primary delivers.
+    fn set_primary_carries(&self, carries: bool) {
+        self.primary_carries.store(carries, Ordering::Relaxed);
+    }
+
+    fn primary_carries(&self) -> bool {
+        self.primary_carries.load(Ordering::Relaxed)
+    }
+
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
     }
 
     fn note_stopped(&self) {
@@ -340,6 +358,7 @@ async fn run_mirror<P: Pushable>(
     // only gaps left here are the consumer's own, the ones where the tee
     // starts a new primary mapping too.
     let mut continuity = ChunkContinuity::default();
+    let mut rest = IngestRest::default();
     while let Some(Queued {
         chunk_id,
         data,
@@ -352,6 +371,11 @@ async fn run_mirror<P: Pushable>(
         if skipped {
             // #467: the backup fell too far behind to send this chunk; its
             // timeline still moves the mapping, as the primary's push did.
+            pusher.skip_flv_bytes(&data);
+            continue;
+        }
+        if rest.holds(Instant::now(), state.primary_carries()) {
+            // #476: the primary carries this chunk; it moves the mapping.
             pusher.skip_flv_bytes(&data);
             continue;
         }
@@ -405,6 +429,11 @@ async fn run_mirror<P: Pushable>(
         };
         let error = err.to_string();
         let reconnect_count = pusher.reconnect_count();
+        // #476: only a session that was on air leaves YouTube a hole, and
+        // only a primary that delivers right now gives time to rest.
+        if state.is_connected() && state.primary_carries() {
+            rest.begin(Instant::now());
+        }
         state.note_died(&error, reconnect_count);
         tracing::warn!(
             alias = %alias,
@@ -656,6 +685,10 @@ pub(crate) struct TeePusher<P> {
     /// #437: the primary's live chunk continuity: a chunk-id gap starts a new
     /// wire mapping on the primary before that chunk.
     continuity: ChunkContinuity,
+    /// #476: the primary's rest after it died with the backup up.
+    rest: IngestRest,
+    /// #476: the primary's last push succeeded, so its session is on air.
+    primary_on_air: bool,
 }
 
 impl<P> TeePusher<P> {
@@ -666,6 +699,8 @@ impl<P> TeePusher<P> {
             pre_offered: 0,
             next_chunk_id: None,
             continuity: ChunkContinuity::default(),
+            rest: IngestRest::default(),
+            primary_on_air: false,
         }
     }
 
@@ -719,6 +754,29 @@ pub(crate) fn feed_backup_ahead<P>(
 }
 
 impl<P: Pushable> TeePusher<P> {
+    /// #476: whether the primary's session is on air, told to the backup.
+    fn set_primary_on_air(&mut self, on_air: bool) {
+        self.primary_on_air = on_air;
+        if let Some(backup) = &self.backup {
+            backup.state.set_primary_carries(on_air);
+        }
+    }
+
+    /// #476: the backup delivers the program while the primary rests: it is
+    /// up and at most one chunk behind the one before `chunk_id` (both run on
+    /// one clock, so it may still be ending that one). A hung backup falls
+    /// behind within two chunks. A payload without an id has only "up".
+    fn backup_delivers(&self, chunk_id: Option<i64>) -> bool {
+        let Some(backup) = &self.backup else {
+            return false;
+        };
+        let s = backup.state().snapshot();
+        match chunk_id {
+            Some(id) => backup_carries(s.connected, s.last_chunk_id, id.saturating_sub(1)),
+            None => s.connected,
+        }
+    }
+
     /// Close the primary and stop the backup (endpoint end, or before a
     /// rescue pusher takes over the same key).
     pub async fn shutdown(&mut self) {
@@ -752,7 +810,21 @@ impl<P: Pushable + Send> Pushable for TeePusher<P> {
         if self.continuity.is_gap(chunk_id) {
             self.primary.begin_new_mapping();
         }
-        self.primary.push_flv_bytes(data).await
+        let backup_delivers = self.backup_delivers(chunk_id);
+        if self.rest.holds(Instant::now(), backup_delivers) {
+            // #476: the backup carries this chunk. The consumer runs at the
+            // pace of these pushes, so the chunk still takes its time.
+            self.primary.skip_flv_bytes(data);
+            if let Some(end) = self.primary.timeline_end_at() {
+                tokio::time::sleep_until(end).await;
+            }
+            return Ok(());
+        }
+        let result = self.primary.push_flv_bytes(data).await;
+        if result.is_ok() {
+            self.set_primary_on_air(true);
+        }
+        result
     }
 
     async fn repush_flv_bytes(&mut self, data: &[u8]) -> Result<(), PushError> {
@@ -764,7 +836,13 @@ impl<P: Pushable + Send> Pushable for TeePusher<P> {
             // apart from the backup; only this double fault does that.
             self.primary.begin_new_mapping();
         }
-        self.primary.push_flv_bytes(data).await
+        // The backup did not carry this chunk, so the primary is back now.
+        self.rest = IngestRest::default();
+        let result = self.primary.push_flv_bytes(data).await;
+        if result.is_ok() {
+            self.set_primary_on_air(true);
+        }
+        result
     }
 
     fn mirror_carries(&self, chunk_id: i64) -> bool {
@@ -790,7 +868,14 @@ impl<P: Pushable + Send> Pushable for TeePusher<P> {
         self.primary.timeline_end_at()
     }
 
+    /// The reconnect hook: the consumer closes after every failed push, also
+    /// one it cut off at its write timeout. #476: a session that was on air
+    /// starts the primary's rest here.
     async fn close(&mut self) {
+        if self.primary_on_air {
+            self.rest.begin(Instant::now());
+        }
+        self.set_primary_on_air(false);
         self.primary.close().await;
     }
 

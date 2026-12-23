@@ -40,6 +40,7 @@ mod fast_delay_audit;
 mod fast_keepalive;
 mod ffmpeg_reason;
 pub(crate) mod ingest_fault;
+mod ingest_rest;
 pub(crate) mod outage_silence;
 mod producer_lag;
 pub(crate) mod pushable;
