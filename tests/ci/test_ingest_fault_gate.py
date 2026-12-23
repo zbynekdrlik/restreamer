@@ -52,10 +52,14 @@ def push(ingest: str, cid: int, first_ts: int, alias: str = ALIAS,
             f"end_unix_ms={start + 990}")
 
 
-def fault(ingest: str, last: int | str, alias: str = ALIAS) -> tuple[str, str]:
-    """ingest_fault.rs `fault_injected_line` (golden: `fault_injected`)."""
+def fault(ingest: str, last: int | str, alias: str = ALIAS,
+          unix_ms: int | None = None) -> tuple[str, str]:
+    """ingest_fault.rs `fault_injected_line` (golden: `fault_injected`). The sever
+    lands in the middle of the chunk after the last pushed one."""
+    if unix_ms is None:
+        unix_ms = WALL0 + ts(8 if last == "-" else int(last)) + 3000
     return ("rs_delivery::api_fault", f"fault_injected alias={alias} ingest={ingest} "
-            f"last_pushed_chunk_id={last} unix_ms=1793139512345 (#469)")
+            f"last_pushed_chunk_id={last} unix_ms={unix_ms} (#469)")
 
 
 def carries(cid: int, alias: str = ALIAS) -> tuple[str, str]:
@@ -103,16 +107,18 @@ def both(cids, shift: int = 0, backup_shift: int = 0) -> list[tuple[str, str]]:
 
 
 def good_log() -> list[tuple[str, str]]:
-    """Chronological: steady 1..8, primary sever mid-9 (backup carries 9), steady
-    10..16, backup sever mid-17 (the mirror drops its failed 17 and resumes with
-    18 on its kept mapping), steady 18..24. An unrelated endpoint dies and
-    re-sends meanwhile."""
+    """Chronological: steady 1..8, primary sever mid-9 (backup carries 9 and is
+    alone to 39: the primary rests about a minute, #476), steady 40..46, backup
+    sever mid-47 (the primary is alone to 77), steady 78..84. An unrelated
+    endpoint dies and re-sends meanwhile."""
     lines = both(range(1, 9))
     lines += [push("backup", 9, ts(9)), fault("primary", 8), carries(9)]
     lines += [resend(40, alias="e2e fast"), push("primary", 40, 999, alias="e2e fast")]
-    lines += both(range(10, 17))
-    lines += [fault("backup", 16), push("primary", 17, ts(17))]
-    lines += both(range(18, 25))
+    lines += [push("backup", c, ts(c)) for c in range(10, 40)]
+    lines += both(range(40, 47))
+    lines += [fault("backup", 46)]
+    lines += [push("primary", c, ts(c)) for c in range(47, 78)]
+    lines += both(range(78, 85))
     return lines
 
 
@@ -158,7 +164,7 @@ def log_cases(tmp: Path) -> None:
         shifted.append((t, m))
     code, out, err = run_log(tmp, shifted)
     check("log: the primary reconnected 1.4 s off the backup -> fail", code == 1
-          and "different wire timestamps" in err and "chunk 10:" in err, (code, err))
+          and "different wire timestamps" in err and "chunk 40:" in err, (code, err))
 
     code, _, err = run_log(tmp, good_log() + [resend(9)])
     check("log: a re-send after the primary sever -> fail", code == 1
@@ -218,7 +224,7 @@ def log_cases(tmp: Path) -> None:
     check("log: a carries line only for a LATER real death (chunk 14) is not the injected "
           "one -> fail", code == 1 and "the #467 decision never ran" in err, (code, err))
 
-    code, _, err = run_log(tmp, [x for x in good_log() if x != fault("backup", 16)])
+    code, _, err = run_log(tmp, [x for x in good_log() if x != fault("backup", 46)])
     check("log: no backup fault line -> fail", code == 1
           and f"fault_injected alias={ALIAS} ingest=backup" in err, (code, err))
 
@@ -226,17 +232,17 @@ def log_cases(tmp: Path) -> None:
     check("log: no primary fault line -> fail", code == 1
           and f"fault_injected alias={ALIAS} ingest=primary" in err, (code, err))
 
-    code, _, err = run_log(tmp, good_log() + [fault("primary", 24)])
+    code, _, err = run_log(tmp, good_log() + [fault("primary", 84)])
     check("log: a second primary sever -> fail", code == 1
           and "more than one" in err, (code, err))
 
     swapped = [fault("backup", 8) if x == fault("primary", 8) else
-               fault("primary", 16) if x == fault("backup", 16) else x for x in good_log()]
+               fault("primary", 46) if x == fault("backup", 46) else x for x in good_log()]
     code, _, err = run_log(tmp, swapped)
     check("log: the backup severed first -> fail", code == 1
           and "the backup was severed before the primary" in err, (code, err))
 
-    code, out, err = run_log(tmp, good_log()[:good_log().index(fault("backup", 16)) + 5])
+    code, out, err = run_log(tmp, good_log()[:good_log().index(fault("backup", 46)) + 5])
     check("log: the log ends right after the backup sever -> fail", code == 1
           and "after the backup sever" in err and out["common_after_backup"] < 5, (code, err, out))
 
@@ -269,10 +275,49 @@ def log_cases(tmp: Path) -> None:
     code, _, err = run_log(tmp, clips)
     check("log: a clip segment (chunk_id=-) is never compared", code == 0, (code, err))
 
+    rest_cases(tmp)
+
     code, _, err = run(tmp, "log", "--alias", ALIAS, log="{not json")
     check("log: unreadable log -> exit 2", code == 2 and "unreadable input" in err, (code, err))
     code, _, err = run(tmp, "log", "--alias", ALIAS, log={"rows": []})
     check("log: wrong shape -> exit 2", code == 2, (code, err))
+
+
+def rest_cases(tmp: Path) -> None:
+    """#476: an ingest that died stays away for about a minute, its twin alone."""
+    code, out, err = run_log(tmp, good_log())
+    check("rest: both ingests were away for about a minute -> pass", code == 0
+          and out.get("away_ms") == {"primary": 61000, "backup": 61000}, (code, out, err))
+
+    for ingest, last, alone in (("primary", 8, range(10, 40)), ("backup", 46, range(47, 78))):
+        # The state of 23.12.2026: the dead ingest is back with the next chunk.
+        early = _insert_after(good_log(), fault(ingest, last), [push(ingest, last + 2, ts(last + 2))])
+        code, _, err = run_log(tmp, early)
+        check(f"rest: the {ingest} ingest is back after 1 s -> fail", code == 1
+              and f"the {ingest} ingest was back 1.0 s after its sever" in err, (code, err))
+
+        # Away 40 s only, then 80 s.
+        for back, secs in ((last + 21, "39.0"), (last + 41, "79.0")):
+            moved = [x for x in good_log()
+                     if x not in [push(ingest, c, ts(c)) for c in range(last + 1, back)]]
+            if back < last + 32:
+                moved = _insert_after(moved, fault(ingest, last), [push(ingest, back, ts(back))])
+            else:
+                moved += both(range(85, 100))
+            code, _, err = run_log(tmp, moved)
+            check(f"rest: the {ingest} ingest was away {secs} s -> fail", code == 1
+                  and f"back {secs} s after its sever" in err, (code, err))
+
+        twin = "backup" if ingest == "primary" else "primary"
+        hole = alone[5]
+        code, _, err = run_log(tmp, [x for x in good_log() if x != push(twin, hole, ts(hole))])
+        check(f"rest: the {twin} ingest missed a chunk while the {ingest} one was away -> fail",
+              code == 1 and f"the {twin} ingest did not push chunk(s) [{hole}]" in err, (code, err))
+
+    # A push that ended between the handler's snapshot and the sever started before it.
+    code, _, err = run_log(tmp, _insert_after(good_log(), push("backup", 9, ts(9)),
+                                              [push("primary", 9, ts(9))]))
+    check("rest: a push that started before the sever is no return -> pass", code == 0, (code, err))
 
 
 def _insert_after(lines, anchor, extra):
@@ -542,11 +587,11 @@ def golden_cases() -> None:
           == (cp["alias"], cp["ingest"], str(cp["chunk_id"]), str(cp["first_ts"]),
               str(cp["start_unix_ms"])), cp)
     check("golden: the fault_injected fixture is the Rust line",
-          fault(fi["ingest"], fi["last_pushed_chunk_id"], fi["alias"])[1] == fi["line"], fi)
+          fault(fi["ingest"], fi["last_pushed_chunk_id"], fi["alias"], fi["unix_ms"])[1] == fi["line"], fi)
     m = gate.FAULT.match(fi["line"])
     check("golden: the gate parses the fault_injected line", m is not None
-          and (m["alias"], m["ingest"], m["id"])
-          == (fi["alias"], fi["ingest"], str(fi["last_pushed_chunk_id"])), fi)
+          and (m["alias"], m["ingest"], m["id"], m["ms"])
+          == (fi["alias"], fi["ingest"], str(fi["last_pushed_chunk_id"]), str(fi["unix_ms"])), fi)
     for key, builder, regex in (("backup_carries", carries, gate.CARRIES),
                                 ("resend", resend, gate.RESEND)):
         line = g[key]
