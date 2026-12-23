@@ -319,11 +319,11 @@ def excuse_cases(tmp: Path) -> None:
     d = tmp / "excuse"
     d.mkdir()
 
-    def call(streams: object) -> tuple[int, str]:
+    def call(streams: object, extra: str = "") -> tuple[int, str]:
         doc = json.dumps(streams if isinstance(streams, dict) else {"streams": streams})
         return run_ps(f"$yt = '{doc}' | ConvertFrom-Json\n"
                       f"$t = @(Get-StallExcusedStreams -Status $yt -Alias '{fx.ALIAS}' "
-                      f"-Dir '{d}' -Sample 15)\n"
+                      f"-Dir '{d}' -Sample 15{extra})\n"
                       "Write-Host \"titles=[$($t -join '|')] count=$($t.Count)\"")
 
     starved = "videoIngestionStarved"
@@ -344,6 +344,16 @@ def excuse_cases(tmp: Path) -> None:
 
     code, out = call([fx.yt_stream(fx.ALIAS, "good")])
     check("excuse: a good stream -> nothing excused", code == 0
+          and "titles=[] count=0" in out, (code, out))
+
+    code, out = call([fx.yt_stream(fx.ALIAS, "ok", "typeUnspecified")], " -Window severed")
+    check("excuse: grade ok after a sever is excused and logged", code == 0
+          and "titles=[e2e rtmp] count=1" in out
+          and "#469 excused: 'e2e rtmp' health=ok issues=typeUnspecified (a planned death" in out,
+          (code, out))
+
+    code, out = call([fx.yt_stream(fx.ALIAS, "bad", starved)], " -Window severed")
+    check("excuse: starvation before the stall -> nothing excused", code == 0
           and "titles=[] count=0" in out, (code, out))
 
     code, out = call({"items": []})

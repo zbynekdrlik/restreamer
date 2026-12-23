@@ -506,6 +506,31 @@ def run_starved(tmp: Path, streams, alias: str = ALIAS):
     return run(tmp, "starved", "--alias", alias, youtube=doc)
 
 
+def severed_cases(tmp: Path) -> None:
+    """#476: YouTube grades a stream 'ok' for a while around a planned death."""
+    for cmd in ("severed", "starved"):
+        for types in ((), ("typeUnspecified",), ("typeUnspecified", "audioBitrateLow")):
+            code, out, err = run(tmp, cmd, "--alias", ALIAS,
+                                 youtube={"streams": [yt_stream(ALIAS, "ok", *types)]})
+            check(f"{cmd}: grade ok with {'+'.join(types) or 'no issue'} -> excused", code == 0
+                  and titles(out) == [ALIAS], (code, out, err))
+        for health, types in (("bad", ()), ("noData", ()), ("bad", ("typeUnspecified",)),
+                              ("ok", ("bitrateLow",)), ("ok", ("videoResolutionMismatch",)),
+                              ("ok", ("typeUnspecified", "videoIngestionFasterThanRealtime"))):
+            code, out, err = run(tmp, cmd, "--alias", ALIAS,
+                                 youtube={"streams": [yt_stream(ALIAS, health, *types)]})
+            check(f"{cmd}: {health} with {'+'.join(types) or 'no issue'} -> not excused",
+                  code == 0 and excused(out) == [], (code, out, err))
+        code, out, err = run(tmp, cmd, "--alias", ALIAS,
+                             youtube={"streams": [yt_stream("YT-BB-RTMP", "ok")]})
+        check(f"{cmd}: another stream graded ok -> not excused", code == 0
+              and excused(out) == [], (code, out, err))
+    code, out, err = run(tmp, "severed", "--alias", ALIAS,
+                         youtube={"streams": [yt_stream(ALIAS, "bad", "videoIngestionStarved")]})
+    check("severed: starvation before the stall is real -> not excused", code == 0
+          and excused(out) == [], (code, out, err))
+
+
 def starved_cases(tmp: Path) -> None:
     starved = "videoIngestionStarved"
     code, out, err = run_starved(tmp, [yt_stream(ALIAS, "bad", starved),
@@ -742,6 +767,7 @@ def main() -> int:
         log_cases(tmp)
         align_cases(tmp)
         stall_cases(tmp)
+        severed_cases(tmp)
         starved_cases(tmp)
         deaths_cases(tmp)
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall ingest fault gate cases pass")
