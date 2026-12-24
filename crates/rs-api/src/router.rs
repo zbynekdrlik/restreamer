@@ -221,6 +221,10 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
         .route("/youtube/status", get(youtube::youtube_status))
         .route("/youtube/oauths", get(youtube::list_oauths))
         .route(
+            "/youtube/key-settings",
+            get(crate::youtube_key_setting::list),
+        )
+        .route(
             "/youtube/oauth/device-start",
             post(crate::oauth_device::device_start),
         )

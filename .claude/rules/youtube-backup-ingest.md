@@ -19,6 +19,7 @@ paths:
   - "crates/rs-delivery/src/api_fault.rs"
   - "crates/rs-delivery/src/chunk_push_log.rs"
   - "crates/rs-api/src/delivery_fault.rs"
+  - "crates/rs-api/src/youtube_key_setting.rs"
   - "scripts/ci/ingest_fault_gate.py"
   - "tests/ci/test_ingest_fault_gate.py"
   - "scripts/ci/ingest-fault.ps1"
@@ -132,6 +133,12 @@ a ~2 s content hole. Three layers fix it; keep all three.
   must use the same kind of key as the endpoint it speaks for. About 30 new
   broadcasts a day exhaust the channel's limit (`userRequestsExceedRateLimit`)
   and block camera-box's test and ours.
+  - The app judges the keys itself (`rs-api/src/youtube_key_setting.rs`,
+    `GET /youtube/key-settings`): a banner names every fixed key, the endpoint
+    list shows each key's verdict, and the backup does not start for a fixed
+    one, the CI event included. `unknown` (channel not connected, or YouTube
+    did not answer) does not stop the backup, so go-live never depends on
+    YouTube's API. The verdicts come from a 10 minute cache.
 - **`finish()` is the endpoint's END** (#424): the source end (#408) and the
   consumer's stop. The primary sends FCUnpublish + deleteStream and waits up to
   `FINISH_MAX_WAIT` (15 s) until the socket's unacknowledged bytes

@@ -103,10 +103,24 @@ pub fn suggest_oauth_for_key(key: &str, grants: &[OauthStreamKeys]) -> Option<i6
 }
 
 /// Build the per-grant stream-key map by probing each authorized grant.
-/// Returns `(map, probed_ok)`. A grant whose probe fails (quota exhausted or a
-/// YouTube error) is OMITTED from the map — never counted as "owns nothing" —
-/// and clears `probed_ok`, so a downstream "no owner" verdict stays honest.
+/// Returns `(map, probed_ok)`, see [`probe_grants`].
 async fn build_map(pool: &sqlx::SqlitePool) -> (Vec<OauthStreamKeys>, bool) {
+    let (grants, probed_ok) = probe_grants(pool).await;
+    let map = grants
+        .into_iter()
+        .map(|(oauth_id, streams)| OauthStreamKeys {
+            oauth_id,
+            stream_names: stream_names_of(&streams),
+        })
+        .collect();
+    (map, probed_ok)
+}
+
+/// The live streams of each authorized grant, and whether every probe worked.
+/// A grant whose probe fails (quota exhausted or a YouTube error) is OMITTED —
+/// never counted as "owns nothing" — and clears the flag, so a downstream
+/// "no owner" verdict stays honest.
+pub(crate) async fn probe_grants(pool: &sqlx::SqlitePool) -> (Vec<(i64, Vec<LiveStream>)>, bool) {
     let oauths = match rs_core::db::youtube_oauth::list_oauths(pool).await {
         Ok(v) => v,
         Err(e) => {
@@ -134,10 +148,7 @@ async fn build_map(pool: &sqlx::SqlitePool) -> (Vec<OauthStreamKeys>, bool) {
             continue;
         }
         match rs_youtube::streams::list_streams_for_label(pool, &o.label).await {
-            Ok(streams) => out.push(OauthStreamKeys {
-                oauth_id: o.id,
-                stream_names: stream_names_of(&streams),
-            }),
+            Ok(streams) => out.push((o.id, streams)),
             Err(e) => {
                 tracing::warn!("oauth_suggest: probe failed for label '{}': {e}", o.label);
                 probed_ok = false;
