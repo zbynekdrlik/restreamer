@@ -122,6 +122,16 @@ a ~2 s content hole. Three layers fix it; keep all three.
   it rests, chunks only move its mapping, and the primary's calls still take
   their real time, because the consumer runs at their pace. The rest ends at
   once when the twin stops delivering.
+- **The backup ingest needs a YouTube key with VARIABLE resolution** (#476,
+  24.12.2026). On keys fixed to 2160p a returning session broke the video in 5
+  of 5 test broadcasts (one 5 s segment taken from it, about 0.7 s off), on
+  variable keys in 0 of 9, with the same bytes and timing. Staying away until
+  the twin dies is no way out: that takeover loses 3 to 7 s. The church's 4K
+  keys are fixed; the condition for switching the backup on is on #470. A key's
+  resolution cannot be changed, only a new key made. A test of ingest deaths
+  must use the same kind of key as the endpoint it speaks for. About 30 new
+  broadcasts a day exhaust the channel's limit (`userRequestsExceedRateLimit`)
+  and block camera-box's test and ours.
 - **`finish()` is the endpoint's END** (#424): the source end (#408) and the
   consumer's stop. The primary sends FCUnpublish + deleteStream and waits up to
   `FINISH_MAX_WAIT` (15 s) until the socket's unacknowledged bytes
