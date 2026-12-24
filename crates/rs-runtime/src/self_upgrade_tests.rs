@@ -232,6 +232,25 @@ fn only_a_configured_latest_or_newer_needs_no_install() {
     );
 }
 
+/// The new version generation (#477): numbers are compared, not text, and a
+/// box on the old generation takes the step on its own.
+#[test]
+fn the_step_from_0_29_to_1_0_0_is_an_upgrade() {
+    let latest = release_version("restreamer-v1.0.0").expect("a release tag");
+    assert_eq!(deb_name(&latest), "Restreamer_1.0.0_amd64.deb");
+    assert!(install_needed(
+        Some(&installed("install installed", "0.29.77")),
+        &latest
+    ));
+    assert!(
+        !install_needed(
+            Some(&installed("install installed", "1.0.0")),
+            &v("0.29.77")
+        ),
+        "never back to the old generation"
+    );
+}
+
 #[test]
 fn a_deleted_exe_means_the_binary_was_replaced() {
     assert!(exe_replaced(Path::new("/usr/bin/Restreamer (deleted)")));
