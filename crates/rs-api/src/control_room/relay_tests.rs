@@ -217,7 +217,10 @@ async fn relay_streams_frames_and_forwards_input() {
             "Page.enable",
             "Runtime.enable",
             "Runtime.addBinding",
-            // The copy hook, then the HLS hook (#415).
+            "Runtime.addBinding",
+            // The copy hook, the HLS hook (#415), the activity hook (#466).
+            "Page.addScriptToEvaluateOnNewDocument",
+            "Runtime.evaluate",
             "Page.addScriptToEvaluateOnNewDocument",
             "Runtime.evaluate",
             "Page.addScriptToEvaluateOnNewDocument",
@@ -384,14 +387,9 @@ fn size_sets_a_clamped_viewport() {
     assert_eq!(p["width"].as_u64(), Some(320));
     assert!(client_to_cdp(&json!({"t": "size", "w": 800})).is_none());
     assert!(client_to_cdp(&json!({"t": "size", "w": "800", "h": 600})).is_none());
-    assert_eq!(
-        screencast_params()["maxWidth"].as_u64(),
-        Some(u64::from(MAX_VIEW_W))
-    );
-    assert_eq!(
-        screencast_params()["maxHeight"].as_u64(),
-        Some(u64::from(MAX_VIEW_H))
-    );
+    let (_, start) = &crate::control_room::pacing::Step::StartScreencast.requests()[0];
+    assert_eq!(start["maxWidth"].as_u64(), Some(u64::from(MAX_VIEW_W)));
+    assert_eq!(start["maxHeight"].as_u64(), Some(u64::from(MAX_VIEW_H)));
 }
 
 /// A fake page that answers every request and navigates its main frame once,
@@ -467,8 +465,10 @@ async fn the_viewport_follows_the_canvas_and_survives_a_navigation() {
         after,
         vec![
             "Emulation.setDeviceMetricsOverride",
+            "Page.stopScreencast",
             "Page.startScreencast",
             "Emulation.setDeviceMetricsOverride",
+            "Page.stopScreencast",
             "Page.startScreencast",
         ]
     );
@@ -826,3 +826,6 @@ mod popup;
 
 #[path = "relay_visibility_tests.rs"]
 mod visibility;
+
+#[path = "relay_pacing_tests.rs"]
+mod pacing;

@@ -36,7 +36,8 @@ pub(crate) fn build_endpoint_init_entry(
 /// The per-endpoint switches the host sends with every VPS endpoint entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VpsEndpointSwitches {
-    /// #368: the `delivery.youtube_backup_ingest` switch.
+    /// #368: the `delivery.youtube_backup_ingest` switch; always on for the
+    /// CI event (#470).
     pub youtube_backup_ingest: bool,
     /// #469: arm the VPS ingest fault hooks (the CI event only).
     pub fault_injection: bool,
@@ -45,9 +46,12 @@ pub(crate) struct VpsEndpointSwitches {
 impl VpsEndpointSwitches {
     /// The switches of an endpoint of event `event_name`.
     pub(crate) fn for_event(config: &Config, event_name: &str) -> Self {
+        let ci_event = fault_injection_enabled(event_name, &config.av_gate.event_name);
         Self {
-            youtube_backup_ingest: config.delivery.youtube_backup_ingest,
-            fault_injection: fault_injection_enabled(event_name, &config.av_gate.event_name),
+            // #470: the owner keeps the backup off on both boxes. The CI event
+            // runs it anyway, or nothing would test it until it goes back on.
+            youtube_backup_ingest: config.delivery.youtube_backup_ingest || ci_event,
+            fault_injection: ci_event,
         }
     }
 }
@@ -63,7 +67,7 @@ pub(crate) fn fault_injection_enabled(event_name: &str, ci_event_name: &str) -> 
 /// `/api/endpoints/add`): `build_endpoint_init_entry` plus
 /// `youtube_backup_ingest` (the `delivery.youtube_backup_ingest` switch;
 /// the VPS applies it to YouTube endpoints only, the others have no backup
-/// ingest) and `fault_injection` (#469).
+/// ingest), `fault_injection` (#469) and `outage_clip` (#455).
 pub(crate) fn build_vps_endpoint_entry(
     ep: &EndpointConfig,
     chunk_format: &str,
@@ -73,6 +77,7 @@ pub(crate) fn build_vps_endpoint_entry(
     let mut entry = build_endpoint_init_entry(ep, chunk_format, start_chunk_id);
     entry["youtube_backup_ingest"] = serde_json::json!(switches.youtube_backup_ingest);
     entry["fault_injection"] = serde_json::json!(switches.fault_injection);
+    entry["outage_clip"] = serde_json::json!(!crate::outage_clip::is_silent(ep));
     entry
 }
 
@@ -106,6 +111,36 @@ pub(crate) fn is_delivery_active(status: &str) -> bool {
 /// safe to clean up.
 pub(crate) fn is_delivery_or_spawning(status: &str) -> bool {
     status == "creating" || is_delivery_active(status)
+}
+
+/// Where a delivery starts once S3 has been listed (#174, #472).
+///
+/// `target` is the strict live edge of the new session (latest sent + 1),
+/// `first_in_s3` the first chunk key at or after it, and `session_max` the
+/// newest chunk row of the event (sent or not), read AFTER the listing. A key
+/// that no row of this session can have written is a stray of a cleared
+/// session (an upload that raced the start's wipe), never the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiveEdgeStart {
+    /// Start at the target: the next chunk is not in S3 yet.
+    Target,
+    /// #174: DB rows the S3 copy lacks; start at the first key of the session.
+    Advance(i64),
+    /// #472: the first key lies beyond the session; start at the target.
+    IgnoreStray(i64),
+}
+
+pub(crate) fn live_edge_start(
+    target: i64,
+    first_in_s3: Option<i64>,
+    session_max: Option<i64>,
+) -> LiveEdgeStart {
+    match first_in_s3 {
+        Some(actual) if actual == target => LiveEdgeStart::Target,
+        Some(actual) if actual <= session_max.unwrap_or(0) => LiveEdgeStart::Advance(actual),
+        Some(actual) => LiveEdgeStart::IgnoreStray(actual),
+        None => LiveEdgeStart::Target,
+    }
 }
 
 /// Build the filename for a disk-persisted VPS log capture. Uses a
@@ -234,6 +269,49 @@ fn is_token_continuation(b: Option<u8>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stray_key_beyond_the_session_never_becomes_the_start() {
+        // #472, stream-pp 18.12.2026: target 63, the only key at or after it
+        // was 3577 from the cleared morning session.
+        assert_eq!(
+            live_edge_start(63, Some(3577), Some(62)),
+            LiveEdgeStart::IgnoreStray(3577)
+        );
+        assert_eq!(
+            live_edge_start(10, Some(15), Some(14)),
+            LiveEdgeStart::IgnoreStray(15),
+            "one past the newest row is already no row of this session"
+        );
+        assert_eq!(
+            live_edge_start(1, Some(40), None),
+            LiveEdgeStart::IgnoreStray(40),
+            "an event with no rows has no key of its own"
+        );
+    }
+
+    #[test]
+    fn a_key_of_the_session_still_advances_the_start() {
+        // #174: rows the S3 copy lacks; start at the first key that exists.
+        assert_eq!(
+            live_edge_start(10, Some(12), Some(14)),
+            LiveEdgeStart::Advance(12)
+        );
+        assert_eq!(
+            live_edge_start(10, Some(14), Some(14)),
+            LiveEdgeStart::Advance(14),
+            "the newest row's own key is the session's"
+        );
+    }
+
+    #[test]
+    fn the_target_stays_when_s3_has_nothing_ahead_or_has_the_target() {
+        assert_eq!(live_edge_start(63, None, Some(62)), LiveEdgeStart::Target);
+        assert_eq!(
+            live_edge_start(63, Some(63), Some(63)),
+            LiveEdgeStart::Target
+        );
+    }
 
     #[test]
     fn is_delivery_active_live_states() {
@@ -404,6 +482,22 @@ mod tests {
         }
     }
 
+    /// #455: an outage sends nothing to YouTube; Facebook and the others keep
+    /// the rescue clip.
+    #[test]
+    fn vps_endpoint_entry_keeps_the_outage_clip_off_youtube() {
+        let switches = VpsEndpointSwitches {
+            youtube_backup_ingest: false,
+            fault_injection: false,
+        };
+        let mut ep = make_endpoint("any", PusherKind::Rust);
+        for (service, clip) in [("YT_RTMP", false), ("FB", true), ("CUSTOM_RTMP", true)] {
+            ep.service_type = service.to_string();
+            let v = build_vps_endpoint_entry(&ep, "flv", 42, switches);
+            assert_eq!(v["outage_clip"], clip, "{service}");
+        }
+    }
+
     /// #469: only the host's CI event arms the VPS fault hooks.
     #[test]
     fn only_the_ci_event_arms_fault_injection() {
@@ -425,7 +519,9 @@ mod tests {
             }
         );
         config.delivery.youtube_backup_ingest = false;
-        assert!(!VpsEndpointSwitches::for_event(&config, "E2E-Test").youtube_backup_ingest);
+        // #470: the boxes run without the backup; the CI gate still tests it.
+        assert!(VpsEndpointSwitches::for_event(&config, "E2E-Test").youtube_backup_ingest);
+        assert!(!VpsEndpointSwitches::for_event(&config, "Nedeľa 10:00").youtube_backup_ingest);
         assert!(fault_injection_enabled("E2E-Test", "E2E-Test"));
         assert!(!fault_injection_enabled("E2E-Test-2", "E2E-Test"));
         assert!(

@@ -69,7 +69,8 @@ measurement.
   the CI event's endpoints are armed. See `youtube-backup-ingest.md` section 4.
 - **Auth:** LAN origin only (a tunneled request is refused even with an Access JWT)
   AND `Authorization: Bearer <token>` where the token is the content of
-  `av_gate.api_token_file` (default `C:\ProgramData\Restreamer\av-gate\api-token`,
+  `av_gate.api_token_file` (default `<config dir>/av-gate/api-token`, on stream-snv
+  `~/.config/restreamer/av-gate/api-token`,
   >= 32 chars, not in `config.json`). No file = the API answers 503. The old
   `api.diag_token` the design mentioned no longer exists (#336/#273).
 - **Cleanup on every exit path:** a failed start step, a readiness failure, a stop
@@ -142,12 +143,18 @@ per 17 min and a 0.85-1.4 s offset. The recipe below is what #357 automates.
 - Restreamer's own `youtube_oauth` grants are **`youtube.readonly` only**, so `liveBroadcasts.insert`
   returns 403 with them.
 - The grant-1 client is NOT a device-flow client (`invalid_client`). The device-flow client is
-  `config.youtube.device_flow` in `C:\ProgramData\Restreamer\config.json`.
+  `youtube.device_flow` in `~/.config/restreamer/config.json` on stream-snv.
 - A manage-scope (`https://www.googleapis.com/auth/youtube`) refresh token, obtained by owner
-  device-flow consent, lives ONLY on stream.lan at `C:\ProgramData\Restreamer\av-gate\oauth.json`
-  (ACL SYSTEM + Administrators). Never print it, never copy it off the box.
-- Helper: `. C:\ProgramData\Restreamer\av-gate\yt.ps1`, then `Invoke-Yt <METHOD> <url> [body]`
-  (it refreshes the access token on every call).
+  device-flow consent, lives ONLY on stream-snv at `~/.config/restreamer/av-gate/oauth.json`
+  (mode 600, user `newlevel`). Never print it, never copy it off the box.
+- Helper (on stream-snv, through the fleet gateway): `python3 ~/.config/restreamer/av-gate/yt.py
+  <GET|POST> '<path?query>' ['<json body>']`, e.g. `GET 'liveStreams?part=id,snippet,status,cdn&mine=true'`.
+  It refreshes the access token on every call, prints no token, and shows a stream key
+  (`cdn.ingestionInfo.streamName`) only as its sha256 prefix. The helper is not in the repo:
+  if it is gone, rebuild it from this description (stdlib `urllib`, token endpoint
+  `https://oauth2.googleapis.com/token`, `grant_type=refresh_token`).
+- The same grant drives a broadcast for stream-pp: bind the fresh broadcast to the reusable
+  stream whose key sha256 prefix equals PP's endpoint key prefix (rehearsal 3, #467).
 - The stream titled "e2e rtmp" (look its id up via `liveStreams?mine=true`) is `isReusable=true`. Bind a
   **fresh** broadcast to it each run, and leave the CI's own testing broadcasts untouched.
 
@@ -158,8 +165,8 @@ per 17 min and a 0.85-1.4 s offset. The recipe below is what #357 automates.
    and wait for its confirmation, then `POST /api/v1/obs/start-stream`.
 3. When `liveStreams` reports `streamStatus=active`: `liveBroadcasts/transition?broadcastStatus=live`.
 4. ~6 min steady (the A window).
-5. **Thursday trigger:** suspend `Restreamer.exe` for 35 s (`NtSuspendProcess`/`NtResumeProcess`
-   P/Invoke, resume in `finally`). Suspending the PUBLISHER never works: xiu cuts a silent
+5. **Thursday trigger:** freeze the Restreamer process for 35 s (`kill -STOP` / `kill -CONT`,
+   resume in `finally`; `scripts/ci/restreamer-box.ps1` `Suspend-Pid` / `Resume-Pid`). Suspending the PUBLISHER never works: xiu cuts a silent
    publisher after ~2 s, so the 30 s stall path is never reached.
 6. Fresh publish ~45 s later: either `/obs/stop-stream`, 15 s pause, `/obs/start-stream`, or a camera-box
    clean OBS restart followed by our `/obs/start-stream` (Thursday's exact shape).
@@ -176,7 +183,7 @@ per 17 min and a 0.85-1.4 s offset. The recipe below is what #357 automates.
   recording, cancel out.
 - No late join: the VOD resumes within ~0.1 s of the publish.
 
-## Log signatures (`C:\ProgramData\Restreamer\restreamer.log`)
+## Log signatures (`~/.local/share/restreamer/restreamer.log` on stream-snv)
 - Fixed (0.29.28+): `Stream ended ... reason="superseded_by_publish"` -> `start_new_session` ->
   `Subscribed` within ~1 ms of `NetStream.Publish.Start`, plus `process stall: class=whole_process`.
 - Broken (<= 0.29.27): `self-healing audio session origin` + `ingest A/V skew DETECTED ~43000 ms`,

@@ -280,7 +280,7 @@ jobs:
           # its package's whole suite (rs-delivery ~28 s, rs-api ~20 s); a
           # caught one stops at its first failing test. 20 all-MISSED
           # rs-delivery mutants then still fit the cap.
-          MUTANTS_PER_SHARD=20
+          MUTANTS_PER_SHARD=15
           # 64 shards x MUTANTS_PER_SHARD mutants is the most one PR may carry.
           # A bigger diff is a dev branch that was not released for weeks:
           # release dev -> main more often; never widen the shards. If a
@@ -625,6 +625,8 @@ jobs:
           echo "Bundled rs-delivery-linux: $size bytes"
           if [ "$size" -lt 1000000 ]; then echo "bundled binary suspiciously small ($size bytes)"; exit 1; fi
           (cd src-tauri && sha256sum rs-delivery-linux | awk '{printf "%s  rs-delivery-linux", $1}' > rs-delivery-linux.sha256)
+      - name: Bundle yt-dlp for the output watch (#467)
+        run: scripts/fetch-yt-dlp.sh src-tauri/yt-dlp
       - name: Install trunk, wasm-bindgen-cli and wasm-opt
         uses: taiki-e/install-action@v2
         with:
@@ -661,7 +663,8 @@ jobs:
           # Tauri writes the paths without a leading "./"; strip it if present.
           dpkg-deb -c "$deb" | awk '{print $6}' | sed 's#^\./##' > deb-files.txt
           for want in usr/bin/Restreamer usr/lib/Restreamer/www/index.html \
-                      usr/lib/Restreamer/rs-delivery-linux usr/lib/systemd/user/restreamer.service \
+                      usr/lib/Restreamer/rs-delivery-linux usr/lib/Restreamer/yt-dlp \
+                      usr/lib/systemd/user/restreamer.service \
                       usr/lib/systemd/system/restreamer-upgrade.service \
                       usr/lib/systemd/system/restreamer-upgrade.timer; do
             grep -qx "$want" deb-files.txt || { echo "MISSING in .deb: $want"; cat deb-files.txt; exit 1; }
@@ -675,6 +678,8 @@ jobs:
           dpkg-deb -f "$deb" Depends | grep -q ffmpeg || { echo ".deb does not depend on ffmpeg"; exit 1; }
           # #388: the control-room Chrome draws on Restreamer's own Xvfb display.
           dpkg-deb -f "$deb" Depends | grep -q xvfb || { echo ".deb does not depend on xvfb (#388)"; exit 1; }
+          # #467: yt-dlp runs with the box's python3.
+          dpkg-deb -f "$deb" Depends | grep -q python3 || { echo ".deb does not depend on python3 (#467)"; exit 1; }
           # #393: the box runs the operator WINDOW (Alt-Tab with OBS), not --headless.
           dpkg-deb -x "$deb" deb-root
           unit=deb-root/usr/lib/systemd/user/restreamer.service
@@ -1643,19 +1648,38 @@ jobs:
           # #469: the same step kills each ingest of 'e2e rtmp' once and judges the
           # VPS log + the injected deaths through scripts/ci/ingest-fault.ps1, whose
           # functions run ingest_fault_gate.py and check its exit code (both tested in
-          # obs-scripts-test). Pin the severs, the log check after both, the alignment
-          # re-check at the end and the death counts that come ONLY from the script,
-          # each as a whole line (no extra term can hide on it).
+          # obs-scripts-test). Pin the severs, the log check after both, the backup
+          # stall and its check, the alignment re-check at the end, the death
+          # counts that come ONLY from the script, and the stall window's YouTube
+          # excuse (only the script names the excused stream, only inside the
+          # window, and both health checks read the rest) with its recovery
+          # count after the window, each as a whole line (no extra term can hide
+          # on it).
           STEP_LINES=$(sed -E 's/^ +//' <<<"$STEP")
           for needle in \
             '. scripts/ci/ingest-fault.ps1' \
             "\$faultAlias = 'e2e rtmp'" \
-            "\$faultPlan = @{ 6 = 'primary'; 8 = 'backup' }" \
+            "\$faultPlan = @{ 3 = 'primary'; 7 = 'backup' }" \
             '$faultLogSample = 11' \
             'if ($faultLogSample -gt $samples) { throw "FAILED: (#469) the log check sample $faultLogSample lies past the $samples samples of the window" }' \
+            '$stallSample = 12' \
+            '$stallMs = 14000' \
+            '$stallCheckSample = 25' \
+            'if ($stallCheckSample + 4 -gt $samples) { throw "FAILED: (#469) the stall check sample $stallCheckSample leaves under 4 of the $samples samples to prove YouTube recovered" }' \
             'if ($faultPlan.ContainsKey($i)) { Invoke-IngestSever -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -Ingest $faultPlan[$i] }' \
             'if ($i -eq $faultLogSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check log }' \
+            'if ($i -eq $stallSample) { Invoke-IngestStall -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -StallMs $stallMs }' \
+            'if ($i -eq $stallCheckSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check stall }' \
             'Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check align' \
+            '$stallExcused = @()' \
+            'if ($i -ge 3 -and $i -lt $stallSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i -Window severed) }' \
+            'if ($i -ge $stallSample -and $i -le $stallCheckSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i) }' \
+            '$judgedStreams = @($activeStreams | Where-Object { $stallExcused -notcontains [string]$_.title })' \
+            '$badHealth = @($judgedStreams | Where-Object { $_.health_status -ne "good" })' \
+            'foreach ($s in $judgedStreams) {' \
+            '$postStallBlips = 0' \
+            '$postStallBlips = Get-PostStallBlips -Count $postStallBlips -Sample $i -StallCheckSample $stallCheckSample -Blip $ytBlip' \
+            'Write-YtSampleIssues -Streams @($yt.streams) -Sample $i' \
             '$deathsByEp = Get-NetPushDeaths -HostBase "http://127.0.0.1:8910" -EventId $eventId -Since $startTs -Dir $faultDir' \
             '$cnt = $deathsByEp[$k]'; do
             if ! grep -qxF -- "$needle" <<<"$STEP_LINES"; then
@@ -1663,13 +1687,20 @@ jobs:
               fail=1
             fi
           done
-          # The severs and the log check open each sample, before any `continue` (a
+          # The faults and their checks open each sample, before any `continue` (a
           # tolerated YT blip) could skip them and outside any `try` (whose catch
           # would turn their failure into a warning); the alignment re-check
           # follows the loop, and the death counts follow it.
-          order=$(awk '/for \(\$i = 1; \$i -le \$samples; \$i\+\+\)/{inloop=1} inloop && /Invoke-IngestSever -HostBase/{print "sever"} inloop && /-Check log }$/{print "log"} inloop && /^ *try \{$/{print "try"; exit} inloop && /^ *continue$/{print "continue"; exit}' <<<"$STEP" | tr '\n' ' ')
-          if [ "$order" != "sever log try " ]; then
-            echo "ERROR (#469): the severs and the log check must open each sample, before the first try / continue (got: $order)."
+          order=$(awk '/for \(\$i = 1; \$i -le \$samples; \$i\+\+\)/{inloop=1} inloop && /Invoke-IngestSever -HostBase/{print "sever"} inloop && /-Check log }$/{print "log"} inloop && /Invoke-IngestStall -HostBase/{print "stall"} inloop && /-Check stall }$/{print "stall-check"} inloop && /^ *try \{$/{print "try"; exit} inloop && /^ *continue$/{print "continue"; exit}' <<<"$STEP" | tr '\n' ' ')
+          if [ "$order" != "sever log stall stall-check try " ]; then
+            echo "ERROR (#469): the severs, the backup stall and their log checks must open each sample, before the first try / continue (got: $order)."
+            fail=1
+          fi
+          # What YouTube reports opens the blip branch, so the tolerated blip's
+          # `continue` can never skip the printout (#469, dev run 50401764232).
+          first_in_blip=$(grep -v '^#' <<<"$STEP_LINES" | grep -A1 -xF 'if ($ytBlip) {' | sed -n 2p)
+          if [ "$first_in_blip" != 'Write-YtSampleIssues -Streams @($yt.streams) -Sample $i' ]; then
+            echo "ERROR (#469): Write-YtSampleIssues must be the first statement of the YT blip branch (got: $first_in_blip)."
             fail=1
           fi
           tail_order=$(awk '/Write-Host "  sample \$i\/\$samples ok/{print "loop-end"} /-Check align$/{print "align"} /= Get-NetPushDeaths /{print "deaths"}' <<<"$STEP" | tr '\n' ' ')
@@ -5103,10 +5134,12 @@ jobs:
           # an active endpoint exceeds chunk_delay threshold, or FB endpoints
           # accumulate >50 rtmp_push_died audit rows, FAIL.
           # #469: it also KILLS one ingest of 'e2e rtmp' mid-stream, the primary at
-          # sample 6 and the backup ~60 s later at sample 8, and at sample 11 judges
-          # the VPS log: both ingests still put every chunk id at the same wire ts,
-          # the backup carried the primary's failed chunk, and the primary did not
-          # re-send it (#467). The death-rate check excuses exactly the deaths the
+          # sample 3 and the backup 2 min later at sample 7 (a dead ingest stays away
+          # for a minute, #476, and the primary must be back and settled first), and
+          # at sample 11 judges the VPS log: both ingests still put every chunk id at
+          # the same wire ts, the backup carried the primary's failed chunk, the
+          # primary did not re-send it (#467), and each dead ingest was away for
+          # about a minute while its twin pushed every chunk (#476). The death-rate check excuses exactly the deaths the
           # severs caused, keyed on their fault_injected audit rows.
           $samples = 30
           $intervalSecs = 30
@@ -5147,18 +5180,36 @@ jobs:
           # tests/ci/test_ingest_fault_ps.py). The host relays each sever to this
           # event's VPS (LAN-only route, refused for any event but the CI one); the
           # VPS shuts the live socket of that ingest down, so its in-flight write
-          # fails like the 17.12.2026 Broken pipe. scripts/ci/ingest_fault_gate.py
-          # judges the result.
+          # fails like the 17.12.2026 Broken pipe. Sample 12 then STALLS the backup
+          # for 14 s (its sends wait, nothing is cut): it falls past its 4-chunk
+          # queue bound and must jump forward at the primary's wire ts (the #467
+          # backup-only gap). scripts/ci/ingest_fault_gate.py judges the result.
+          # The backup's 14 s hole is starvation for YouTube, which reports it as
+          # videoIngestionStarved on the stream ~90 s later and for ~2 min (dev run
+          # 50273021417), sometimes with its bitrate advice (51196643366). From the
+          # stall to its check, that issue (with or without the advice) on the stalled
+          # stream alone is excused (Get-StallExcusedStreams: the issue itself,
+          # never a bare bad health, and never when another active stream of that
+          # title carries something else); the stall check at the window's last
+          # sample proves the PRIMARY kept real time over the whole span. After
+          # it at most ONE bad sample is tolerated (Get-PostStallBlips): YouTube
+          # must have recovered.
           . scripts/ci/ingest-fault.ps1
           $faultAlias = 'e2e rtmp'
-          $faultPlan = @{ 6 = 'primary'; 8 = 'backup' }
+          $faultPlan = @{ 3 = 'primary'; 7 = 'backup' }
           $faultLogSample = 11
           if ($faultLogSample -gt $samples) { throw "FAILED: (#469) the log check sample $faultLogSample lies past the $samples samples of the window" }
+          $stallSample = 12
+          $stallMs = 14000
+          $stallCheckSample = 25
+          if ($stallCheckSample + 4 -gt $samples) { throw "FAILED: (#469) the stall check sample $stallCheckSample leaves under 4 of the $samples samples to prove YouTube recovered" }
           $faultDir = Join-Path $env:RUNNER_TEMP "ingest-fault-469"
           New-Item -ItemType Directory -Force -Path $faultDir | Out-Null
 
           # Consecutive transient-YT-blip counter (#216 / #226 tolerance).
           $consecutiveYtBlip = 0
+          # #469: bad samples after the stall window (at most one).
+          $postStallBlips = 0
 
           for ($i = 1; $i -le $samples; $i++) {
             Start-Sleep -Seconds $intervalSecs
@@ -5166,6 +5217,8 @@ jobs:
             # #469, first in the sample so a tolerated YT blip's `continue` never skips it.
             if ($faultPlan.ContainsKey($i)) { Invoke-IngestSever -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -Ingest $faultPlan[$i] }
             if ($i -eq $faultLogSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check log }
+            if ($i -eq $stallSample) { Invoke-IngestStall -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -StallMs $stallMs }
+            if ($i -eq $stallCheckSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check stall }
 
             # Distinguish host-internet flake from real drift. If any
             # host_internet_unreachable audit row appears in the gate window, the
@@ -5215,6 +5268,13 @@ jobs:
             # transient YT lag.
             $yt = Invoke-RestMethod -Uri "http://127.0.0.1:8910/api/v1/youtube/status" -TimeoutSec 30
             $activeStreams = @($yt.streams | Where-Object { $_.stream_status -eq "active" })
+            # #469: inside the stall window, the stalled stream's starvation alone is
+            # excused (see above); every other stream and issue is judged as usual.
+            $stallExcused = @()
+            # #476: YouTube's grade 'ok' of that stream after a sever, before the stall.
+            if ($i -ge 3 -and $i -lt $stallSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i -Window severed) }
+            if ($i -ge $stallSample -and $i -le $stallCheckSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i) }
+            $judgedStreams = @($activeStreams | Where-Object { $stallExcused -notcontains [string]$_.title })
             # A single transient YT blip (no active stream, or health momentarily
             # not "good") is upstream YT jitter, not a code regression -- run
             # 26419460330 hard-failed on ONE 'no active YT stream' sample (#216)
@@ -5226,12 +5286,18 @@ jobs:
             if ($activeStreams.Count -eq 0) {
               $ytBlip = "no active YT stream"
             } else {
-              $badHealth = @($activeStreams | Where-Object { $_.health_status -ne "good" })
+              $badHealth = @($judgedStreams | Where-Object { $_.health_status -ne "good" })
               if ($badHealth.Count -gt 0) {
                 $ytBlip = "health=" + (($badHealth | ForEach-Object { "$($_.title):$($_.health_status)" }) -join ',')
               }
             }
             if ($ytBlip) {
+              # #469: what YouTube itself reports for each stream, printed before
+              # the tolerated blip's `continue` skips the issue check below, so a
+              # health 'ok' after a deliberate sever can be told apart from drift
+              # (dev run 50401764232 attempt 2 said nothing about it).
+              Write-YtSampleIssues -Streams @($yt.streams) -Sample $i
+              $postStallBlips = Get-PostStallBlips -Count $postStallBlips -Sample $i -StallCheckSample $stallCheckSample -Blip $ytBlip
               $consecutiveYtBlip += 1
               if ($consecutiveYtBlip -ge 2) {
                 throw "FAILED: sample $i/$samples - sustained YT degradation across $consecutiveYtBlip consecutive samples ($ytBlip). Drift-class regression."
@@ -5240,7 +5306,7 @@ jobs:
               continue
             }
             $consecutiveYtBlip = 0
-            foreach ($s in $activeStreams) {
+            foreach ($s in $judgedStreams) {
               if ($s.configuration_issues -and $s.configuration_issues.Count -gt 0) {
                 # #368: the backup ingest gets the SAME bytes as the primary, so
                 # YouTube must never report a primary/backup *Mismatch* issue
@@ -6100,7 +6166,7 @@ jobs:
             $line = @()
             foreach ($ep in $st.endpoints) {
               $line += "$($ep.alias): mode=$($ep.delivery_mode) prod_active=$($ep.producer_active) push_age_ms=$($ep.last_push_ok_age_ms)"
-              if ($ep.delivery_mode -eq "rescue" -or $ep.delivery_mode -eq "recovering") { $inRescue[$ep.alias] = $true }
+              if ($ep.delivery_mode -in @("rescue", "silent", "recovering")) { $inRescue[$ep.alias] = $true }
             }
             Write-Host ("poll: " + ($line -join " | "))
             $missing = @($aliases | Where-Object { -not $inRescue[$_] })
@@ -6112,10 +6178,13 @@ jobs:
           }
           Write-Host "OK: every endpoint entered rescue"
 
-          # PHASE 2: rescue must be LIVE on every endpoint -- pushes flowing
-          # (viewers see the rescue clip, not dark air). last_push_ok_age_ms
-          # is stamped by the rescue push loop on every successful push
-          # (#284 telemetry).
+          # PHASE 2: every endpoint does what its service needs. YouTube gets
+          # NOTHING (#455, owner: no outage graphic in the recording): mode
+          # "silent" and, once the 12 s freeze tail is over, no push at all.
+          # Any other service shows the rescue clip with pushes flowing (not
+          # dark air). So does a YouTube broadcast with auto-stop on; the host
+          # logs that one ("outage clip: this broadcast has auto-stop on").
+          # last_push_ok_age_ms is stamped on every successful push (#284).
           #
           # #287: guard against a VACUOUS pass. Iterate the PRE-KILL $aliases
           # set (the authoritative "every endpoint" list, exactly as Phase 1
@@ -6124,6 +6193,32 @@ jobs:
           # when $st.endpoints comes back empty or short (a dropped endpoint
           # would silently slip the "every endpoint" rescue claim). Phase 1
           # already guards its own fetch this way (line ~4883).
+          $youtube = @(& $sqlite -readonly "$HOME/.local/share/restreamer/restreamer.db" "SELECT alias FROM endpoint_configs WHERE service_type = 'YT_RTMP';")
+          if ($LASTEXITCODE -ne 0) { throw "could not read the YouTube endpoints from the host DB" }
+          # The host reads auto-stop every 120 s: the last 5 min before the kill count.
+          $since = $killedAt.AddMinutes(-5).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss")
+          $autoStop = @(Select-String -Path "$HOME/.local/share/restreamer/restreamer.log" -Pattern "outage clip: this broadcast has auto-stop on" -SimpleMatch | ForEach-Object { $_.Line } | Where-Object { $_ -ge $since })
+          $silent = @($aliases | Where-Object {
+            $a = $_
+            ($youtube -contains $a) -and (@($autoStop | Where-Object { $_.Contains($a) }).Count -eq 0)
+          })
+          Write-Host "expected to send nothing: [$($silent -join ', ')]; auto-stop lines in the host log: $($autoStop.Count)"
+          if ($silent.Count -eq 0 -and $autoStop.Count -eq 0) { throw "FAILED (#455): no YouTube endpoint attached, the silent outage would not be tested" }
+          # Phase 1 ends as soon as the last endpoint shows "rescue", which its
+          # keepalive freeze already does 6 s before the outage starts. Wait for
+          # "silent", then let the 12 s tail end and 15 s of silence pass.
+          $silentDeadline = (Get-Date).AddSeconds(60)
+          do {
+            $st = Invoke-RestMethod -Uri "$vpsBase/api/status" -Headers $vpsHeaders -TimeoutSec 10
+            $waiting = @($silent | Where-Object {
+              $a = $_
+              @($st.endpoints | Where-Object { $_.alias -eq $a -and $_.delivery_mode -eq "silent" }).Count -eq 0
+            })
+            if ($waiting.Count -eq 0) { break }
+            Start-Sleep -Seconds 2
+          } while ((Get-Date) -lt $silentDeadline)
+          if ($waiting.Count -gt 0) { throw "FAILED (#455): still not silent 60 s after the last endpoint entered its outage: $($waiting -join ', ') - the outage graphic goes into the YouTube recording" }
+          Start-Sleep -Seconds 25
           for ($smp = 1; $smp -le 3; $smp++) {
             Start-Sleep -Seconds 10
             $st = Invoke-RestMethod -Uri "$vpsBase/api/status" -Headers $vpsHeaders -TimeoutSec 10
@@ -6134,12 +6229,19 @@ jobs:
               $ep = $st.endpoints | Where-Object { $_.alias -eq $alias } | Select-Object -First 1
               if ($null -eq $ep) { throw "FAILED (#287): endpoint '$alias' missing from VPS status during rescue (sample $smp)" }
               $age = $ep.last_push_ok_age_ms
+              if ($silent -contains $alias) {
+                if ($ep.delivery_mode -ne "silent") { throw "FAILED (#455): $alias is in mode=$($ep.delivery_mode) during the outage, expected silent (sample $smp) - the outage graphic goes into the YouTube recording" }
+                if ($null -ne $age -and [int64]$age -lt 15000) { throw "FAILED (#455): $alias still pushes during the outage (last_push_ok_age_ms=$age, sample $smp) - YouTube must get nothing" }
+                Write-Host "sample ${smp}: $alias sends nothing (last push ${age}ms ago)"
+                continue
+              }
+              if ($ep.delivery_mode -eq "silent") { throw "FAILED (#455): $alias sends nothing, but its service needs the rescue clip (sample $smp)" }
               if ($null -eq $age) { throw "FAILED: $alias has NO successful push during rescue (sample $smp) - endpoint is dark" }
               if ([int64]$age -gt 15000) { throw "FAILED: $alias rescue push stalled (last_push_ok_age_ms=$age, sample $smp) - endpoint is dark" }
               Write-Host "sample ${smp}: $alias pushing (age=${age}ms, mode=$($ep.delivery_mode))"
             }
           }
-          Write-Host "OK: rescue clip is actively pushing on every endpoint"
+          Write-Host "OK: YouTube gets nothing, the rescue clip is actively pushing on every other endpoint"
 
           # PHASE 3: restart the host; boot-reconcile (#252) resumes
           # delivery; every endpoint must return to live ('normal'). This
@@ -6212,7 +6314,7 @@ jobs:
               # #318 stall check: once past rescue, chunks_processed must keep
               # advancing (a wedged S3 GET -- the b3ffa194 regression this gate
               # re-added for -- freezes it). 12 static polls (~120s) = stalled.
-              if ($ep.delivery_mode -ne "rescue") {
+              if ($ep.delivery_mode -notin @("rescue", "silent")) {
                 $prev = $lastChunks[$ep.alias]
                 if ($null -ne $prev -and $ep.chunks_processed -le $prev) {
                   $stallStreak[$ep.alias] = [int]$stallStreak[$ep.alias] + 1

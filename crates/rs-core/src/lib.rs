@@ -7,6 +7,7 @@ pub mod db;
 pub mod endpoint_lifecycle;
 pub mod error;
 pub mod ingest_gaps;
+pub mod ingest_sound;
 pub mod log_buffer;
 pub mod log_capture;
 pub mod long_stream;

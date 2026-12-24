@@ -703,6 +703,7 @@ impl MediaReceiver {
             }
             FrameData::Audio { timestamp, data } => {
                 self.mark_dirty();
+                self.inpoint_state.sound().offer(&data);
                 self.flv_chunk_sink.write_audio(timestamp, &data).await;
             }
             FrameData::MediaInfo { .. } => {

@@ -193,6 +193,8 @@ jobs:
           size=$(stat -c %s src-tauri/rs-delivery-linux)
           if [ "$size" -lt 1000000 ]; then echo "bundled binary suspiciously small ($size bytes)"; exit 1; fi
           (cd src-tauri && sha256sum rs-delivery-linux | awk '{printf "%s  rs-delivery-linux", $1}' > rs-delivery-linux.sha256)
+      - name: Bundle yt-dlp for the output watch (#467)
+        run: scripts/fetch-yt-dlp.sh src-tauri/yt-dlp
       - name: Install trunk, wasm-bindgen-cli, wasm-opt and the Tauri CLI
         uses: taiki-e/install-action@v2
         with:

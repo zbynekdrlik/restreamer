@@ -42,6 +42,7 @@ fn endpoint_cfg(alias: &str, service_type: &str) -> EndpointConfig {
         pusher: Default::default(),
         youtube_backup_ingest: false,
         fault_injection: false,
+        outage_clip: true,
         rtmp_url: String::new(),
     }
 }

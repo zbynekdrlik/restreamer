@@ -163,13 +163,15 @@ async fn a_room_another_viewer_watches_is_never_hidden() {
     let shown = ShownTabs::default();
     let addr = serve(Cdp::new(c.addr.clone()), shown.clone()).await;
     let _on_t2 = view(addr, "T2").await;
-    wait_until("the first viewer never got T2", &c, || shown.is_shown("T2")).await;
+    // The first viewer's pass must be over: two passes at once may both find T3
+    // visible and hide it twice, which is harmless but not what is tested here.
+    wait_until("T3 was never hidden", &c, || hides(&c, "T3") == HIDDEN).await;
     let _on_t1 = view(addr, "T1").await;
-    wait_until("T3 was never hidden", &c, || {
-        hides(&c, "T3") == HIDDEN && shown.is_shown("T1")
+    wait_until("the second viewer's pass never came to T3", &c, || {
+        let on_t3 = log_on(&c, "T3").into_iter();
+        on_t3.filter(|(_, m)| m == "Runtime.evaluate").count() == 2
     })
     .await;
-    // Both passes are over (T3 hidden once: the second pass found it hidden).
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert!(
         hides(&c, "T2").is_empty(),

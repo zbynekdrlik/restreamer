@@ -22,8 +22,10 @@ fn a_tab_stays_shown_while_any_relay_shows_it() {
     let a = shown.show("T1");
     let b = shown.show("T1");
     let other = shown.show("T2");
+    assert_eq!((shown.viewers("T1"), shown.viewers("T3")), (2, 0));
     drop(a);
     assert!(shown.is_shown("T1"), "the second viewer still shows it");
+    assert_eq!(shown.viewers("T1"), 1);
     drop(b);
     assert!(!shown.is_shown("T1"));
     assert!(shown.is_shown("T2"));

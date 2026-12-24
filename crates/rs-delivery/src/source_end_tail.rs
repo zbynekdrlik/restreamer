@@ -259,14 +259,15 @@ pub fn freeze_tail(
     Ok(segments)
 }
 
-/// The tail for an endpoint that reached the end, or none (logged).
+/// The tail for an endpoint whose publish is about to end, or none (logged).
 pub(crate) fn tail_for(
     alias: &str,
     last_chunk: &Option<Arc<Vec<u8>>>,
     keyframe_chunk: &Option<Arc<Vec<u8>>>,
+    hold: Duration,
 ) -> Vec<Vec<u8>> {
     let built = match (last_chunk, keyframe_chunk) {
-        (Some(last), Some(key)) => freeze_tail(last, key, TAIL_HOLD),
+        (Some(last), Some(key)) => freeze_tail(last, key, hold),
         (None, _) => Err(NoTail::NoChunk),
         (Some(_), None) => Err(NoTail::NoKeyframe),
     };
@@ -276,7 +277,7 @@ pub(crate) fn tail_for(
             tracing::warn!(
                 alias,
                 ?reason,
-                "source ended: no freeze tail, YouTube may drop the last seconds (#424)"
+                "no freeze tail before the publish ends, YouTube may drop the last seconds (#424)"
             );
             Vec::new()
         }
@@ -332,4 +333,4 @@ pub(crate) async fn hold_tail<P: Pushable>(
 
 #[cfg(test)]
 #[path = "source_end_tail_tests.rs"]
-mod tests;
+pub(crate) mod tests;

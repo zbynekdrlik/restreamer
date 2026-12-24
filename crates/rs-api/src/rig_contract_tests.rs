@@ -609,3 +609,252 @@ async fn a_restarted_obs_client_follows_the_switch() {
         .expect("on dials OBS")
         .unwrap();
 }
+
+// --- #473: the stream PC streams and records during an event ---------------
+
+fn event(name: &str, receiving: bool, delivering: bool) -> StreamingEvent {
+    StreamingEvent {
+        id: 1,
+        name: name.into(),
+        received_bytes: 0,
+        receiving_activated: receiving,
+        delivering_activated: delivering,
+        cache_delay_secs: None,
+        created_from: None,
+        rescue_video_url: None,
+    }
+}
+
+const ON_AIR: ObsFacts = ObsFacts {
+    connected: true,
+    streaming: true,
+    recording: true,
+    stopped_deliberately: false,
+};
+
+#[test]
+fn during_an_event_obs_must_stream_and_record() {
+    let ev = event("Nedeľa PP", true, true);
+    assert_eq!(judge_event(Some(&ev), Some(&ON_AIR)), Vec::<String>::new());
+    assert_eq!(
+        judge_event(
+            Some(&ev),
+            Some(&ObsFacts {
+                recording: false,
+                ..ON_AIR
+            })
+        ),
+        vec![r#"event "Nedeľa PP": stream OBS is not recording"#]
+    );
+    assert_eq!(
+        judge_event(
+            Some(&ev),
+            Some(&ObsFacts {
+                streaming: false,
+                recording: false,
+                ..ON_AIR
+            })
+        ),
+        vec![
+            r#"event "Nedeľa PP": stream OBS is not streaming"#,
+            r#"event "Nedeľa PP": stream OBS is not recording"#
+        ]
+    );
+    assert_eq!(
+        judge_event(
+            Some(&ev),
+            Some(&ObsFacts {
+                streaming: false,
+                stopped_deliberately: true,
+                ..ON_AIR
+            })
+        ),
+        vec![r#"event "Nedeľa PP": stream OBS is not streaming (stopped on purpose)"#]
+    );
+    assert_eq!(
+        judge_event(
+            Some(&ev),
+            Some(&ObsFacts {
+                connected: false,
+                ..ON_AIR
+            })
+        ),
+        vec![r#"event "Nedeľa PP": stream OBS does not answer"#]
+    );
+    assert_eq!(
+        judge_event(Some(&ev), None).len(),
+        1,
+        "no OBS client: cannot check"
+    );
+}
+
+#[test]
+fn receiving_or_delivering_is_an_event_and_e2e_or_idle_is_not() {
+    let off = ObsFacts::default();
+    for (ev, judged) in [
+        (event("PP", true, false), true),
+        (event("PP", false, true), true),
+        (event("PP", false, false), false),
+        (event("E2E-Test", true, true), false),
+        (event("E2E-PP-454", true, true), false),
+    ] {
+        assert_eq!(
+            !judge_event(Some(&ev), Some(&off)).is_empty(),
+            judged,
+            "{ev:?}"
+        );
+    }
+    assert!(judge_event(None, Some(&off)).is_empty(), "no event at all");
+}
+
+async fn with_obs(state: &AppState, obs: Option<crate::obs::ObsState>) {
+    *state.obs_client.write().await = obs.map(|s| Arc::new(crate::obs::ObsClient::with_state(s)));
+}
+
+#[tokio::test]
+async fn the_status_is_bad_during_an_event_while_obs_does_not_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    with_obs(
+        &state,
+        Some(crate::obs::ObsState {
+            connected: true,
+            streaming: true,
+            recording: false,
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    // No event: OBS is not judged, but its facts are there.
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "ok", "{body}");
+    assert_eq!(body["event_live"], false);
+    assert_eq!(body["obs_streaming"], true);
+    assert_eq!(body["obs_recording"], false);
+
+    add_event(&state, "Nedeľa PP", true, false).await;
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "bad", "{body}");
+    assert_eq!(body["event_live"], true);
+    assert_eq!(
+        body["problems"],
+        serde_json::json!([r#"event "Nedeľa PP": stream OBS is not recording"#])
+    );
+
+    // OBS gone: no facts, and the event says so.
+    with_obs(
+        &state,
+        Some(crate::obs::ObsState {
+            connected: false,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "bad");
+    assert!(body.get("obs_streaming").is_none(), "{body}");
+    assert_eq!(
+        body["problems"],
+        serde_json::json!([r#"event "Nedeľa PP": stream OBS does not answer"#])
+    );
+}
+
+#[tokio::test]
+async fn a_ci_event_never_makes_the_status_bad() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    with_obs(&state, Some(crate::obs::ObsState::default())).await;
+    add_event(&state, "E2E-Test", true, true).await;
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "ok", "{body}");
+    assert_eq!(body["event_live"], false);
+}
+
+// --- #473: OBS says it streams, but nothing arrives ------------------------
+
+#[test]
+fn bytes_that_stand_still_during_an_event_are_a_problem() {
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    let ev = |bytes: i64| StreamingEvent {
+        received_bytes: bytes,
+        ..event("Nedeľa PP", true, true)
+    };
+    let mut w = ArrivalWatch::default();
+    assert_eq!(w.judge(Some(&ev(10)), Some(&ON_AIR), at(0)), None);
+    assert_eq!(w.judge(Some(&ev(10)), Some(&ON_AIR), at(19)), None);
+    assert_eq!(
+        w.judge(Some(&ev(10)), Some(&ON_AIR), at(20)).as_deref(),
+        Some(r#"event "Nedeľa PP": stream OBS says it streams, but nothing has arrived for 20 s"#)
+    );
+    // It moves again: fine at once, and the time counts from there.
+    assert_eq!(w.judge(Some(&ev(11)), Some(&ON_AIR), at(30)), None);
+    assert_eq!(w.judge(Some(&ev(11)), Some(&ON_AIR), at(49)), None);
+    assert!(w.judge(Some(&ev(11)), Some(&ON_AIR), at(50)).is_some());
+    // Another event with the same count starts its own time.
+    let other = StreamingEvent { id: 2, ..ev(11) };
+    assert_eq!(w.judge(Some(&other), Some(&ON_AIR), at(60)), None);
+}
+
+#[test]
+fn a_standstill_counts_only_while_obs_streams_into_a_receiving_event() {
+    let t0 = Instant::now();
+    let late = t0 + Duration::from_secs(60);
+    let ev = event("Nedeľa PP", true, true);
+    let not_streaming = ObsFacts {
+        streaming: false,
+        ..ON_AIR
+    };
+    let gone = ObsFacts {
+        connected: false,
+        ..ON_AIR
+    };
+    for (e, obs) in [
+        (Some(event("Nedeľa PP", false, true)), Some(ON_AIR)),
+        (Some(event("E2E-Test", true, true)), Some(ON_AIR)),
+        (None, Some(ON_AIR)),
+        (Some(ev.clone()), Some(not_streaming)),
+        (Some(ev.clone()), Some(gone)),
+        (Some(ev.clone()), None),
+    ] {
+        let mut w = ArrivalWatch::default();
+        assert_eq!(w.judge(Some(&ev), Some(&ON_AIR), t0), None);
+        assert_eq!(w.judge(e.as_ref(), obs.as_ref(), late), None, "{e:?}");
+        // The pause forgot the old time.
+        assert_eq!(w.judge(Some(&ev), Some(&ON_AIR), late), None, "{e:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_status_is_bad_while_nothing_arrives_from_a_streaming_obs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    with_obs(
+        &state,
+        Some(crate::obs::ObsState {
+            connected: true,
+            streaming: true,
+            recording: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    add_event(&state, "Nedeľa PP", true, false).await;
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "ok", "{body}");
+
+    // The first read was 21 s ago and the count is the same.
+    {
+        let mut w = state.arrival.lock().unwrap();
+        let (_, _, seen) = w.seen.as_mut().expect("the read was kept");
+        *seen = seen.checked_sub(Duration::from_secs(21)).unwrap();
+    }
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "bad", "{body}");
+    let problem = body["problems"][0].as_str().unwrap();
+    assert!(
+        problem.contains("nothing has arrived for 21 s"),
+        "{problem}"
+    );
+}

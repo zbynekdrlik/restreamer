@@ -211,6 +211,7 @@ fn rust_endpoint(alias: &str, is_fast: bool) -> EndpointConfig {
         pusher: PusherKind::Rust,
         youtube_backup_ingest: false,
         fault_injection: false,
+        outage_clip: true,
         rtmp_url: String::new(),
     }
 }
@@ -308,4 +309,64 @@ async fn a_fast_endpoint_plays_out_ends_and_resumes_without_rescue() {
 #[tokio::test]
 async fn a_lost_chunk_after_the_end_never_strands_the_endpoints() {
     ended_then_resumed(false, Some(4)).await;
+}
+
+/// #455: an outage (no announced end) of an endpoint without the rescue
+/// clip: the alert row says so, the endpoint shows "silent", and it comes
+/// back by the rescue's own rule.
+#[tokio::test]
+async fn an_outage_without_the_clip_is_silent_and_recovers() {
+    tokio::time::pause();
+    let ring = AuditRing::new(2000);
+    let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
+    let bs = Arc::new(BufferState::new());
+    bs.outage_clip.store(false, Ordering::Relaxed);
+    let available = Arc::new(AtomicI64::new(3));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(endpoint_loop(
+        GrowingFetcher {
+            available: Arc::clone(&available),
+            hole: None,
+        },
+        MockProcessFactory::new(),
+        rust_endpoint("yt", false),
+        1,
+        0,
+        stop_rx,
+        stats.clone(),
+        None,
+        Arc::clone(&bs),
+        Some(Arc::clone(&ring)),
+    ));
+
+    assert!(
+        until(|| actions(&ring).contains(&Action::RescueActivated)).await,
+        "{:?}",
+        actions(&ring)
+    );
+    let (rows, _) = ring.since(0);
+    let row = rows
+        .iter()
+        .find(|r| r.action == Action::RescueActivated)
+        .unwrap();
+    assert_eq!(
+        row.detail,
+        serde_json::json!({ "stalled_at_chunk_id": 3, "clip": false })
+    );
+    for _ in 0..300 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(stats.lock().await.delivery_mode, "silent");
+
+    available.store(200, Ordering::Relaxed);
+    assert!(
+        until(|| actions(&ring).contains(&Action::RescueRecovered)).await,
+        "the source is back: {:?}",
+        actions(&ring)
+    );
+    assert_eq!(stats.lock().await.delivery_mode, "normal");
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
 }

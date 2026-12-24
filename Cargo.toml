@@ -13,6 +13,7 @@ members = [
     "crates/rs-delivery",
     "crates/rs-youtube",
     "crates/rs-facebook",
+    "crates/rs-output-watch",
 ]
 # src-tauri is excluded from default workspace builds because it requires
 # the frontend to be built first (Tauri generate_context! needs dist/).
@@ -24,7 +25,7 @@ members = [
 exclude = ["src-tauri", "leptos-ui", "vendor/rtmp"]
 
 [workspace.package]
-version = "0.29.75"
+version = "0.29.77"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/zbynekdrlik/restreamer"
@@ -105,6 +106,7 @@ rs-api = { path = "crates/rs-api" }
 rs-runtime = { path = "crates/rs-runtime" }
 rs-service = { path = "crates/rs-service" }
 rs-ffmpeg = { path = "crates/rs-ffmpeg" }
+rs-output-watch = { path = "crates/rs-output-watch" }
 rs-cloud = { path = "crates/rs-cloud" }
 rs-delivery = { path = "crates/rs-delivery" }
 rs-youtube = { path = "crates/rs-youtube" }

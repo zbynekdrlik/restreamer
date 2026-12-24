@@ -59,6 +59,11 @@ pub struct BufferState {
     /// every endpoint of the event (`EndpointHandle::spawn` hands in the
     /// event `DiskCache`'s). Each test gets its own, never announced.
     pub source_end: crate::source_end::SourceEnd,
+    /// #455: whether an outage longer than the buffer shows the rescue clip
+    /// (`true`) or sends nothing (`outage_silence`). Set from the endpoint's
+    /// config, changed live by the host (`POST /api/endpoints/outage_clip`),
+    /// read when an outage starts.
+    pub outage_clip: AtomicBool,
     /// #445: how the endpoint task started. A mid-run add whose delay is
     /// already buffered skips the cold-start warmup (`warmup_gate`).
     pub start_kind: crate::warmup_gate::StartKind,
@@ -76,6 +81,7 @@ impl BufferState {
             fast_delay_requested_secs: AtomicU64::new(0),
             refill_deficit_secs: AtomicU64::new(0),
             source_end: crate::source_end::SourceEnd::new(),
+            outage_clip: AtomicBool::new(true),
             start_kind: crate::warmup_gate::StartKind::EventStart,
         }
     }

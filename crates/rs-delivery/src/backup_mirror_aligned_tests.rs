@@ -71,6 +71,67 @@ fn a_tee_without_a_backup_carries_nothing() {
     assert!(!tee.mirror_carries(42));
 }
 
+/// Without a twin there is no timeline to keep in step: the unsent rest of a
+/// failed push is not mapped (it would only move the wire ahead).
+#[test]
+fn a_tee_without_a_backup_maps_nothing_unsent() {
+    let primary = Mock::default();
+    let primary_log = Arc::clone(&primary.log);
+    let mut tee = TeePusher::new(primary, None);
+
+    tee.skip_unsent(&chunk(9));
+
+    assert_eq!(*primary_log.lock().unwrap(), Vec::new());
+}
+
+/// A two-tag FLV chunk: inter-frame video tags at `from` and `from + 40`.
+fn video_chunk(from: u32) -> Vec<u8> {
+    let mut out = vec![b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9, 0, 0, 0, 0];
+    for ts in [from, from + 40] {
+        let body = [0x27, 0x01, 0, 0, 0, 0xAB];
+        out.extend_from_slice(&[0x09, 0, 0, body.len() as u8]);
+        out.extend_from_slice(&ts.to_be_bytes()[1..]);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&(11 + body.len() as u32).to_be_bytes());
+    }
+    out
+}
+
+/// The real pusher behind `Pushable`: a refused first connect maps the
+/// chunk the backup carried (`skip_unsent`), and a dropped chunk the pusher
+/// lags behind is mapped from its skeleton (`skip_flv_bytes`).
+#[tokio::test]
+async fn a_plain_pusher_maps_through_its_pushable_methods() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe port");
+    let addr = listener.local_addr().expect("probe addr");
+    drop(listener);
+    let mut pusher = RtmpPusher::new(
+        format!("rtmp://{addr}/live/x"),
+        PusherConfig {
+            keep_mapping_on_reconnect: true,
+            ..PusherConfig::default()
+        },
+    );
+    let first = video_chunk(0);
+    assert!(Pushable::push_flv_bytes(&mut pusher, &first).await.is_err());
+
+    Pushable::skip_unsent(&mut pusher, &first);
+    assert_eq!(
+        pusher.last_output_ts_ms(),
+        41,
+        "the refused first push opened the twin's timeline at base 1"
+    );
+
+    // The pusher's clock runs past the next chunk: it lags it.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    Pushable::skip_flv_bytes(
+        &mut pusher,
+        &rs_rtmp_push::timeline_skeleton(&video_chunk(80)),
+    );
+    assert_eq!(pusher.last_output_ts_ms(), 121, "the skeleton is mapped");
+}
+
 /// A re-send on a mirrored primary (the backup could not carry the chunk)
 /// repeats tags the dead session already put on the wire, so it needs a new
 /// mapping past them, as every reconnect had before #467: the reconnect
@@ -155,10 +216,20 @@ fn the_factory_hooks_each_ingest_of_a_ci_endpoint_and_nothing_else() {
     );
     assert!(backup.keeps_mapping_on_reconnect());
     assert!(primary.keeps_mapping_on_reconnect());
+    assert!(
+        primary.shares_pacing_clock_with(&backup),
+        "#467: the twins pace on one clock"
+    );
 
     let (plain, plain_backup) = endpoint_pushers(&target(ServiceType::YtRtmp, true), None);
+    let plain_backup = plain_backup.expect("backup");
     assert!(plain.fault_hook().is_none(), "no CI event: no hook");
-    assert!(plain_backup.expect("backup").fault_hook().is_none());
+    assert!(plain_backup.fault_hook().is_none());
+    assert!(plain.shares_pacing_clock_with(&plain_backup));
+    assert!(
+        !plain.shares_pacing_clock_with(&primary),
+        "each endpoint build has its own clock"
+    );
 
     let (fb, fb_backup) = endpoint_pushers(&target(ServiceType::Facebook, true), Some(&faults));
     assert!(fb_backup.is_none(), "Facebook has no backup ingest");
@@ -192,4 +263,23 @@ async fn the_built_pusher_uses_the_hooks_in_the_endpoint_stats() {
     ));
     let plain = build_endpoint_pusher(&target(ServiceType::YtRtmp, true), &plain_stats).await;
     assert!(plain.primary.fault_hook().is_none());
+}
+
+/// The mapped timeline's end reaches the re-pushing loops through
+/// `Pushable` on the real pusher and through the tee.
+#[tokio::test]
+async fn the_timeline_end_reaches_the_loops_through_the_tee() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a probe port");
+    let addr = listener.local_addr().expect("probe addr");
+    drop(listener);
+    let mut pusher = RtmpPusher::new(format!("rtmp://{addr}/live/x"), PusherConfig::default());
+    assert_eq!(Pushable::timeline_end_at(&pusher), None, "no timeline yet");
+    let first = video_chunk(0);
+    assert!(pusher.push_flv_bytes(&first).await.is_err());
+    pusher.skip_unsent(&first);
+    let end = pusher.timeline_end_at();
+    assert!(end.is_some(), "the refused push opened a timeline");
+    assert_eq!(Pushable::timeline_end_at(&pusher), end);
+    let tee = TeePusher::new(pusher, None);
+    assert_eq!(Pushable::timeline_end_at(&tee), end);
 }

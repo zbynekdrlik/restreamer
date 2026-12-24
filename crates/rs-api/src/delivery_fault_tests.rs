@@ -72,6 +72,7 @@ fn target(event_id: i64, ingest: &str) -> SeverTarget {
         alias: "e2e rtmp".to_string(),
         ingest: ingest.to_string(),
         requester: "ci".to_string(),
+        stall_ms: None,
     }
 }
 
@@ -219,6 +220,8 @@ fn the_requested_row_carries_the_answer_status() {
             "ingest": "backup",
             "requester": "ci",
             "status": 502,
+            "fault": "sever",
+            "stall_ms": null,
         })
     );
 }
@@ -420,3 +423,6 @@ async fn the_session_route_needs_the_lan_the_token_and_a_valid_body() {
     let (status, text) = send(&h.state, session_request(Some(&bearer), body)).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "authorized: {text}");
 }
+
+#[path = "delivery_fault_stall_tests.rs"]
+mod stall;

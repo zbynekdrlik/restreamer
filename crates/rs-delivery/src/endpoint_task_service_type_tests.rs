@@ -76,6 +76,7 @@ fn bogus_cfg(alias: &str, is_fast: bool, pusher: PusherKind) -> EndpointConfig {
         pusher,
         youtube_backup_ingest: false,
         fault_injection: false,
+        outage_clip: true,
         rtmp_url: String::new(),
     }
 }

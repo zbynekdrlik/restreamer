@@ -47,6 +47,26 @@ A survivable outage shows BLUE, never RED. Calm `OutageBanner` replaces the red 
 
 `disk_pressure.rs` monitor (warn 80%/critical 90%, alert-only, NEVER drops) sets an `AtomicBool` shared via `AppState` → `DeliveryOrchestrator.disk_critical()` → lifecycle goes Attention (red) on disk-full.
 
+## YouTube gets NOTHING during an outage, not the clip (#455, owner 2026-12-08)
+
+The recording of a service must not have the outage graphic in the middle. So when a
+YouTube endpoint runs out of chunks:
+1. its live publish gets 12 s of frozen picture and silence (`outage_silence::OUTAGE_TAIL`;
+   YouTube plays the last sent seconds only with media after them, #424);
+2. the publish ends, and nothing is sent: `delivery_mode` = `silent`;
+3. recovery is the rescue's own: 120 s of an active producer, then the backlog at 1x.
+
+- Facebook, custom RTMP and the rest keep the clip: Facebook ends a live video whose
+  signal stops.
+- **A YouTube broadcast with auto-stop on gets the clip**: YouTube would end it for
+  good. `rs-api/src/outage_clip.rs` reads `enableAutoStop` of the live broadcasts every
+  120 s with every grant of the box and tells the VPS
+  (`POST /api/endpoints/outage_clip`). It has to be told BEFORE the outage: the box may
+  have no internet in it. A broadcast no grant sees gets nothing.
+- The default is per service type in `delivery_helpers.rs` (`outage_clip` in the VPS
+  entry). A VPS binary that gets no field keeps the clip.
+- The warmup clip at the start of a delivery is unchanged.
+
 ## Fast Endpoints and Rescue (Operator Decision 2026-06-14)
 
 **Fast (is_fast) endpoints MUST escalate to the rescue clip on a fresh RTMP session during sustained outage.** This reverses the old "fast unprotected" tradeoff (root cause of #251 all-dark crash test).

@@ -5,6 +5,13 @@ description: Operations guide for stream.lan Windows PC - MCP tools, OBS WebSock
 
 # stream.lan Operations Guide
 
+> **Stale: written for the Windows box.** stream.lan = stream-snv (`10.77.9.204`) and stream-pp
+> are both Linux now, reached only through the fleet gateway (`mcp__fleet__Call`, machines
+> `linux-stream-snv` / `linux-stream-pp`). The `win-stream-snv` MCP, `C:\` paths, PowerShell
+> recipes and Windows services below no longer exist. Current layout: CLAUDE.md "Deployment
+> Targets" and `.claude/rules/linux-build.md`. Still valid here: the OBS WebSocket facts (OBS is
+> camera-box's; restreamer only starts/stops streaming) and the tunnel security note.
+
 This skill documents ALL operations for the stream.lan Windows PC. **USE THIS SKILL** instead of asking the user for information or giving manual instructions.
 
 ## Quick Reference

@@ -19,6 +19,8 @@ enum Call {
     Push(Vec<u8>),
     Repush(Vec<u8>),
     Close,
+    /// #467: `skip_unsent` with the payload of the failed push.
+    SkipUnsent(Vec<u8>),
 }
 
 /// Plays back one canned result per push (first push or re-send alike);
@@ -86,6 +88,10 @@ impl Pushable for ResendMock {
 
     fn mirror_carries(&self, _chunk_id: i64) -> bool {
         self.carries
+    }
+
+    fn skip_unsent(&mut self, data: &[u8]) {
+        self.calls.push(Call::SkipUnsent(data.to_vec()));
     }
 }
 
@@ -209,9 +215,11 @@ async fn a_chunk_the_backup_carries_is_not_re_sent() {
         vec![
             Call::Push(b"chunk-41".to_vec()),
             Call::Close,
+            Call::SkipUnsent(b"chunk-41".to_vec()),
             Call::Push(b"chunk-42".to_vec()),
         ],
-        "the backup carries chunk 41: no re-send, chunk 42 is a plain first \
+        "the backup carries chunk 41: no re-send, the primary maps the unsent \
+         rest of chunk 41 as the backup sent it, and chunk 42 is a plain first \
          push on the fresh session"
     );
     assert!(

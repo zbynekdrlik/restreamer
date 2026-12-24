@@ -14,6 +14,7 @@
 //!   `<data_dir>/control-room-tabs.json`, so a Restreamer restart reattaches
 //!   to the tabs the (still running) Chrome has open.
 
+pub mod activity;
 #[cfg(not(windows))]
 pub mod audio_service;
 pub mod browser;
@@ -22,11 +23,13 @@ pub mod cdp;
 pub(crate) mod fake_chrome;
 pub mod handlers;
 pub mod kiosk_picker;
+pub mod pacing;
 pub mod page_hooks;
 pub mod popups;
 pub mod relay;
 #[cfg(windows)]
 mod spawn_windows;
+pub mod uploads;
 pub mod visibility;
 
 use std::collections::{BTreeMap, HashMap};
@@ -450,6 +453,11 @@ impl ControlRooms {
                 d.url = u.clone();
             }
         }
+    }
+
+    /// The page the room of this endpoint showed last.
+    pub fn saved_url(&self, endpoint_id: i64) -> Option<String> {
+        lock(&self.tabs).url.get(&endpoint_id).cloned()
     }
 
     /// The destinations of `endpoints` with their live tab and sign-in state.

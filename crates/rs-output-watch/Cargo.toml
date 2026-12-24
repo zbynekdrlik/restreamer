@@ -1,0 +1,24 @@
+[package]
+name = "rs-output-watch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rustfft = "6.4"
+symphonia-codec-aac = "0.6.1"
+symphonia-core = "0.6.1"
+bytes.workspace = true
+chrono.workspace = true
+flate2 = "1"
+reqwest.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
+wiremock = "0.6"

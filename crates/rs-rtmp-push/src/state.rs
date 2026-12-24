@@ -21,7 +21,9 @@ pub struct PusherState {
     /// session. Lazy reconnect on next `push_flv_bytes`.
     pub connected: bool,
     /// Wall-clock anchor for `-re`-style pacing. Set on the first chunk we
-    /// successfully push and reused across the whole pusher lifetime.
+    /// successfully push and reused across the whole pusher lifetime. #467:
+    /// a pusher with a twin ingest takes the anchor of the twin that anchored
+    /// first (`SharedPacingClock`).
     /// Each tag's pacing target is its `output_ts` directly — same domain
     /// as `anchor.elapsed()`, so when up-to-date the pusher sleeps just
     /// long enough for wall-clock to catch up to the tag's PTS.

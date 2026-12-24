@@ -119,6 +119,7 @@ fn classify_maps_outage_and_recovery_actions() {
 fn an_injected_ingest_death_never_pages() {
     for action in [
         Action::FaultInjected,
+        Action::FaultStalled,
         Action::FaultInjectionRequested,
         Action::EndpointRtmpPushDied,
         Action::EndpointBackupPushDied,
@@ -663,6 +664,28 @@ fn build_alert_appends_endpoint_alias() {
 
 /// #84: only the long-stream heads-up gets the runtime + limit suffix, read
 /// from the row's detail. Another action with the same detail keys gets none.
+/// #455: the alert never claims a clip that is not shown. A row without the
+/// field (an older VPS) has the clip.
+#[test]
+fn the_outage_alert_says_what_viewers_see() {
+    let text = |action, detail| build_alert(action, &row_detail(action, detail)).content;
+    let silent = text(
+        Action::RescueActivated,
+        serde_json::json!({ "clip": false }),
+    );
+    assert!(silent.contains("neposiela nič"), "{silent}");
+    assert!(!silent.contains("rescue"), "{silent}");
+    for detail in [serde_json::json!({ "clip": true }), serde_json::json!({})] {
+        let clip = text(Action::RescueActivated, detail);
+        assert!(clip.contains("núdzové video"), "{clip}");
+    }
+    let back = text(
+        Action::RescueRecovered,
+        serde_json::json!({ "clip": false }),
+    );
+    assert!(back.contains("obnovené"), "{back}");
+}
+
 #[test]
 fn build_alert_enriches_only_the_long_stream_warning() {
     let detail = serde_json::json!({ "elapsed_secs": 9360, "threshold_secs": 9000 });

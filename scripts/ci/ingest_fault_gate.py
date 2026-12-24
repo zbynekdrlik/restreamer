@@ -2,7 +2,7 @@
 """#469: the ingest fault gate of the sustained YouTube gate (ci.yml).
 
 The gate severs the YouTube PRIMARY ingest of one endpoint ('e2e rtmp') once,
-and about 60 s later its BACKUP ingest once, through the host route
+and about 2 minutes later its BACKUP ingest once, through the host route
 `POST /api/v1/delivery/fault/sever-ingest`. The VPS shuts the live TCP socket
 of that ingest down, so the in-flight write fails like the 17.12.2026 death.
 This script judges what the VPS did with it.
@@ -20,9 +20,41 @@ This script judges what the VPS did with it.
             line names the endpoint for any id after that one. Both are
             keyed on chunk ids, not line order: the push task can log its
             decision a moment before the handler logs the sever.
+          - #476: after its sever each ingest stayed away for about a minute
+            (REST_MS) and its twin pushed every chunk of that time. YouTube
+            joins a session that is back within seconds to the dead one: a
+            jump in the finished video.
   align   The same log at the end of the window: every chunk id pushed on
           both ingests still has the same first_ts (no fault lines needed, so
           an evicted sever line cannot fail it).
+  stall   The same log after the gate STALLED the backup ingest past its
+          queue bound (`POST /api/v1/delivery/fault/stall-ingest`, nothing
+          cut): the #467 backup-only gap.
+          - exactly one `fault_stalled` line for the endpoint, of the backup;
+          - after it, a "backup ingest behind by a full queue" line: the
+            backup fell past its bound and its stale chunks became timeline
+            skeletons (the stall reached the case it exists for);
+          - no eviction gap after the stall line;
+          - the backup pushed the chunk it jumped to (the last such line's
+            id) and >= --min-common ids from there on went out on BOTH
+            ingests;
+          - every chunk id pushed on both ingests has the same first_ts;
+          - the PRIMARY kept real time from the stall on: its push starts
+            minus first_ts spread by at most PRIMARY_SPREAD_MS. The gate
+            excuses YouTube's videoIngestionStarved on this stream for the
+            stall window (`starved`), so a primary pause there must fail here.
+  starved The host `/api/v1/youtube/status` answer of one sample inside the
+          stall window: prints the active streams of the stalled alias whose
+          issues are videoIngestionStarved and nothing else. That is the
+          backup's injected hole. Bad or noData health with no issue is no
+          proof of it, and when ANY active stream of the alias carries
+          something else nothing is excused (the caller drops by title).
+          Everything not excused is judged by the gate as usual.
+  severed The same for a sample between the first sever and the stall: only the
+          grade excuse. YouTube grades a stream 'ok' instead of 'good' for a
+          while around an ingest's death (#476). 'ok' with no issue, or with
+          only GRADE_NOTES, is excused, here and inside the stall window; 'bad',
+          'noData' and every real issue are not.
   deaths  The host audit rows: each primary `fault_injected` row EXCUSES the
           one `endpoint_rtmp_push_died` row of its endpoint that it caused,
           and each backup one must match an `endpoint_backup_push_died` row
@@ -48,7 +80,8 @@ GAP_TARGET = "log_buffer::gap"
 # rs-delivery chunk_push_log.rs `chunk_push_line`; the alias may hold spaces.
 CHUNK_PUSH = re.compile(
     r"^chunk_push alias=(?P<alias>.+?) ingest=(?P<ingest>primary|backup) "
-    r"chunk_id=(?P<id>\d+|-) first_ts=(?P<first>\d+) "
+    r"chunk_id=(?P<id>\d+|-) first_ts=(?P<first>\d+) last_ts=\d+ "
+    r"start_unix_ms=(?P<start>\d+) "
 )
 # rs-delivery ingest_fault.rs `fault_injected_line`.
 FAULT = re.compile(
@@ -65,6 +98,32 @@ RESEND = re.compile(
     r"^rtmp_push: re-sending the failed chunk on the fresh session \(#368\): "
     r"alias=(?P<alias>.+) chunk_id=(?P<id>-?\d+)$"
 )
+# rs-delivery ingest_fault.rs `fault_stalled_line`.
+STALLED = re.compile(
+    r"^fault_stalled alias=(?P<alias>.+?) ingest=(?P<ingest>primary|backup) "
+    r"stall_ms=(?P<stall>\d+) last_pushed_chunk_id=(?P<id>-?\d+|-) "
+    r"unix_ms=(?P<ms>\d+) \(#469\)$"
+)
+# rs-delivery chunk_push_log.rs `backup_dropped_line`; the id is the chunk the
+# backup jumps to (`-` for a clip segment).
+DROPPED = re.compile(
+    r"^backup ingest behind by a full queue: .*"
+    r": dropped=(?P<n>\d+) alias=(?P<alias>.+) chunk_id=(?P<id>-?\d+|-)$"
+)
+# #476: the time from a sever to the severed ingest's next chunk. rs-delivery
+# ingest_rest.rs `INGEST_REST` is 60 s from the death; the ingest is back with
+# the next whole chunk (2 s), and a reconnect takes its moment.
+REST_MS = (55_000, 70_000)
+# A primary pushing in real time starts every chunk at the same wall-clock
+# offset from its wire ts (24 ms of spread in dev run 50273021417); a pause
+# that YouTube could read as starvation is seconds.
+PRIMARY_SPREAD_MS = 500
+STARVED = "videoIngestionStarved"
+# YouTube may add these to the starvation (dev run 51196643366, at the same
+# 19.25 Mbps as the green runs). Alone they are never excused.
+STARVED_COMPANIONS = frozenset({"bitrateLow", "audioBitrateLow"})
+# Issues that may stand next to the grade 'ok' after a planned death (#476).
+GRADE_NOTES = frozenset({"typeUnspecified", "audioBitrateLow"})
 # A primary death is written when the failed push returns, which can race the
 # handler's `fault_injected` row by a moment either way.
 DEATH_SLACK = timedelta(seconds=5)
@@ -80,12 +139,18 @@ class LogFacts:
 
     faults: dict[str, int] = field(default_factory=dict)  # ingest -> line index
     last_pushed: dict[str, int | None] = field(default_factory=dict)  # ingest -> chunk id
+    fault_ms: dict[str, int] = field(default_factory=dict)  # ingest -> unix ms
     duplicate_faults: list[str] = field(default_factory=list)
     # (ingest, chunk id) -> [(line index, first_ts)]
     pushes: dict[tuple[str, int], list[tuple[int, int]]] = field(default_factory=dict)
+    starts: list[tuple[int, str, int, int]] = field(default_factory=list)  # (index, ingest, id, start)
     carries: list[tuple[int, int]] = field(default_factory=list)  # (index, chunk id)
     resends: list[tuple[int, int]] = field(default_factory=list)
     gaps: list[int] = field(default_factory=list)  # index of evicted-entries lines
+    stalls: list[tuple[int, str]] = field(default_factory=list)  # (index, ingest)
+    drops: list[tuple[int, int]] = field(default_factory=list)  # (index, jumped-to id)
+    # (index, start_unix_ms - first_ts) of every primary push, clip segments too
+    primary_offsets: list[tuple[int, int]] = field(default_factory=list)
 
 
 def read_json(path: str) -> object:
@@ -117,9 +182,12 @@ def collect(messages: list[tuple[str, str]], alias: str) -> LogFacts:
             continue
         m = CHUNK_PUSH.match(msg)
         if m:
+            if m["alias"] == alias and m["ingest"] == "primary":
+                facts.primary_offsets.append((i, int(m["start"]) - int(m["first"])))
             if m["alias"] == alias and m["id"] != "-":
                 key = (m["ingest"], int(m["id"]))
                 facts.pushes.setdefault(key, []).append((i, int(m["first"])))
+                facts.starts.append((i, m["ingest"], int(m["id"]), int(m["start"])))
             continue
         m = FAULT.match(msg)
         if m:
@@ -128,6 +196,7 @@ def collect(messages: list[tuple[str, str]], alias: str) -> LogFacts:
                     facts.duplicate_faults.append(m["ingest"])
                 else:
                     facts.faults[m["ingest"]] = i
+                    facts.fault_ms[m["ingest"]] = int(m["ms"])
                     facts.last_pushed[m["ingest"]] = None if m["id"] == "-" else int(m["id"])
             continue
         m = CARRIES.match(msg)
@@ -136,8 +205,18 @@ def collect(messages: list[tuple[str, str]], alias: str) -> LogFacts:
                 facts.carries.append((i, int(m["id"])))
             continue
         m = RESEND.match(msg)
-        if m and m["alias"] == alias:
-            facts.resends.append((i, int(m["id"])))
+        if m:
+            if m["alias"] == alias:
+                facts.resends.append((i, int(m["id"])))
+            continue
+        m = STALLED.match(msg)
+        if m:
+            if m["alias"] == alias:
+                facts.stalls.append((i, m["ingest"]))
+            continue
+        m = DROPPED.match(msg)
+        if m and m["alias"] == alias and m["id"] != "-":
+            facts.drops.append((i, int(m["id"])))
     return facts
 
 
@@ -192,6 +271,31 @@ def severed_chunk(carried: list[int], last: int | None) -> list[int]:
     return [cid for cid in carried if last < cid <= last + SEVERED_SPAN]
 
 
+def judge_rest(facts: LogFacts, ingest: str) -> tuple[list[str], int | None]:
+    """#476: how long `ingest` stayed away after its sever, and that its twin
+    pushed every chunk of that time."""
+    severed_ms = facts.fault_ms[ingest]
+    back = min(((start, cid) for _, ing, cid, start in facts.starts
+                if ing == ingest and start >= severed_ms), default=None)
+    if back is None:
+        return [f"the {ingest} ingest never came back after its sever"], None
+    start, back_id = back
+    away = start - severed_ms
+    fails = []
+    if not REST_MS[0] <= away <= REST_MS[1]:
+        fails.append(f"the {ingest} ingest was back {away / 1000:.1f} s after its sever (need "
+                     f"{REST_MS[0] // 1000}-{REST_MS[1] // 1000} s): YouTube joins a session that "
+                     "is back early to the dead one, a jump in the finished video (#476)")
+    twin = "backup" if ingest == "primary" else "primary"
+    before = [cid for _, ing, cid, at in facts.starts if ing == ingest and at < severed_ms]
+    first = max(before) + 1 if before else back_id
+    missing = [cid for cid in range(first, back_id) if (twin, cid) not in facts.pushes]
+    if missing:
+        fails.append(f"the {twin} ingest did not push chunk(s) {missing[:5]} while the {ingest} "
+                     "one was away: nobody sent them (#476)")
+    return fails, away
+
+
 def judge_align(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], dict]:
     bad = misaligned(facts)
     common = len({c for (g, c) in facts.pushes if g == "primary"}
@@ -233,6 +337,10 @@ def judge_log(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], 
         if n < min_common:
             fails.append(f"only {n} chunk id(s) went out on both ingests after the {ingest} sever "
                          f"(need >= {min_common}): the ingests did not come back")
+    summary["away_ms"] = {}
+    for ingest in INGESTS:
+        rest_fails, summary["away_ms"][ingest] = judge_rest(facts, ingest)
+        fails += rest_fails
     last = facts.last_pushed["primary"]
     carried = after_sever(facts.carries, primary_at, last)
     resent = after_sever(facts.resends, primary_at, last)
@@ -245,6 +353,85 @@ def judge_log(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], 
         fails.append(f"the primary re-sent chunk(s) {resent} after its sever although the "
                      "backup was in step (#467: the re-send shifts the primary)")
     return fails, summary
+
+
+def common_from(facts: LogFacts, first_id: int) -> int:
+    """Chunk ids >= `first_id` pushed on BOTH ingests."""
+    ids = {ing: {cid for (i_ing, cid) in facts.pushes if i_ing == ing and cid >= first_id}
+           for ing in INGESTS}
+    return len(ids["primary"] & ids["backup"])
+
+
+def judge_stall(facts: LogFacts, alias: str, min_common: int) -> tuple[list[str], dict]:
+    fails: list[str] = []
+    align_fails, summary = judge_align(facts, alias, 0)
+    fails += align_fails
+    if not facts.stalls:
+        fails.append(f"no `fault_stalled alias={alias}` line in the VPS log: the stall never "
+                     "reached the VPS, or its line was evicted")
+        return fails, summary
+    if len(facts.stalls) > 1:
+        fails.append(f"{len(facts.stalls)} `fault_stalled` lines: the gate stalls the backup "
+                     "exactly once")
+    at, ingest = facts.stalls[0]
+    if ingest != "backup":
+        fails.append(f"the {ingest} ingest was stalled: the gate stalls the backup")
+    if any(g > at for g in facts.gaps):
+        fails.append("the VPS log lost entries after the stall (eviction gap): the window "
+                     "after it is incomplete, so nothing after it can be judged")
+    offsets = [o for i, o in facts.primary_offsets if i > at]
+    if not offsets:
+        fails.append("no primary push after the stall: nothing proves the primary kept "
+                     "real time while YouTube's starvation of this stream is excused")
+    else:
+        spread = max(offsets) - min(offsets)
+        summary["primary_offset_spread_ms"] = spread
+        if spread > PRIMARY_SPREAD_MS:
+            fails.append(f"the primary did not keep real time after the stall: its push starts "
+                         f"drifted {spread} ms against the wire ts (max {PRIMARY_SPREAD_MS}); "
+                         "YouTube's starvation in the window is then not only the backup's")
+    drops = [cid for i, cid in facts.drops if i > at]
+    summary["dropped_after_stall"] = drops
+    if not drops:
+        fails.append("no \"backup ingest behind by a full queue\" line after the stall: the "
+                     "backup never fell past its queue bound, so the backup-only gap (#467) "
+                     "was not exercised")
+        return fails, summary
+    target = drops[-1]
+    if ("backup", target) not in facts.pushes:
+        fails.append(f"the backup never pushed chunk {target}, the one it jumped to")
+    n = common_from(facts, target)
+    summary["common_from_jump"] = n
+    if n < min_common:
+        fails.append(f"only {n} chunk id(s) from chunk {target} on went out on both ingests "
+                     f"(need >= {min_common}): the backup did not follow the primary again")
+    return fails, summary
+
+
+def judge_starved(doc: object, alias: str, stalled: bool) -> dict:
+    """The active streams of `alias` that a planned fault explains: the grade 'ok'
+    after a sever, and with `stalled` only the starvation and its companions."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("streams"), list):
+        raise InputError("the YouTube status is not {\"streams\": [...]}")
+    excused, judged = [], 0
+    for s in doc["streams"]:
+        if not isinstance(s, dict):
+            raise InputError(f"a YouTube stream is not an object: {s!r}")
+        if s.get("title") != alias or s.get("stream_status") != "active":
+            continue
+        issues = s.get("configuration_issues") or []
+        if not isinstance(issues, list) or not all(isinstance(x, dict) for x in issues):
+            raise InputError(f"unreadable configuration_issues of '{alias}': {issues!r}")
+        types = [str(x.get("type")) for x in issues]
+        health = str(s.get("health_status"))
+        starved = stalled and STARVED in types and set(types) <= STARVED_COMPANIONS | {STARVED}
+        if starved or (health == "ok" and set(types) <= GRADE_NOTES):
+            excused.append({"title": alias, "health": health, "issues": types})
+        elif health != "good" or types:
+            judged += 1
+    # The gate drops excused streams by title, so one excuse would also hide every
+    # other active stream of that title: excuse none unless all of them qualify.
+    return {"alias": alias, "excused": [] if judged else excused}
 
 
 @dataclass(frozen=True)
@@ -360,6 +547,16 @@ def main(argv: list[str] | None = None) -> int:
     al.add_argument("--log", required=True, help="the VPS /api/logs JSON")
     al.add_argument("--alias", required=True, help="the severed endpoint")
     al.add_argument("--min-common", type=int, default=5)
+    st = sub.add_parser("stall", help="judge the backup's jump after the stall")
+    st.add_argument("--log", required=True, help="the VPS /api/logs JSON")
+    st.add_argument("--alias", required=True, help="the stalled endpoint")
+    st.add_argument("--min-common", type=int, default=5)
+    sv = sub.add_parser("starved", help="name the stream whose starvation the stall explains")
+    sv.add_argument("--youtube", required=True, help="the host /api/v1/youtube/status JSON")
+    sv.add_argument("--alias", required=True, help="the stalled endpoint (= its stream title)")
+    se = sub.add_parser("severed", help="name the stream whose grade ok a sever explains")
+    se.add_argument("--youtube", required=True, help="the host /api/v1/youtube/status JSON")
+    se.add_argument("--alias", required=True, help="the severed endpoint (= its stream title)")
     de = sub.add_parser("deaths", help="match the injected deaths, print the excused counts")
     de.add_argument("--faults", required=True, help="host audit JSON, action fault_injected")
     de.add_argument("--deaths", required=True, help="host audit JSON, endpoint_rtmp_push_died")
@@ -368,10 +565,13 @@ def main(argv: list[str] | None = None) -> int:
     de.add_argument("--window-s", type=int, default=30)
     args = ap.parse_args(argv)
     try:
-        if args.cmd in ("log", "align"):
+        if args.cmd in ("log", "align", "stall"):
             facts = collect(log_messages(read_json(args.log)), args.alias)
-            judge = judge_log if args.cmd == "log" else judge_align
+            judge = {"log": judge_log, "align": judge_align, "stall": judge_stall}[args.cmd]
             return report(*judge(facts, args.alias, args.min_common))
+        if args.cmd in ("starved", "severed"):
+            return report([], judge_starved(read_json(args.youtube), args.alias,
+                                            args.cmd == "starved"))
         faults = audit_rows(read_json(args.faults), "fault_injected")
         primary = audit_rows(read_json(args.deaths), "endpoint_rtmp_push_died")
         backup = audit_rows(read_json(args.backup_deaths), "endpoint_backup_push_died")

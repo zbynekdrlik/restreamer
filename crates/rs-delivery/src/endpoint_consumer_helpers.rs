@@ -492,8 +492,9 @@ pub(super) fn resend_budget(first_resend_on_fast_reconnect: bool) -> u32 {
 ///
 /// #467: no re-send when the pusher's mirror (the YouTube backup ingest)
 /// carries the chunk at the same wire timestamps: the primary keeps its
-/// mapping and resumes with the next chunk, in step with the backup. A
-/// re-send would need a new mapping past the part already sent, which
+/// mapping, maps the unsent rest of the chunk without sending it
+/// (`skip_unsent`) and resumes with the next chunk, in step with the backup.
+/// A re-send would need a new mapping past the part already sent, which
 /// shifts the primary against the backup for the rest of the event.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn push_chunk(
@@ -538,6 +539,10 @@ pub(super) async fn push_chunk(
             break;
         }
         if pusher.mirror_carries(chunk_id) {
+            // The backup sent the whole chunk: the primary's mapping takes
+            // the part its dead push did not get out, so a later new mapping
+            // (a chunk-id gap) starts from the backup's base.
+            pusher.skip_unsent(data);
             tracing::info!(
                 alias = %alias,
                 chunk_id,

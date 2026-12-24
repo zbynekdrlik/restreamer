@@ -41,6 +41,19 @@ pub struct RtmpPusher {
     /// #469: every session this pusher connects registers its socket here
     /// (the CI event only), so a fault-injection request can sever it.
     fault: Option<crate::FaultHook>,
+    /// #467: the index of the first tag of the latest `push_flv_bytes` chunk
+    /// that is not known to be on the wire: 0 when the push starts, the tag
+    /// being mapped or sent while it runs. `usize::MAX` (nothing unsent)
+    /// before any push, once a push sent every tag, and after `skip_unsent`:
+    /// a push future dropped before its first poll never started, so it
+    /// leaves nothing to map. `skip_unsent` maps the chunk from here when the
+    /// push failed or was cut off.
+    unsent_from: usize,
+    /// #467: when the latest `push_flv_bytes` started. A `skip_unsent` on a
+    /// pusher whose first connect failed opens its timeline there.
+    attempt_started_at: Option<Instant>,
+    /// #467: the pacing clock shared with the twin ingest's pusher.
+    pacing_clock: Option<SharedPacingClock>,
 }
 
 /// Catch-up factor expressed as percent of real-time. 120 = at most 1.2×
@@ -163,6 +176,15 @@ fn near(ts: u32, median: u32) -> bool {
     ts.abs_diff(median) <= MAX_TAG_TS_JUMP_MS
 }
 
+/// The track an audio/video FLV tag type belongs to.
+fn track_of(tag_type: u8) -> Track {
+    if tag_type == crate::flv::FLV_TAG_AUDIO {
+        Track::Audio
+    } else {
+        Track::Video
+    }
+}
+
 /// #467: a fresh session keeps the shared wire mapping when the pusher has a
 /// twin ingest (`keep`) and already sent media on it; the very first connect
 /// always opens a mapping (base 1).
@@ -199,6 +221,9 @@ impl RtmpPusher {
             peer_addr: None,
             connected_peer: None,
             fault: None,
+            unsent_from: usize::MAX,
+            attempt_started_at: None,
+            pacing_clock: None,
         }
     }
 
@@ -413,11 +438,7 @@ impl RtmpPusher {
         is_seq_header: bool,
     ) -> u64 {
         let tag = &tags[i];
-        let track = if tag.tag_type == crate::flv::FLV_TAG_AUDIO {
-            Track::Audio
-        } else {
-            Track::Video
-        };
+        let track = track_of(tag.tag_type);
         if !is_seq_header && self.track_input_ts(track, tags, i) {
             let last = match track {
                 Track::Audio => self.state.last_audio_output_ts_ms,
@@ -449,6 +470,18 @@ impl RtmpPusher {
             Track::Video => self.av_guard.observe_video(input, wire),
         }
         ts
+    }
+
+    /// Advance the per-track output bookkeeping for a media tag that went on
+    /// the wire at `output_ts` (or, #467, that a skip mapped without
+    /// sending). The new-mapping base and the reconnect test read it.
+    fn note_output(&mut self, track: Track, output_ts: u64) {
+        let last = match track {
+            Track::Audio => &mut self.state.last_audio_output_ts_ms,
+            Track::Video => &mut self.state.last_video_output_ts_ms,
+        };
+        *last = (*last).max(output_ts);
+        self.state.last_output_ts_ms = self.state.last_output_ts_ms.max(output_ts);
     }
 
     /// Chunk-end evaluation of the absolute A/V invariant (#367): log the
@@ -613,6 +646,8 @@ impl RtmpPusher {
     pub async fn push_flv_bytes(&mut self, bytes: &[u8]) -> Result<(), PushError> {
         self.last_wire_span = None;
         self.attempt_wire_span = None;
+        self.unsent_from = 0;
+        self.attempt_started_at = Some(Instant::now());
         // Lazy connect.
         if self.session.is_none() {
             let is_reconnect = self.state.last_output_ts_ms > 0;
@@ -649,7 +684,8 @@ impl RtmpPusher {
         // origins (the #103 fix) were rejected for #367 because they made the
         // wire offset depend on which track's first tag a mapping saw first.
         let tags: Vec<crate::flv::FlvTag<'_>> = crate::flv::FlvTagIter::new(bytes)?.collect();
-        let anchor = *self.state.pacing_anchor.get_or_insert_with(Instant::now);
+        // #467: on the clock the twin ingest's pusher anchored first, if any.
+        let anchor = self.anchor_pacing(Instant::now());
 
         let chunk_started_at = Instant::now();
         // Capture the per-track output_ts at chunk start so the chunk-end
@@ -667,6 +703,8 @@ impl RtmpPusher {
         let mut wire_span: Option<crate::WireSpan> = None;
 
         for i in 0..tags.len() {
+            // #467: tag i is not known to be on the wire until it was sent.
+            self.unsent_from = i;
             let tag = &tags[i];
             // Sequence headers (codec config: AVC SPS/PPS, AAC config) are
             // identified by body[1] == 0x00. The chunker writes them at the
@@ -713,6 +751,15 @@ impl RtmpPusher {
 
             let skip = self.skip_repeated_seq_header(tag.tag_type, is_seq_header);
             self.pace_tag(anchor, tag.tag_type, output_ts_u64).await;
+            // #469: an injected stall (CI event only) holds the send like a
+            // socket that stopped draining; nothing is cut.
+            if let Some(until) = self
+                .fault
+                .as_ref()
+                .and_then(crate::FaultHook::stall_deadline)
+            {
+                tokio::time::sleep_until(until).await;
+            }
 
             let session = self.session.as_mut().expect("session was just set");
             let send_result = if skip {
@@ -751,22 +798,12 @@ impl RtmpPusher {
             // #367: it also keeps a MID-chunk re-anchor's shared base past
             // what this chunk already sent.
             if !skip {
-                match tag.tag_type {
-                    crate::flv::FLV_TAG_AUDIO => {
-                        self.state.last_audio_output_ts_ms =
-                            self.state.last_audio_output_ts_ms.max(output_ts_u64);
-                    }
-                    crate::flv::FLV_TAG_VIDEO => {
-                        self.state.last_video_output_ts_ms =
-                            self.state.last_video_output_ts_ms.max(output_ts_u64);
-                    }
-                    _ => {}
-                }
-                self.state.last_output_ts_ms = self.state.last_output_ts_ms.max(output_ts_u64);
+                self.note_output(track_of(tag.tag_type), output_ts_u64);
                 crate::WireSpan::note(&mut wire_span, output_ts_u64);
                 crate::WireSpan::note(&mut self.attempt_wire_span, output_ts_u64);
             }
         }
+        self.unsent_from = usize::MAX;
 
         // Advance per-track bookkeeping with the highest output_ts we
         // actually sent on each track in this chunk. `last_output_ts_ms`
@@ -879,6 +916,10 @@ impl RtmpPusher {
         self.state.connected = false;
     }
 }
+
+#[path = "pusher_skip.rs"]
+mod skip;
+pub use skip::{SharedPacingClock, timeline_skeleton};
 
 #[cfg(test)]
 #[path = "pusher_tests.rs"]

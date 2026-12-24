@@ -29,6 +29,11 @@ pub enum EndpointLifecycle {
 /// `rs-delivery`'s `source_end`; `compute` paints it Ended.
 pub const ENDED_DELIVERY_MODE: &str = "ended";
 
+/// `delivery_mode` of an endpoint in an outage that sends nothing instead of
+/// the rescue clip (#455). As survivable as "rescue"; `compute` paints both
+/// alike.
+pub const SILENT_DELIVERY_MODE: &str = "silent";
+
 /// Stable, machine-matchable prefix on `LifecycleInput::stall_reason`
 /// identifying the #236 dead-target class: N consecutive Rust-pusher
 /// reconnects each sent zero bytes before the peer closed the connection
@@ -100,7 +105,7 @@ impl EndpointLifecycle {
             Some(REFUSED_DELIVERY_MODE) => return EndpointLifecycle::Attention,
             // #408: the source stopped on purpose, nothing to recover.
             Some(ENDED_DELIVERY_MODE) => return EndpointLifecycle::Ended,
-            Some("rescue") => return EndpointLifecycle::Rescue,
+            Some("rescue" | SILENT_DELIVERY_MODE) => return EndpointLifecycle::Rescue,
             Some("recovering") | Some("warmup") => return EndpointLifecycle::Recovering,
             _ => {}
         }
@@ -160,8 +165,11 @@ mod lifecycle_tests {
 
     #[test]
     fn rescue_mode_is_blue_rescue() {
-        let i = input(true, Some("rescue"), None, None);
-        assert_eq!(EndpointLifecycle::compute(&i), EndpointLifecycle::Rescue);
+        // #455: with the clip or without it, the same survivable state.
+        for mode in ["rescue", SILENT_DELIVERY_MODE] {
+            let i = input(true, Some(mode), None, None);
+            assert_eq!(EndpointLifecycle::compute(&i), EndpointLifecycle::Rescue);
+        }
     }
 
     #[test]

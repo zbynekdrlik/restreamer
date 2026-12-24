@@ -194,6 +194,10 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
             "/delivery/fault/sever-ingest",
             post(crate::delivery_fault::delivery_sever_ingest),
         )
+        .route(
+            "/delivery/fault/stall-ingest",
+            post(crate::delivery_fault::delivery_stall_ingest),
+        )
         .route("/delivery/metrics", get(crate::metrics_handlers::list))
         // OBS WebSocket
         .route("/obs/status", get(handlers::obs_status))
@@ -211,6 +215,9 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
             "/control-rooms/{endpoint_id}/account",
             put(crate::control_room::handlers::set_account),
         )
+        // What YouTube gives to a viewer, against what we ingested (#467)
+        .route("/output-watch", get(crate::output_watch::list))
+        .route("/output-watch/{endpoint_id}", put(crate::output_watch::set))
         .route("/youtube/status", get(youtube::youtube_status))
         .route("/youtube/oauths", get(youtube::list_oauths))
         .route(

@@ -2,6 +2,7 @@
 paths:
   - "crates/rs-delivery/src/backup_mirror.rs"
   - "crates/rs-delivery/src/backup_mirror_tests.rs"
+  - "crates/rs-delivery/src/ingest_rest.rs"
   - "crates/rs-delivery/src/backup_mirror_aligned_tests.rs"
   - "crates/rs-delivery/src/endpoint_task_resend_tests.rs"
   - "crates/rs-rtmp-push/tests/aligned_reconnect_loopback.rs"
@@ -47,16 +48,80 @@ a ~2 s content hole. Three layers fix it; keep all three.
   (`MirrorQueue`, bounded at `BACKUP_QUEUE_CHUNKS` whole chunks). **Full =
   drop the STALE queued chunks, queue the new one, count the drops** (#437).
   Dropping the NEW chunk kept a backup that fell behind full for good: it
-  skipped one chunk every ~6 (PP 25.11.2026). The mirror task tracks its own
-  chunk-id continuity and starts a new pusher mapping at a gap, so a catch-up
-  is a clean cut, never a 2 s pacing pause. A hung, slow or dead backup can
-  never delay or fail the primary. The backup has its own pusher, 30 s write timeout and the
+  skipped one chunk every ~6 (PP 25.11.2026). **#467: a dropped chunk keeps
+  its place in the queue as its `rs_rtmp_push::timeline_skeleton`** (same
+  tags, bodies cut to 2 bytes: type, ts and the codec-header flag are all
+  the mapping reads; a 4K chunk is a few KB), and the mirror maps it with
+  `skip_flv_bytes` without sending it. Only full chunks count against the
+  bound. A failed backup push maps the rest of its chunk (`skip_unsent`)
+  before the close. So the backup maps every offered chunk in order, like
+  the primary, and its catch-up goes forward on its UNCHANGED mapping, to
+  the primary's wire ts. Before #467 the mirror took its own drop for a
+  chunk-id gap and started a mapping of its own (base = its own last
+  output + 1): from then on the two ingests carried every chunk at
+  different wire ts. Its chunk-id continuity now only sees the consumer's
+  shared gaps. A hung, slow or dead backup can never delay or fail the
+  primary. The backup has its own pusher, 30 s write timeout and the
   primary's `reconnect_delay_ms` policy over its own streak.
+- **The twins pace on ONE clock** (`SharedPacingClock`, third review of
+  #467). `endpoint_pushers` gives both pushers of a mirrored endpoint the
+  same clock; the first to anchor its pacing fixes it (after its connect,
+  or at the start of a refused first attempt) and the other adopts it
+  (`anchor_pacing`). Each pusher used to anchor after its own connect, so
+  a backup that connected D later had every wire ts it shares with the
+  primary due D later: after each queue drop it idled D, and past ~6 s its
+  4-chunk queue overflowed for good (2 s sent in every 10). A twin that
+  anchors late is now behind the clock: it catches up at the chunk-end cap
+  (<= 1.2x, #171) or drops its stale chunks. A rescue or warmup pusher
+  built by the factory gets a fresh clock per build.
+- **Mapping without sending runs at real time only if the OFFERS do.**
+  Mapped but unsent content moves the wire ts ahead of what this pusher
+  sent, and its next push waits that out in pacing: at real time, on the
+  twins' timeline and clock. So (`pusher_skip.rs`):
+  - `skip_flv_bytes` maps EVERY dropped chunk (no timeline yet, never
+    connected: nothing). Never refuse one that maps ahead of the pacing
+    clock: the consumer offers the backup each chunk up to a chunk before
+    the primary starts it (`feed_backup_ahead`), so the skeleton of the
+    chunk in flight maps ahead legitimately. A guard that refused it
+    (second review round of #467) put the backup a chunk off the primary
+    for the rest of the event.
+  - `skip_unsent` after a push whose FIRST connect was refused opens the
+    timeline with a first session's base (1), on the twins' clock (that
+    attempt's start when it anchors first), so the primary stays on the
+    timeline of the backup that carried the chunk (exact when it is the
+    twin's first chunk too). The tee forwards `skip_unsent` only when it
+    has a backup.
+  - A loop that re-pushes after a failed push (keepalive freeze, rescue
+    clip) retries no earlier than `pushable::retry_not_before`: the error
+    backoff and, on a mirrored endpoint, the end of the primary's MAPPED
+    timeline (`timeline_end_at`), never the payload's raw ts span (the
+    mapping clamps or re-anchors a glitched ts). A retry every 500 ms under
+    refused connects offered the backup a 2 s payload per 0.5 s and ran
+    both mappings ahead of real time (review of #467). The cost: under
+    refused connects a rescue or warmup segment (~5.06 s assets) is retried
+    every ~5 s, not 0.5 s. While the backup is up, viewers keep it. When
+    BOTH ingests refuse (go-live, a VPS network blip), nothing is on air
+    either way (the backup's own retry is the 30 s reject floor), and the
+    first frames after the refusal lifts come up to ~4.5 s later.
+  - **Never restart a push the backup was already offered** (the keepalive
+    bridge did, once a second, see below).
+  - The unsent cursor is `usize::MAX` outside a push: a push future dropped
+    before its first poll maps nothing (the tee did not offer it either).
 - **`close()` closes ONLY the primary**: it is the primary's reconnect hook
   after a push error, and the backup must stay up exactly then.
   `shutdown()` closes both and awaits the backup task; the rescue paths use
   it before building the next pusher on the same key (no overlap). Dropping
   the tee aborts the backup task.
+- **An ingest that died stays away for a minute while its twin carries**
+  (`ingest_rest.rs`, #476). YouTube joins a session that is back within
+  seconds to the dead one, with the hole of the unsent chunk rest: a jump
+  forward in the finished video and a jump back when it later changes over to
+  the twin (54 and 11 pictures, 23.12.2026). Re-sending the chunk repeats
+  pictures instead. Measure such a change on a finished YouTube video with
+  numbered pictures; VPS logs and stream health were green throughout. While
+  it rests, chunks only move its mapping, and the primary's calls still take
+  their real time, because the consumer runs at their pace. The rest ends at
+  once when the twin stops delivering.
 - **`finish()` is the endpoint's END** (#424): the source end (#408) and the
   consumer's stop. The primary sends FCUnpublish + deleteStream and waits up to
   `FINISH_MAX_WAIT` (15 s) until the socket's unacknowledged bytes
@@ -117,7 +182,8 @@ a ~2 s content hole. Three layers fix it; keep all three.
   `fast_delay_set`). Playwright: `e2e/fast-endpoint-state.spec.ts`.
 - Kill switch: host `delivery.youtube_backup_ingest` (default true) is sent
   per endpoint as `youtube_backup_ingest` (`build_vps_endpoint_entry`, init
-  AND add); a VPS payload without it keeps the backup ON.
+  AND add); a VPS payload without it keeps the backup ON. OFF on both boxes
+  by the owner's order (#470); the CI event always runs with it.
 - Limit: one VPS feeds both ingests (no protection against a VPS loss), and
   the backup is fed at the primary's cadence plus one chunk, so a primary
   stuck in a 30 s write timeout starves the backup after that chunk.
@@ -161,9 +227,48 @@ that channel's archive in ~11 s cuts. So:
   `the_sequence_headers_after_a_reconnect_ride_at_the_twins_chunk_start`
   (AAC header only: xiu parses synthetic NALUs after an AVC config and drops
   the session).
-- A gap (#437) still rebases both pushers alike, because both see the same ids.
+- A gap (#437) still rebases both pushers alike, from the same base: both
+  see the same ids and map the same chunks (the backup's drops as
+  skeletons). `push_chunk` calls `skip_unsent` on the primary when the
+  backup carries the failed chunk, so a gap right after it starts from the
+  base the backup has (the primary pauses for the unsent rest the backup
+  sent, as on the kept mapping without a gap).
+- **The keepalive freeze push runs to its end** (`keepalive_until_chunk`):
+  the escalation tick re-checks its gates without dropping the push. Before,
+  past the escalation deadline (a trickling producer) the tick restarted the
+  freeze every second, and the backup was offered a whole freeze per second
+  while the primary sent one second of each. On a mirrored endpoint a real
+  chunk waits for the freeze to run out as well: the backup sends all of
+  it, and a cut would make the primary sleep the mapped rest out (up to
+  ~2 s with no data, the 25.11 pause). Without a backup the chunk cuts the
+  freeze at once. The producer's gap (`starvation_gap_ms`, read by the fast
+  read-delay controller) ends when the chunk ARRIVES, held or not. A push
+  error maps the unsent rest (`skip_unsent`) and waits `retry_not_before`,
+  as does a failed rescue segment; a real chunk, a stop, the source end or
+  an escalation ends that wait (without a backup too: it used to be a blind
+  500 ms sleep). A freeze push with no progress for `FREEZE_PUSH_TIMEOUT`
+  (the consumer's `WRITE_TIMEOUT_SECS`, 30 s) fails the same way and its
+  session is closed: a session that died without a reset blocks its write
+  until the kernel gives up (~15 min), and a held chunk waited that long
+  (third review of #467).
 - Tests: `rs-rtmp-push/tests/aligned_reconnect_loopback.rs` (twin vs broken
-  pusher on real xiu) and `backup_mirror_aligned_tests.rs`.
+  pusher on real xiu), `rs-rtmp-push/tests/skip_mapping_loopback.rs` (a
+  pusher that skipped chunks, or was cut mid-chunk, against a twin that
+  sent everything; the skipped chunks map ahead of the skipper's clock, as
+  a look-ahead backup's do, and its idle wait stays < 2 s, or xiu drops
+  the publisher; a twin that connects later has the chunk due when the
+  first one has it),
+  `pusher_skip_tests.rs` (shared clock, glitched freeze),
+  `backup_mirror_aligned_tests.rs` (the factory shares the clock),
+  `backup_mirror_skip_tests.rs`, `keepalive_twin_tests.rs` (mirrored
+  bridge and rescue clip under refused connects, freeze run-out, a hung
+  freeze push).
+- Residual edges (accepted): a double fault (no backup in step, so the
+  re-send) still starts a new primary mapping. The twin that anchors later
+  sends behind the shared clock until it caught up (<= 1.2x). A held
+  keepalive chunk reaches the backup only after the freeze push ends (the
+  push holds the pusher), so a hung primary freeze starves the backup up
+  to `FREEZE_PUSH_TIMEOUT` (30 s), like the limit below.
 
 ## 3. Fast first reconnect (`rs_rtmp_push::reconnect_delay_ms`)
 
@@ -246,8 +351,8 @@ does, and a #467-class regression turns it red.
   the exception display at the terminal width (`ingest-fault.ps1:97 ... faul …`
   on the next line), so a long expected message never matches the captured
   output; match `FAILED: (#469) the injected deaths do not match`, not the
-  whole sentence. Sample 6 severs the primary of
-  `e2e rtmp`, sample 8 (60 s later) its backup, both first in the sample so a
+  whole sentence. Sample 3 severs the primary of
+  `e2e rtmp`, sample 7 (2 min later, after the primary's rest) its backup, both first in the sample so a
   tolerated YT blip's `continue` never skips them. A 409 `no_live_session`
   (the ingest is between two sessions) gets ONE retry 5 s later; any other
   refusal fails at once. Sample 11 fetches the VPS `/api/logs?limit=20000` and
@@ -255,7 +360,8 @@ does, and a #467-class regression turns it red.
   first), every chunk id pushed on both ingests at the SAME `first_ts` (the
   whole log, not only the fault window), >= 5 ids on both ingests after each
   sever, a "the backup ingest carries the failed chunk" line and no
-  "re-sending the failed chunk" line for the endpoint. An eviction gap after a
+  "re-sending the failed chunk" line for the endpoint, and each severed ingest
+  away for 55-70 s with its twin pushing every chunk of that time (#476). An eviction gap after a
   sever fails the check (the window is incomplete). After the loop,
   `ingest_fault_gate.py align` re-checks the alignment over the log of the
   whole window (no fault lines needed).
@@ -276,9 +382,55 @@ does, and a #467-class regression turns it red.
   with no arithmetic of its own. A sever with no death row, or a backup sever
   with no `endpoint_backup_push_died` row, fails: it proves the injection
   happened. Every other death still counts against the 50 / 15 min limit.
+- **The third fault: a backup STALL past its queue bound (#469 line 3).**
+  `FaultHook::stall(d)` sets a deadline; the pusher's per-tag loop waits
+  until it (`stall_deadline`, cleared once passed), so the session stays up
+  and nothing is cut. VPS `POST /api/fault/stall_ingest {alias, ingest,
+  stall_ms}` (the sever's refusals, plus 400 `bad_stall_ms` outside
+  1000..=25000 ms: a stall must stay under the 30 s backup write timeout, or
+  it kills the session), audit row `fault_stalled` (never `fault_injected`:
+  the death gate pairs those with deaths), log line `fault_stalled alias=..
+  ingest=.. stall_ms=.. last_pushed_chunk_id=.. unix_ms=.. (#469)`. Host
+  relay `POST /api/v1/delivery/fault/stall-ingest {event_id, alias, ingest,
+  stall_ms}` (same checks as the sever relay; the requested row carries
+  `fault: "stall"`). The mirror's queue-drop line names the endpoint in the
+  message: `... (#437, #467): dropped=<n> alias=<a> chunk_id=<jumped-to id>`.
+  The gate stalls the backup of `e2e rtmp` for 14 s at sample 12 (4 queued
+  chunks of ~2 s fill in <= 10 s) and runs `ingest_fault_gate.py stall` at
+  sample 25: one stall line, of the backup; a drop line after it; no eviction
+  gap after it; the backup pushed the chunk it jumped to and >= 5 ids from
+  there on both ingests; the whole log aligned; the PRIMARY kept real time
+  from the stall on (push start minus `first_ts` spreads <= 500 ms; 24 ms in
+  practice). Both in-loop calls open the sample like the severs (the guard
+  pins the order `sever log stall stall-check try`).
+- **The backup's 14 s hole is starvation for YouTube.** It reports
+  `videoIngestionStarved` (health bad) on the stream ~90 s after the stall,
+  for ~2 min: dev run 50273021417 failed exactly so, with the primary
+  pushing in real time throughout. A real backup network stall reads the
+  same, and viewers stay on the primary. So from the stall sample to the
+  stall-check sample, `Get-StallExcusedStreams` (`ingest_fault_gate.py
+  starved`) excuses that one issue on the stalled endpoint's stream, also when
+  YouTube adds `bitrateLow` / `audioBitrateLow` to it (run 51196643366, at an
+  unchanged 19.25 Mbps); those two alone are not excused. A bare
+  bad/noData health with no issue is NOT excused (YouTube lists the issue
+  first: in run 50273021417 the issue came 98 s after the stall, the bad
+  health ~50 s later). The caller drops excused streams by TITLE (the status
+  API has no stream id), so when any other active stream of that title
+  carries anything else, nothing is excused. Any other issue or stream, and
+  an inactive stream, is judged as usual. The stall check at the window's
+  last sample covers the primary over the whole excused span. At least 4
+  samples must follow it (runtime throw), and among them at most ONE bad
+  sample (`Get-PostStallBlips`; the general one-blip tolerance alone let
+  bad/good/bad pass forever). Review of 31ebc614..b8e0ab3f, fixed in the
+  next RED/GREEN pair.
+- **YouTube grades the stream `ok` for a while around a planned death** (run
+  50401764232, and a test broadcast ~95 s after the backup's death, #476).
+  From the first sever to the stall check that grade is excused on the
+  severed stream, alone or with `typeUnspecified` / `audioBitrateLow` only.
 - **The parsed lines have ONE golden copy:**
   `tests/ci/fixtures/vps_log_lines.json` (a `chunk_push`, a
-  `fault_injected`, a carries and a re-send line). rs-delivery's tests
+  `fault_injected`, a carries, a re-send, a `fault_stalled` and a
+  backup-drop line). rs-delivery's tests
   (`the_ci_gate_golden_lines_are_what_the_vps_writes`,
   `the_ci_gate_golden_fault_line_is_what_the_vps_writes`) assert the builders
   produce exactly those strings, and `test_ingest_fault_gate.py` asserts its

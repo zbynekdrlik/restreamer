@@ -173,6 +173,7 @@ fn test_endpoint_config(alias: &str, is_fast: bool) -> EndpointConfig {
         pusher: PusherKind::Ffmpeg,
         youtube_backup_ingest: false,
         fault_injection: false,
+        outage_clip: true,
         rtmp_url: String::new(),
     }
 }
@@ -584,6 +585,7 @@ async fn defensive_rescue_activates_closes_the_live_pusher_and_returns_on_stop()
             &mut proc,
             &mut pusher,
             false,
+            Vec::new(),
         ),
     )
     .await
