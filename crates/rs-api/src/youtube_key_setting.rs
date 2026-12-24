@@ -114,14 +114,16 @@ pub(crate) async fn switches_per_endpoint(
         .iter()
         .map(|ep| {
             let setting = key_setting(&ep.stream_key, &streams);
-            let backup = backup_allowed(&setting);
-            if ep.service_type == YOUTUBE && !backup {
+            let backup = if ep.service_type == YOUTUBE && !backup_allowed(&setting) {
                 tracing::warn!(
                     endpoint = %ep.alias,
                     ?setting,
                     "backup ingest not started: the YouTube key has a fixed resolution (#476)"
                 );
-            }
+                false
+            } else {
+                true
+            };
             VpsEndpointSwitches {
                 youtube_backup_ingest: backup,
                 ..switches

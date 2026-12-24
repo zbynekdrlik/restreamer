@@ -144,6 +144,7 @@ mod with_youtube {
             ("fixed", "YT_RTMP", "key-fixed"),
             ("variable", "YT_RTMP", "key-variable"),
             ("foreign", "YT_RTMP", "key-elsewhere"),
+            ("face", "FB", "key-fixed"),
         ];
         let (pool, configs, server) = setup(&eps, 200, 1).await;
         switches_per_endpoint(&pool, &configs, ON).await;
@@ -152,6 +153,7 @@ mod with_youtube {
         assert!(!backup_of(&configs, &got, "fixed"));
         assert!(backup_of(&configs, &got, "variable"));
         assert!(backup_of(&configs, &got, "foreign"));
+        assert!(backup_of(&configs, &got, "face"), "not a YouTube endpoint");
         server.verify().await;
     }
 
