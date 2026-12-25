@@ -40,6 +40,9 @@ const NEAR: i64 = RATE as i64 / 5;
 /// so many steps (45000 places cost ~40 ms of CPU).
 const SEARCH_EVERY: u64 = 3;
 
+/// A verse of a song is like another one for less than this.
+const VERSE: u64 = 60 * RATE as u64;
+
 /// The energy of a window of 4 s with at least some sound in it.
 const QUIET: f32 = WINDOW as f32 * 0.2;
 
@@ -72,6 +75,8 @@ pub struct Jump {
 
 struct Candidate {
     place: i64,
+    /// The output window that found it.
+    at: u64,
     seen: u32,
 }
 
@@ -79,6 +84,8 @@ pub struct Tracker {
     output: History,
     next: u64,
     place: Option<i64>,
+    /// The output window that found `place`.
+    found: u64,
     /// The end of the last window that matched `place`.
     good_until: u64,
     candidate: Option<Candidate>,
@@ -91,6 +98,7 @@ impl Default for Tracker {
             output: History::new(KEEP),
             next: 0,
             place: None,
+            found: 0,
             good_until: 0,
             candidate: None,
             lost_steps: 0,
@@ -164,9 +172,10 @@ impl Tracker {
             if c.seen < CONFIRM {
                 return None;
             }
-            let new = c.place;
+            let (new, found) = (c.place, c.at);
             let jump = self.place.and_then(|old| self.jump(old, new, end, program));
             self.place = Some(new);
+            self.found = found;
             self.good_until = end;
             self.candidate = None;
             self.lost_steps = 0;
@@ -175,7 +184,7 @@ impl Tracker {
         self.lost_steps += 1;
         if self.lost_steps % SEARCH_EVERY == 1 {
             let found = search(&win, at, program);
-            self.candidate = found.map(|place| Candidate { place, seen: 1 });
+            self.candidate = found.map(|place| Candidate { place, at, seen: 1 });
         }
         None
     }
@@ -216,6 +225,12 @@ impl Tracker {
         } else {
             (Kind::Pause, between)
         };
+        // When the old place was found, the history did not reach back to the new
+        // one (Restreamer had just started): the old one was only a like verse.
+        let unseen = self.found as i64 + new < program.start() as i64;
+        if kind == Kind::Repeat && unseen && self.good_until - self.found < VERSE {
+            return None;
+        }
         let secs = |slots: i64| slots as f32 / RATE as f32;
         (slots > NEAR).then_some(Jump {
             kind,

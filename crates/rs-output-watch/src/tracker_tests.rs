@@ -105,6 +105,26 @@ fn a_repeat_after_a_long_match_is_told_even_from_the_start_of_the_history() {
     assert_eq!(j[0].kind, Kind::Repeat);
 }
 
+/// How long a verse may be, and where the history has to begin.
+#[test]
+fn the_edges_of_a_verse_before_the_history() {
+    // The output plays `lead` of something else, `len` of the verse, then the
+    // program from `on`.
+    let told = |lead: usize, len: usize, on: usize| {
+        let (verse, other) = (sound(5, len), sound(7, lead));
+        let mut p = sound(1, 6000);
+        p[1500..1500 + len].copy_from_slice(&verse);
+        exact(&p, &[&other, &verse, &p[on..on + 900]]).len()
+    };
+    // The last window that still matches ends one step after the verse: 59 s
+    // are a verse, 60 s are the program.
+    assert_eq!((told(0, 2900, 0), told(0, 2950, 0)), (0, 1));
+    // The time counts from where the verse was found.
+    assert_eq!(told(1500, 2000, 0), 0);
+    // The history begins just where the output began: nothing was unseen.
+    assert_eq!((told(0, 700, 699), told(0, 700, 700)), (0, 1));
+}
+
 /// The rescue graphic, or a picture that froze; nothing of the program is
 /// lost.
 #[test]
