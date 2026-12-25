@@ -1,7 +1,6 @@
 pub mod access;
 #[cfg(test)]
 mod access_tests;
-pub mod acme;
 pub mod audit_handlers;
 pub mod av_gate;
 pub mod av_gate_driver;
@@ -61,6 +60,7 @@ pub mod handlers;
 mod handlers_crud_tests;
 #[cfg(test)]
 mod handlers_custom_rtmp_tests;
+pub mod https;
 pub mod internet_probe;
 pub mod metrics_handlers;
 pub mod oauth_device;
@@ -156,7 +156,7 @@ fn max_non_fast_delivery_chunk(endpoints: &[DeliveryEndpointMetrics]) -> i64 {
 
 /// Middleware that redirects HTTP requests for the configured domain to HTTPS.
 /// Requests via IP address, with `x-forwarded-proto: https`, or that arrived
-/// over one of our own TLS listeners (`acme::https::OverTls`, #448: else a
+/// over one of our own TLS listeners (`https::OverTls`, #448: else a
 /// :443 request for the domain is redirected to itself) pass through.
 async fn https_redirect(
     req: axum::extract::Request,
@@ -165,7 +165,7 @@ async fn https_redirect(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    if req.extensions().get::<acme::https::OverTls>().is_some() {
+    if req.extensions().get::<https::OverTls>().is_some() {
         return next.run(req).await;
     }
     let forwarded_proto = req
@@ -267,7 +267,7 @@ pub async fn serve(
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
-    let _https = acme::start(&state.config.api, &config_dir, app.clone(), &state.tls);
+    https::start(&state.config.api, &config_dir, app.clone(), &state.tls);
 
     // Spawn HTTPS listener if TLS enabled and cert/key files exist
     if static_tls_listener_wanted(&state.config.api) {
@@ -284,7 +284,7 @@ pub async fn serve(
             let https_addr = SocketAddr::from(([0, 0, 0, 0], state.config.api.https_port));
             info!("HTTPS server listening on {https_addr}");
 
-            let https_app = app.clone().layer(axum::Extension(acme::https::OverTls));
+            let https_app = app.clone().layer(axum::Extension(https::OverTls));
             tokio::spawn(async move {
                 // Same ConnectInfo<SocketAddr> wiring as the HTTP listener
                 // below (issue #179) so /diag/dump returns 403, not 500,

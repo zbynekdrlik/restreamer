@@ -106,7 +106,7 @@ pub struct AppState {
     pub output_watch: Arc<crate::output_watch::OutputWatch>,
     /// The dashboard's own HTTPS certificate state (#448): written by the
     /// ACME renewal task, read by `get_status`.
-    pub tls: Arc<crate::acme::TlsState>,
+    pub tls: Arc<crate::https::HttpsState>,
     /// Rig-service contract v2 (#463): this service's on/off. One per
     /// process; the runtime loads the stored state into it before the ingest
     /// starts, and hands it to the ingest loop and the pollers.
@@ -199,7 +199,7 @@ impl AppState {
                 &rs_core::paths::data_dir(),
             )),
             output_watch: Arc::default(),
-            tls: Arc::new(crate::acme::TlsState::default()),
+            tls: Arc::new(crate::https::HttpsState::default()),
             rig,
             arrival: Arc::default(),
             run_id: uuid::Uuid::new_v4().to_string(),

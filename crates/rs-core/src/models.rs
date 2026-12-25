@@ -477,33 +477,22 @@ pub struct ServiceStatus {
     pub tls: Option<TlsStatus>,
 }
 
-/// The state of the dashboard's ACME certificate and its HTTPS listener
-/// (#448). Times are Unix seconds. Never carries the token or the key.
+/// The state of the dashboard's certificate and its HTTPS listener (#448).
+/// Times are Unix seconds. Never carries the token or the key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TlsStatus {
     /// The certificate's name (`api.acme.hostname`).
     pub domain: String,
     /// The HTTPS port.
     pub port: u16,
-    /// Whether the HTTPS listener serves a certificate right now.
-    pub serving: bool,
-    /// Why the feature is off or the listener is down (token file missing,
-    /// port not bindable, no hostname). `None` when it works.
-    pub problem: Option<String>,
-    /// The served certificate's names.
-    pub cert_names: Vec<String>,
-    /// The served certificate's end of validity.
-    pub not_after: Option<i64>,
-    /// Whole days left on the served certificate.
+    /// The end of the certificate that is shown. While there is none, nobody
+    /// gets in.
+    pub not_after: Option<u64>,
+    /// Whole days left on it.
     pub days_left: Option<i64>,
-    /// The last renewal attempt (start time).
-    pub last_attempt: Option<i64>,
-    /// `"ok"` or `"error: <reason>"` of the last attempt.
-    pub last_result: Option<String>,
-    /// When a certificate was last obtained.
-    pub last_success: Option<i64>,
-    /// Failed attempts in a row.
-    pub failures: u32,
+    /// Why nobody gets in, or why there is no newer certificate. `None` when
+    /// all is well.
+    pub problem: Option<String>,
 }
 
 fn default_true() -> bool {

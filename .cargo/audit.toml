@@ -21,7 +21,7 @@
 ignore = [
     # RUSTSEC-2023-0071: Marvin Attack timing side-channel in RSA PKCS#1 v1.5 decryption, no patched 0.9.x | dep: rsa 0.9 is a DEV-dependency of rs-api only (signs test Cloudflare Access JWTs in access_unit_tests.rs), never in a shipped binary, and nothing decrypts with it | expires: 2027-01-31
     "RUSTSEC-2023-0071",
-    # RUSTSEC-2025-0134: rustls-pemfile is unmaintained (informational, repo archived) | dep: rustls-pemfile 1.0.4 <- reqwest 0.11 <- streamhub (vendored xiu RTMP stack) and 2.2.0 <- axum-server 0.7; no maintained drop-in reachable without those upstreams moving | expires: 2027-01-31
+    # RUSTSEC-2025-0134: rustls-pemfile is unmaintained (informational, repo archived) | dep: rustls-pemfile 1.0.4 <- reqwest 0.11 <- streamhub (vendored xiu RTMP stack); no maintained drop-in reachable without that upstream moving | expires: 2027-01-31
     "RUSTSEC-2025-0134",
     # RUSTSEC-2026-0194: quick-xml quadratic run time checking a start tag for duplicate attribute names (DoS), patched >=0.41.0 | dep: quick-xml 0.38.4 <- aws-creds <- rust-s3, which pins quick-xml ^0.38; quick-xml here only parses XML responses from our own trusted Hetzner S3 bucket, so the crafted-XML DoS is out of threat model | expires: 2027-01-31
     "RUSTSEC-2026-0194",

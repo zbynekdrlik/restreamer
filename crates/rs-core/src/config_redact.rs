@@ -526,12 +526,8 @@ mod tests {
         ("api.access.aud", false),
         ("api.access.mode", false),
         ("api.access.team_domain", false),
-        ("api.acme.cert_dir", false),
-        ("api.acme.directory", false),
-        ("api.acme.email", false),
         ("api.acme.enabled", false),
         ("api.acme.hostname", false),
-        ("api.acme.propagation_s", false),
         ("api.acme.token_file", false),
         ("api.bind", false),
         ("api.https_domain", false),
@@ -666,7 +662,6 @@ mod tests {
         config.obs.ws_password = "fake-g".into();
         config.api.https_domain = Some("example.test".into());
         config.api.acme.hostname = Some("box.example.test".into());
-        config.api.acme.email = Some("ops@example.test".into());
 
         let plain = serde_json::to_value(&config).unwrap();
         let mut masked = plain.clone();

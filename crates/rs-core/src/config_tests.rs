@@ -461,22 +461,20 @@ fn hetzner_fallback_locations_default_to_nbg1_fsn1_hel1() {
     assert_eq!(HetznerConfig::default().fallback_locations, expected);
 }
 
-/// #448: the ACME defaults, both from serde (an `acme` block with no fields)
-/// and from `Default`.
+/// #448: the ACME defaults, from serde (an `acme` block with no fields) and
+/// from `Default`. A config of 0.29 has four fields more (#480) and loads.
 #[test]
 fn acme_config_defaults_are_the_designed_values() {
-    let from_json: AcmeConfig = serde_json::from_str("{}").unwrap();
-    for (label, acme) in [("serde", from_json), ("Default", AcmeConfig::default())] {
+    let old = r#"{"cert_dir": "acme", "directory": "https://ca.test/directory",
+                  "email": null, "propagation_s": 20}"#;
+    for (label, acme) in [
+        ("serde", serde_json::from_str("{}").unwrap()),
+        ("0.29", serde_json::from_str(old).unwrap()),
+        ("Default", AcmeConfig::default()),
+    ] {
         assert!(!acme.enabled, "{label}");
         assert_eq!(acme.hostname, None, "{label}");
-        assert_eq!(acme.cert_dir, "acme", "{label}");
         assert_eq!(acme.token_file, "acme-cloudflare-token", "{label}");
-        assert_eq!(
-            acme.directory, "https://acme-v02.api.letsencrypt.org/directory",
-            "{label}"
-        );
-        assert_eq!(acme.email, None, "{label}");
-        assert_eq!(acme.propagation_s, 20, "{label}");
     }
 }
 
