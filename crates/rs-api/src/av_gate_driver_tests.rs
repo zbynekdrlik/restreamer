@@ -174,7 +174,8 @@ pub(crate) struct YtState {
     /// `status.uploadStatus` of the VOD.
     pub upload: StdMutex<String>,
     /// Calls that answer an error: lookup, insert, bind, stream, live,
-    /// complete, life, video.
+    /// complete, life, video. `insert_limit` and `insert_refused` answer a
+    /// 403: the limit for new broadcasts (#479), or another refusal.
     pub fail: StdMutex<HashSet<&'static str>>,
     pub transitions: StdMutex<Vec<String>>,
     pub inserts: AtomicU32,
@@ -279,6 +280,16 @@ pub(crate) async fn fake_youtube(state: Arc<YtState>) -> MockServer {
             st.inserts.fetch_add(1, Ordering::SeqCst);
             if st.fails("insert") {
                 return api_error("backendError");
+            }
+            for (what, reason) in [
+                ("insert_limit", "userRequestsExceedRateLimit"),
+                ("insert_refused", "liveStreamingNotEnabled"),
+            ] {
+                if st.fails(what) {
+                    return ResponseTemplate::new(403).set_body_json(json!({
+                        "error": {"message": "scripted", "errors": [{"reason": reason}]}
+                    }));
+                }
             }
             ResponseTemplate::new(200).set_body_json(json!({"id": "bc-1"}))
         })

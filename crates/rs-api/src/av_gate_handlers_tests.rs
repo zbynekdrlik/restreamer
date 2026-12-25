@@ -321,6 +321,47 @@ async fn a_failed_start_is_502_with_the_reason() {
     assert_eq!(row["state"], "failed");
 }
 
+/// #479: YouTube takes no new broadcast now. The caller must be able to tell
+/// that from a broken start, and learn when to try again.
+#[tokio::test]
+async fn a_refused_new_broadcast_is_429_with_a_time_to_try_again() {
+    let a = api().await;
+    a.yt_state.failing("insert_limit");
+    let req = authed("POST", "/api/v1/av-gate/session", CREATE);
+    let resp = build_router(a.state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(resp.headers()["retry-after"], "3600");
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"], "youtube_limit");
+    assert_eq!(body["retry_after"], 3600);
+    assert_eq!(body["state"], "failed");
+    let reason = body["reason"].as_str().unwrap();
+    assert!(reason.contains("userRequestsExceedRateLimit"), "{body}");
+    assert!(body["detail"].as_str().unwrap().contains("a day"), "{body}");
+    // The session is recorded as failed and leaves the slot free.
+    let id = body["session_id"].as_str().unwrap();
+    let get = authed("GET", &format!("/api/v1/av-gate/session/{id}"), "");
+    let (_, row) = send(&a.state, get).await;
+    assert_eq!(row["state"], "failed");
+    assert_eq!(row["reason"], reason);
+    assert_eq!(a.state.av_gate.registry.holder(), None);
+}
+
+/// Any other refusal of the insert stays a failed start: waiting will not help.
+#[tokio::test]
+async fn another_refusal_of_the_broadcast_is_502() {
+    let a = api().await;
+    a.yt_state.failing("insert_refused");
+    let (status, body) = send(&a.state, authed("POST", "/api/v1/av-gate/session", CREATE)).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body.get("retry_after"), None, "{body}");
+    let reason = body["reason"].as_str().unwrap();
+    assert!(reason.contains("liveStreamingNotEnabled"), "{body}");
+}
+
 #[tokio::test]
 async fn an_exhausted_quota_is_429() {
     let a = api().await;
