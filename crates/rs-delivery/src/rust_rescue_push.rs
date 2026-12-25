@@ -150,7 +150,7 @@ pub enum RescuePushMode {
 /// the warmup probe loop owns those fields.
 #[allow(clippy::too_many_arguments)]
 pub async fn rust_rescue_push(
-    target: crate::backup_mirror::PushTarget,
+    target: crate::pushable::PushTarget,
     source: crate::rescue_segments::RescueClipSource,
     buffer_state: Arc<BufferState>,
     stats: Stats,
@@ -161,8 +161,7 @@ pub async fn rust_rescue_push(
     // factored into `rust_rescue_push_with_pusher` so tests can inject a
     // recording `Pushable` and prove the rescue clip bytes are actually
     // pushed without standing up a real RTMP server (#239). This wrapper is
-    // the ONLY place that builds the rescue pusher, through the one factory
-    // (#368: the rescue clip reaches the YouTube backup ingest too).
+    // the ONLY place that builds the rescue pusher, through the one factory.
     // The URL carries the stream key: log the service, never the URL.
     tracing::info!(
         alias = %target.alias,
@@ -170,7 +169,7 @@ pub async fn rust_rescue_push(
         source = %source.describe(mode, false, RESCUE_REFILL_TARGET_SECS),
         "rust_rescue_push: starting rust rescue loop"
     );
-    let pusher = crate::backup_mirror::build_endpoint_pusher(&target, &stats).await;
+    let pusher = crate::pushable::build_endpoint_pusher(&target, &stats).await;
     rust_rescue_push_with_pusher(
         pusher,
         &target.alias,
@@ -268,7 +267,6 @@ pub(crate) async fn rescue_push_loop<P: crate::pushable::Pushable>(
                 // (`chunk_id=-`): the warmup-to-content switch shows there.
                 if let Some(line) = crate::chunk_push_log::chunk_push_line(
                     alias,
-                    crate::chunk_push_log::Ingest::Primary,
                     None,
                     pusher.last_wire_span(),
                     start_unix_ms,
@@ -277,17 +275,11 @@ pub(crate) async fn rescue_push_loop<P: crate::pushable::Pushable>(
                     tracing::info!(target: "chunk_push", "{line}");
                 }
                 if let Err(e) = res {
-                    // #467: on a mirrored endpoint the backup carries the
-                    // whole segment: map its unsent rest, and retry no
-                    // faster than real time (a no-op / the plain backoff
-                    // without a backup).
-                    pusher.skip_unsent(segment);
-                    let retry_at = crate::pushable::retry_not_before(&*pusher, ERROR_BACKOFF);
                     tracing::warn!(alias, "rust_rescue_push: push error: {e}; backing off");
                     // Backoff but observe stop signal so shutdown latency
                     // stays bounded by the awaited future, not 500ms.
                     tokio::select! {
-                        _ = tokio::time::sleep_until(retry_at) => {}
+                        _ = tokio::time::sleep(ERROR_BACKOFF) => {}
                         _ = stop_rx.changed() => {
                             if *stop_rx.borrow() { return true; }
                         }
@@ -444,12 +436,10 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             rust_rescue_push(
-                crate::backup_mirror::PushTarget {
+                crate::pushable::PushTarget {
                     alias: "test-alias".to_string(),
                     service_type: rs_ffmpeg::ServiceType::TestFile,
                     stream_key: "test-key".to_string(),
-                    backup_ingest: true,
-                    audit_ring: None,
                 },
                 source,
                 buffer_state,

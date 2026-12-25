@@ -53,8 +53,8 @@ impl EndpointHandle {
             delivery_delay_ms,
         );
         let stats: Stats = Arc::new(Mutex::new(EndpointStats {
-            // #469: the CI event's endpoints get severable ingests.
-            ingest_faults: crate::ingest_fault::faults_for(&ep_cfg),
+            // #469: the CI event's endpoints get a severable session.
+            fault_hook: crate::ingest_fault::hook_for(&ep_cfg),
             ..initial_endpoint_stats(start_chunk_id, initial_mode)
         }));
         let buffer_state = Arc::new(BufferState {
@@ -192,8 +192,7 @@ impl EndpointHandle {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), self.task).await;
     }
 
-    /// Test-only: the shared stats handle (#368: a test publishes a backup
-    /// mirror's state in it, as `build_endpoint_pusher` does).
+    /// Test-only: the shared stats handle, so a test can put state in it.
     #[cfg(test)]
     pub(crate) fn stats_for_test(&self) -> Stats {
         Arc::clone(&self.stats)
@@ -211,7 +210,6 @@ impl EndpointHandle {
             chunk_format: "flv".to_string(),
             start_chunk_id: None,
             pusher: Default::default(),
-            youtube_backup_ingest: false,
             fault_injection: false,
             outage_clip: true,
             rtmp_url: String::new(),
@@ -228,7 +226,7 @@ impl EndpointHandle {
         let (stop_tx, _stop_rx) = watch::channel(false);
         let task = tokio::spawn(async {});
         let stats = Arc::new(Mutex::new(EndpointStats {
-            ingest_faults: crate::ingest_fault::faults_for(&cfg),
+            fault_hook: crate::ingest_fault::hook_for(&cfg),
             ..crate::endpoint_stats::initial_endpoint_stats(start_chunk_id, "normal".to_string())
         }));
         Self {
@@ -307,9 +305,9 @@ mod tests {
     }
 
     /// #469: a spawned endpoint of the host's CI event (`fault_injection`)
-    /// gets severable ingests; every other endpoint has none.
+    /// gets a severable session; no other endpoint does.
     #[tokio::test]
-    async fn spawn_arms_the_fault_hooks_only_for_a_fault_injection_endpoint() {
+    async fn spawn_arms_the_fault_hook_only_for_a_fault_injection_endpoint() {
         let tmp = tempfile::tempdir().unwrap();
         let cache = Arc::new(
             crate::disk_cache::DiskCache::new(
@@ -337,11 +335,7 @@ mod tests {
                 Arc::clone(&cache),
                 crate::warmup_gate::StartKind::EventStart,
             );
-            assert_eq!(
-                h.stats().await.ingest_faults.is_some(),
-                armed,
-                "armed={armed}"
-            );
+            assert_eq!(h.stats().await.fault_hook.is_some(), armed, "armed={armed}");
             h.stop().await;
         }
     }

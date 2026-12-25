@@ -40,7 +40,6 @@ fn endpoint_cfg(alias: &str, service_type: &str) -> EndpointConfig {
         chunk_format: "flv".to_string(),
         start_chunk_id: None,
         pusher: Default::default(),
-        youtube_backup_ingest: false,
         fault_injection: false,
         outage_clip: true,
         rtmp_url: String::new(),
@@ -346,10 +345,10 @@ async fn rescue_loop_pushes_the_clip_into_the_sink() {
     slot.reconcile(async { false }).await;
 }
 
-/// #424: a REAL `RtmpPusher`, through `Pushable` and through the tee, reports
-/// the wire span of its last push (the per-chunk push log reads it).
+/// #424: a REAL `RtmpPusher`, through `Pushable`, reports the wire span of its
+/// last push (the per-chunk push log reads it).
 #[tokio::test]
-async fn a_real_push_reports_its_wire_span_through_the_tee() {
+async fn a_real_push_reports_its_wire_span_through_pushable() {
     let slot = TestFileSinkSlot::new("127.0.0.1:0");
     slot.reconcile(async { true }).await;
     let addr = slot
@@ -357,28 +356,73 @@ async fn a_real_push_reports_its_wire_span_through_the_tee() {
         .await
         .expect("the sink must be running")
         .local_addr;
-    let mut tee = crate::backup_mirror::TeePusher::new(
-        RtmpPusher::new(
-            format!("rtmp://{addr}/live/e2e-span-key"),
-            PusherConfig::default(),
-        ),
-        None,
+    let mut pusher = RtmpPusher::new(
+        format!("rtmp://{addr}/live/e2e-span-key"),
+        PusherConfig::default(),
     );
-    assert_eq!(crate::pushable::Pushable::last_wire_span(&tee), None);
+    assert_eq!(crate::pushable::Pushable::last_wire_span(&pusher), None);
 
     let clip = crate::rescue_segments::SEG_WARMUP;
     tokio::time::timeout(
         WAIT,
-        crate::pushable::Pushable::push_flv_bytes(&mut tee, clip),
+        crate::pushable::Pushable::push_flv_bytes(&mut pusher, clip),
     )
     .await
     .expect("the clip push is bounded")
     .expect("the clip push succeeds");
 
-    let span = crate::pushable::Pushable::last_wire_span(&tee).expect("a span after a push");
+    let span = crate::pushable::Pushable::last_wire_span(&pusher).expect("a span after a push");
     assert!(
         span.last_ts_ms > span.first_ts_ms,
         "a whole clip segment spans time on the wire: {span:?}"
     );
-    crate::pushable::Pushable::close(&mut tee).await;
+    crate::pushable::Pushable::close(&mut pusher).await;
+}
+
+/// A two-tag FLV chunk: inter-frame video tags at `from` and `from + 40`.
+fn video_chunk(from: u32) -> Vec<u8> {
+    let mut out = vec![b'F', b'L', b'V', 1, 0x05, 0, 0, 0, 9, 0, 0, 0, 0];
+    for ts in [from, from + 40] {
+        let body = [0x27, 0x01, 0, 0, 0, 0xAB];
+        out.extend_from_slice(&[0x09, 0, 0, body.len() as u8]);
+        out.extend_from_slice(&ts.to_be_bytes()[1..]);
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&(11 + body.len() as u32).to_be_bytes());
+    }
+    out
+}
+
+/// #437: `Pushable::begin_new_mapping` reaches the real pusher: a chunk that
+/// starts 2 s later in the content goes out right after the last frame sent.
+#[tokio::test]
+async fn a_new_mapping_through_pushable_closes_the_gap_on_the_wire() {
+    use crate::pushable::Pushable;
+    let slot = TestFileSinkSlot::new("127.0.0.1:0");
+    slot.reconcile(async { true }).await;
+    let addr = slot
+        .status()
+        .await
+        .expect("the sink must be running")
+        .local_addr;
+    let mut pusher = RtmpPusher::new(
+        format!("rtmp://{addr}/live/e2e-gap-key"),
+        PusherConfig::default(),
+    );
+
+    let mut spans = Vec::new();
+    for from in [0, 2_040] {
+        Pushable::begin_new_mapping(&mut pusher);
+        tokio::time::timeout(
+            WAIT,
+            Pushable::push_flv_bytes(&mut pusher, &video_chunk(from)),
+        )
+        .await
+        .expect("the push is bounded")
+        .expect("the push succeeds");
+        spans.push(Pushable::last_wire_span(&pusher).expect("a span after a push"));
+    }
+
+    assert_eq!(spans[1].first_ts_ms, spans[0].last_ts_ms + 1, "{spans:?}");
+    Pushable::close(&mut pusher).await;
 }
