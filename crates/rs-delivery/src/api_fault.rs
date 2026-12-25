@@ -14,7 +14,10 @@ use crate::AppState;
 use crate::chunk_push_log::INGEST;
 use crate::ingest_fault::{SeverOutcome, fault_injected_line, fault_injected_row, sever};
 
+/// Unknown fields are refused: a caller that still names an ingest must not
+/// cut the only connection by accident (#470).
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SeverIngestRequest {
     pub alias: String,
 }

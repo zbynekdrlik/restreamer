@@ -126,6 +126,24 @@ async fn refusals_are_named_and_never_audited() {
 }
 
 #[tokio::test]
+async fn a_request_that_names_an_ingest_cuts_nothing() {
+    let state = state_with(vec![("armed", true)]);
+    let stats = stats_of(&state, "armed").await;
+    let hook = stats.lock().await.fault_hook.clone().expect("armed");
+    let (session, _peer) = pair().await;
+    let _reg = hook.register(&session).unwrap();
+    let (status, _) = post(
+        Arc::clone(&state),
+        Some(TOKEN),
+        serde_json::json!({ "alias": "armed", "ingest": "backup" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(hook.is_armed(), "the live session is still there");
+    assert!(fault_rows(&state).is_empty());
+}
+
+#[tokio::test]
 async fn the_route_is_behind_the_bearer_gate() {
     let state = state_with(vec![("armed", true)]);
     let (status, _) = post(

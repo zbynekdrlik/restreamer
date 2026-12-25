@@ -171,6 +171,11 @@ async fn a_severed_session_dies_mid_chunk_like_the_network_and_the_wire_continue
         got.b_sent.last_ts_ms + 1,
         "the chunk after the injected death continues right after the last tag sent"
     );
+    assert_eq!(
+        got.c.last_ts_ms - got.c.first_ts_ms,
+        u64::from(C.1 - C.0),
+        "and keeps its own length on the wire"
+    );
     assert_eq!(u64::from(got.c_key_on_wire), got.c.first_ts_ms);
     assert_eq!(got.av_violations, 0, "the A/V invariant guard stays silent");
 }

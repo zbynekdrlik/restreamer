@@ -371,3 +371,23 @@ async fn a_chunk_id_gap_starts_one_new_mapping_before_the_chunk() {
         "a new mapping only where 2 -> 4 skips a chunk"
     );
 }
+
+/// #437: only live chunks count for a gap. A keepalive freeze or a clip
+/// segment between two of them goes to the same pusher, not through
+/// `push_chunk`, so the next live chunk continues the mapping.
+#[tokio::test(start_paused = true)]
+async fn a_payload_between_two_live_chunks_is_no_gap() {
+    let _wd = watchdog();
+    let mut pusher = ResendMock::with_results(vec![Ok(()), Ok(()), Ok(())]);
+    let mut c = Consumer::new();
+    c.push(&mut pusher, b"c7", 7).await;
+    pusher
+        .push_flv_bytes(b"freeze")
+        .await
+        .expect("a canned push");
+    c.push(&mut pusher, b"c8", 8).await;
+    assert_eq!(
+        pusher.calls,
+        [&b"c7"[..], b"freeze", b"c8"].map(|d| Call::Push(d.to_vec()))
+    );
+}

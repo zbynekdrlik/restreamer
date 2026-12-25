@@ -43,6 +43,11 @@ of that server. A test of ingest deaths needs broadcasts older than 12 minutes,
 several per variant; about 30 new ones a day exhaust the channel's limit
 (`userRequestsExceedRateLimit`) and block camera-box's test and ours.
 
+On a key fixed to 2160p a session that came back broke the video in 5 of 5
+broadcasts, on variable keys in 0 of 9 (24.12.2026, #476). That was measured with
+two ingests; a single connection that returns on a fixed key was not measured. A
+key's resolution cannot be changed, only a new key made.
+
 ## Rules of the push path
 
 - **`build_endpoint_pusher` (`pushable.rs`) is the ONE place a live, rescue or
@@ -76,8 +81,9 @@ several per variant; about 30 new ones a day exhaust the channel's limit
   0/3/4 only, so the read loop reads a PingRequest from the raw chunk and answers
   it itself. The last Acknowledgement goes into the death row.
 - **Push log (#424).** Target `chunk_push`, one line per successful push
-  (`chunk_id=-` = a clip segment; a freeze is not logged). The VPS log keeps its first 10000 and newest
-  9999 entries and a gap line; ask `/api/logs?limit=20000`, newest first.
+  (`chunk_id=-` = a clip segment; a freeze is not logged). The VPS log keeps its
+  first 10000 and newest 9999 entries and a gap line; ask
+  `/api/logs?limit=20000`, newest first.
 
 ## CI kills the ingest on purpose (#469)
 
@@ -95,7 +101,8 @@ a broken reconnect passed every gate.
   still offers it. Nothing pages (`an_injected_ingest_death_never_pages`).
 - **Gate.** Sample 3 severs, sample 11 judges the VPS log
   (`ingest_fault_gate.py log`: one fault line, the failed chunk re-sent, no chunk
-  id missing in the whole log, back within 10 s and in real time at the end).
+  id missing in the whole log, the wire going on where it was cut, back within
+  10 s and in real time at the end).
   `deaths` excuses exactly the one planned death; every other one counts.
   Between the two samples YouTube's grade `ok` of that stream is excused
   (`severed`), never a real issue.

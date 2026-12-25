@@ -79,6 +79,7 @@ fn tags_of(c: (u32, u32)) -> usize {
 /// What the dying pusher put on the wire: chunk A, the sent part of B, then
 /// (after the session broke and a new server took the reconnect) chunk C.
 struct Broken {
+    a: WireSpan,
     b_sent: WireSpan,
     c: WireSpan,
     c_key_on_wire: u32,
@@ -93,6 +94,7 @@ async fn broken(shape: Shape) -> Broken {
     let mut pusher = RtmpPusher::new(url, PusherConfig::default());
     handshake(&mut pusher, sub_ready_a).await;
     push_within(&mut pusher, &chunk_of(shape, A), "broken: chunk A").await;
+    let a = pusher.last_wire_span().expect("broken: chunk A span");
     push_within(
         &mut pusher,
         &chunk_of(shape, B_SENT),
@@ -122,6 +124,7 @@ async fn broken(shape: Shape) -> Broken {
     wait_recorded(&rec_b, tags_of(C)).await;
     let c_key_on_wire = wire_ts(&rec_b.lock().await, FLV_VIDEO, SESSION, C.0);
     Broken {
+        a,
         b_sent,
         c,
         c_key_on_wire,
@@ -133,11 +136,20 @@ async fn broken(shape: Shape) -> Broken {
 async fn the_chunk_after_a_reconnect_opens_a_new_mapping_after_the_last_output() {
     let got = broken(Shape::MediaOnly).await;
 
+    assert_eq!(
+        got.a.first_ts_ms, 1,
+        "a fresh pusher opens its first mapping at wire ts 1"
+    );
     assert_eq!(got.reconnects, 1, "exactly one reconnect expected");
     assert_eq!(
         got.c.first_ts_ms,
         got.b_sent.last_ts_ms + 1,
         "the first chunk after a reconnect continues at the last output + 1"
+    );
+    assert_eq!(
+        got.c.last_ts_ms - got.c.first_ts_ms,
+        u64::from(C.1 - C.0),
+        "and keeps its own length on the wire"
     );
     assert_eq!(u64::from(got.c_key_on_wire), got.c.first_ts_ms);
 }
