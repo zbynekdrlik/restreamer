@@ -87,7 +87,6 @@ async fn run_consumer(deficit_secs: u64) -> ConsumerRun {
         chunk_format: "flv".to_string(),
         start_chunk_id: None,
         pusher: PusherKind::Ffmpeg,
-        youtube_backup_ingest: false,
         fault_injection: false,
         outage_clip: true,
         rtmp_url: String::new(),

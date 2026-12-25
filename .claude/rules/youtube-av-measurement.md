@@ -18,9 +18,7 @@ Restreamer (`crates/rs-api/src/av_gate*.rs`). Both release gates (restreamer CI 
 camera-box) call it; the caller still drives OBS, the recording, the trigger and the
 measurement.
 
-- `POST /api/v1/av-gate/session` `{"requester": "...", "title"?: "...", "backup"?: false}`
-  (`backup: false` = only the primary ingest, #476; the GET view reports `backup`, an older
-  server ignores the field and reports none) -> `201
+- `POST /api/v1/av-gate/session` `{"requester": "...", "title"?: "..."}` -> `201
   {session_id, broadcast_id}`. `409 {error:"busy", holder:{session_id, requester}}` while
   another session holds the rig; `429 quota` over the rolling-24 h budget
   (`av_gate.daily_quota_budget`, default 4000, ~400 per session) and `429 project_quota`
@@ -65,10 +63,10 @@ measurement.
   pending cleanup WITHOUT retrying it (audited, `reaped.cause = operator_clear`): the
   way out when a cleanup can never succeed (a broken oauth file, a VPS deleted by hand).
   Whoever clears it owns what may still be live or billing.
-- `POST /api/v1/av-gate/session/{id}/fault` `{alias, ingest: primary|backup}` (#469):
-  severs one YouTube ingest of the `ready` session's event on its VPS, like a dead
+- `POST /api/v1/av-gate/session/{id}/fault` `{alias, ingest: "primary"}` (#469):
+  severs the YouTube ingest of the `ready` session's event on its VPS, like a dead
   network (409 `not_ready` otherwise, `fault_refused` with the relay's reason). Only
-  the CI event's endpoints are armed. See `youtube-backup-ingest.md` section 4.
+  the CI event's endpoints are armed. See `push-death-survival.md`.
 - **Auth:** LAN origin only (a tunneled request is refused even with an Access JWT)
   AND `Authorization: Bearer <token>` where the token is the content of
   `av_gate.api_token_file` (default `<config dir>/av-gate/api-token`, on stream-snv

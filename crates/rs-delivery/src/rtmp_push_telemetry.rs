@@ -73,13 +73,8 @@ impl RtmpPushTelemetry {
         self.resend_pending
     }
 
-    /// Consume the pending re-send: `true` exactly once after a failure that
-    /// may have lost the chunk.
-    pub fn take_resend_pending(&mut self) -> bool {
-        std::mem::take(&mut self.resend_pending)
-    }
-
-    /// Drop a pending re-send: a chunk is re-sent at most once (#368).
+    /// The pending re-send is on its way, or given up: a failure asks for one
+    /// re-send, never for a second one later (#368).
     pub fn clear_resend_pending(&mut self) {
         self.resend_pending = false;
     }
@@ -261,12 +256,11 @@ mod tests {
 
     // #368: the re-send flag of the connect after a failure.
     #[test]
-    fn after_failure_carries_the_resend_flag_and_take_consumes_it_once() {
+    fn after_failure_carries_the_resend_flag_until_it_is_cleared() {
         let mut t = RtmpPushTelemetry::after_failure(true, false);
         assert!(t.resend_pending());
-        assert!(t.take_resend_pending());
-        assert!(!t.resend_pending(), "take must consume the flag");
-        assert!(!t.take_resend_pending());
+        t.clear_resend_pending();
+        assert!(!t.resend_pending(), "clear must consume the flag");
         assert!(!RtmpPushTelemetry::after_failure(false, false).resend_pending());
         assert!(!RtmpPushTelemetry::new().resend_pending());
         assert_eq!(

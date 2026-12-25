@@ -11,7 +11,7 @@ use rs_core::config::Config;
 use rs_core::db;
 
 use crate::delivery::{DeliveryOrchestrator, is_delivery_active};
-use crate::delivery_helpers::{VpsEndpointSwitches, build_vps_endpoint_entry};
+use crate::delivery_helpers::{build_vps_endpoint_entry, fault_injection_enabled};
 
 /// Start position strategy for an endpoint joining a delivery session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -137,13 +137,6 @@ pub async fn add_endpoint_to_delivery(
 
     let chunk_format = &config.inpoint.chunk_format;
 
-    let switches = crate::youtube_key_setting::switches_per_endpoint(
-        pool,
-        std::slice::from_ref(&ep),
-        VpsEndpointSwitches::for_delivery(pool, config, event_id, &event.name).await,
-    )
-    .await[0];
-
     // Reuse the same helper as delivery_init so the VPS receives the same
     // shape — including `pusher`. Without this, mid-stream adds silently
     // fell back to ffmpeg even when the DB row was pusher='rust' (#160 follow-up).
@@ -152,7 +145,7 @@ pub async fn add_endpoint_to_delivery(
             &ep,
             chunk_format,
             start_chunk_id,
-            switches,
+            fault_injection_enabled(&event.name, &config.av_gate.event_name),
         ),
     });
 

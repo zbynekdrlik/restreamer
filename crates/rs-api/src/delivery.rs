@@ -14,7 +14,7 @@ use rs_core::db;
 
 use crate::delivery_helpers::{LiveEdgeStart, live_edge_start};
 pub(crate) use crate::delivery_helpers::{
-    VpsEndpointSwitches, build_vps_endpoint_entry, is_delivery_active, is_delivery_or_spawning,
+    build_vps_endpoint_entry, fault_injection_enabled, is_delivery_active, is_delivery_or_spawning,
     is_permanent_hetzner_error,
 };
 
@@ -756,14 +756,8 @@ impl DeliveryOrchestrator {
         }
 
         let chunk_format = &self.config.inpoint.chunk_format;
-        let switches = crate::youtube_key_setting::switches_per_endpoint(
-            &self.pool,
-            &endpoints,
-            VpsEndpointSwitches::for_delivery(&self.pool, &self.config, event_id, event_name).await,
-        )
-        .await;
         let init_body = serde_json::json!({
-            "endpoints": endpoints.iter().zip(switches).map(|(ep, switches)| {
+            "endpoints": endpoints.iter().map(|ep| {
                 // Use per-endpoint resume position if available
                 let ep_start = resume_pos.as_ref()
                     .and_then(|rp| rp.get(&ep.alias).copied())
@@ -772,7 +766,7 @@ impl DeliveryOrchestrator {
                     ep,
                     chunk_format,
                     ep_start,
-                    switches,
+                    fault_injection_enabled(event_name, &self.config.av_gate.event_name),
                 )
             }).collect::<Vec<_>>(),
             "s3_config": {

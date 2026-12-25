@@ -1,24 +1,19 @@
 //! The warmup clip's push, with a CLEAN end (#424 go-live repeat).
 //!
 //! During the initial cache fill every non-fast endpoint shows the warmup
-//! clip ("Vysielanie sa o chvíľu spustí…") on its primary and, for YouTube,
-//! its backup ingest (#368). When the buffer target is met the consumer
-//! publishes the content on fresh sessions to the SAME keys.
+//! clip ("Vysielanie sa o chvíľu spustí…"). When the buffer target is met the
+//! consumer publishes the content on a fresh session to the SAME key.
 //!
-//! Before #424 the warmup task was aborted: the primary session vanished with
-//! no FCUnpublish/deleteStream, and the dropped backup mirror only aborted its
-//! task without waiting, so the content publish on the backup key could open
-//! while the warmup backup session was still alive. YouTube then re-settled
-//! between the feeds: camera-box measured a repeat of part of a chunk plus
-//! single-AAC-frame audio steps ~40 s after the switch, at the same VOD
-//! position in two runs.
+//! Before #424 the warmup task was aborted: its session vanished with no
+//! FCUnpublish/deleteStream. YouTube then re-settled between the feeds:
+//! camera-box measured a repeat of part of a chunk plus single-AAC-frame audio
+//! steps ~40 s after the switch, at the same VOD position in two runs.
 //!
 //! [`WarmupPush`] runs the clip on its OWN stop channel. [`WarmupPush::stop`]
-//! signals it and awaits the task, which `finish()`es the pusher: the
-//! primary unpublishes and drains its send queue (bounded by
-//! `rs_rtmp_push::FINISH_MAX_WAIT`), then the backup mirror is shut down and
-//! awaited. Only when that end itself hangs past [`WARMUP_STOP_MAX_WAIT`] is
-//! the task aborted, with a warning.
+//! signals it and awaits the task, which `finish()`es the pusher: it
+//! unpublishes and drains its send queue (bounded by
+//! `rs_rtmp_push::FINISH_MAX_WAIT`). Only when that end itself hangs past
+//! [`WARMUP_STOP_MAX_WAIT`] is the task aborted, with a warning.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,18 +26,18 @@ use crate::rescue_segments::RescueClipSource;
 use crate::rust_rescue_push::{RescuePushMode, rescue_push_loop};
 
 /// How long the warmup end may take before the task is aborted: the
-/// primary's drain bound plus a margin for the backup's shutdown.
+/// drain bound plus a margin for the task to end.
 pub(crate) const WARMUP_STOP_MAX_WAIT: Duration =
     Duration::from_secs(rs_rtmp_push::FINISH_MAX_WAIT.as_secs() + 5);
 
 /// How the warmup publish ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WarmupEnd {
-    /// The pusher was finished: primary unpublished + drained, backup closed.
+    /// The pusher was finished: unpublished + drained.
     Finished,
     /// The end hung past [`WARMUP_STOP_MAX_WAIT`]; the task was aborted.
     Aborted,
-    /// The warmup task panicked: its sessions were dropped, not finished.
+    /// The warmup task panicked: its session was dropped, not finished.
     Panicked,
 }
 
@@ -81,16 +76,16 @@ impl WarmupPush {
             .await;
             tracing::info!(
                 alias = %alias,
-                "warmup clip stopped; ending its publish (unpublish + drain, backup shutdown) (#424)"
+                "warmup clip stopped; ending its publish (unpublish + drain) (#424)"
             );
             pusher.finish().await;
         });
         Self { stop_tx, task }
     }
 
-    /// End the warmup publish and wait until both its sessions are gone, so
-    /// the content pusher built right after never overlaps them on the same
-    /// key. Bounded by [`WARMUP_STOP_MAX_WAIT`].
+    /// End the warmup publish and wait until its session is gone, so the
+    /// content pusher built right after never overlaps it on the same key.
+    /// Bounded by [`WARMUP_STOP_MAX_WAIT`].
     pub(crate) async fn stop(self, alias: &str) -> WarmupEnd {
         let started = tokio::time::Instant::now();
         // The receiver lives in the task; an Err means the task already ended.
@@ -116,12 +111,12 @@ impl WarmupPush {
                 alias,
                 waited_ms,
                 max_wait_ms = WARMUP_STOP_MAX_WAIT.as_millis() as u64,
-                "warmup publish end hung; task aborted, its sessions dropped without unpublish (#424)"
+                "warmup publish end hung; task aborted, its session dropped without unpublish (#424)"
             ),
             WarmupEnd::Panicked => tracing::error!(
                 alias,
                 waited_ms,
-                "warmup push task panicked; its sessions were dropped without unpublish (#424)"
+                "warmup push task panicked; its session was dropped without unpublish (#424)"
             ),
         }
         end

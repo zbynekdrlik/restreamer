@@ -42,10 +42,6 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/fault/sever_ingest",
             post(crate::api_fault::sever_ingest),
         )
-        .route(
-            "/api/fault/stall_ingest",
-            post(crate::api_fault::stall_ingest),
-        )
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     public.merge(protected).with_state(state)
@@ -125,20 +121,14 @@ pub struct EndpointConfig {
     /// config.json files parsing unchanged (missing field -> `Ffmpeg`).
     #[serde(default)]
     pub pusher: PusherKind,
-    /// #368: also push this endpoint to its YouTube BACKUP ingest (only a
-    /// YT_RTMP endpoint has one). The host sends its
-    /// `delivery.youtube_backup_ingest` switch; a payload without the field
-    /// (an older host) keeps the backup ON.
-    #[serde(default = "default_youtube_backup_ingest")]
-    pub youtube_backup_ingest: bool,
     /// #444: the server URL of a `CUSTOM_RTMP` endpoint (empty for the
     /// fixed service types). The endpoint pushes to `<rtmp_url>/<stream_key>`.
     #[serde(default)]
     pub rtmp_url: String,
-    /// #469: arm the fault hooks of this endpoint's ingests, so the CI E2E
-    /// gate can sever one (`POST /api/fault/sever_ingest`). The host sets it
+    /// #469: arm the fault hook of this endpoint's pusher, so the CI E2E
+    /// gate can sever it (`POST /api/fault/sever_ingest`). The host sets it
     /// for its CI event only; a payload without it (every other event, an
-    /// older host) leaves the hooks off.
+    /// older host) leaves the hook off.
     #[serde(default)]
     pub fault_injection: bool,
     /// #455: show the rescue clip during an outage (`true`), or send nothing
@@ -154,10 +144,6 @@ fn default_outage_clip() -> bool {
 
 fn default_chunk_format() -> String {
     "flv".to_string()
-}
-
-fn default_youtube_backup_ingest() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -414,10 +400,6 @@ struct EndpointStatusEntry {
     /// ETA in seconds until rescue mode ends (warmup or buffer refill).
     #[serde(skip_serializing_if = "Option::is_none")]
     rescue_eta_secs: Option<u64>,
-    /// #368: the YouTube backup ingest mirror (connected, reconnects, pushed
-    /// and dropped chunks, last error); omitted for an endpoint without one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    backup_ingest: Option<crate::backup_mirror::BackupIngestStatus>,
     /// #437: live-edge skips ahead of the producer `{count, last_at_unix_ms}`
     /// (content jumped over to stay near live; 0 in a clean steady state).
     skips_ahead: crate::endpoint_stats::SkipsAhead,
@@ -453,7 +435,6 @@ async fn endpoint_status(
             restart_history: stats.restart_history.into_iter().collect(),
             delivery_mode: stats.delivery_mode.clone(),
             rescue_eta_secs: stats.rescue_eta_secs,
-            backup_ingest: stats.backup_ingest.as_ref().map(|b| b.snapshot()),
             skips_ahead: stats.skips_ahead,
         });
     }

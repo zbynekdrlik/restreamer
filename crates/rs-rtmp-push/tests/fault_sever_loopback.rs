@@ -3,11 +3,9 @@
 //! chunk with `Broken pipe`).
 //!
 //! The in-flight push must fail with the error class of that death
-//! (`RemoteClosed`, a chunk that may be lost), the next push must reconnect
-//! and re-arm the hook, and a twin pusher (`keep_mapping_on_reconnect`) must
-//! put the chunk after the injected death at exactly the wire timestamps of a
-//! twin that never broke. That last property is what the CI E2E gate checks
-//! on YouTube's primary and backup ingest.
+//! (`RemoteClosed`, a chunk that may be lost), and the next push must
+//! reconnect, re-arm the hook and continue the wire right after what the dead
+//! session sent. The CI E2E gate severs a real YouTube ingest this way.
 //!
 //! Runs against the real xiu server, which records the wire timestamps.
 
@@ -41,13 +39,6 @@ fn tags_of(c: (u32, u32)) -> usize {
     av_tags(c.0, c.0, c.1, SESSION).len()
 }
 
-fn twin_config() -> PusherConfig {
-    PusherConfig {
-        keep_mapping_on_reconnect: true,
-        ..PusherConfig::default()
-    }
-}
-
 async fn handshake(pusher: &mut RtmpPusher, sub_ready: tokio::sync::oneshot::Receiver<()>) {
     pusher.push_flv_bytes(&[]).await.expect("handshake failed");
     tokio::time::timeout(Duration::from_secs(5), sub_ready)
@@ -67,24 +58,13 @@ async fn wait_recorded(recorded: &Mutex<Vec<RecordedTag>>, n: usize) {
     .unwrap_or_else(|_| panic!("the server did not record {n} tags within 10 s"));
 }
 
-/// The twin that never broke: A, B and C on one session; C's span.
-async fn unbroken_c() -> WireSpan {
-    let (url, recorded, _server, sub_ready) = spawn_recording_xiu_server().await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut pusher = RtmpPusher::new(url, twin_config());
-    handshake(&mut pusher, sub_ready).await;
-    for (c, what) in [(A, "twin: A"), (B, "twin: B"), (C, "twin: C")] {
-        push_within(&mut pusher, &chunk(c), what).await;
-    }
-    wait_recorded(&recorded, tags_of(A) + tags_of(B) + tags_of(C)).await;
-    pusher.last_wire_span().expect("twin: chunk C span")
-}
-
 struct Severed {
     err: PushError,
     recorded_before_reconnect: usize,
     armed_after_sever: bool,
     armed_after_reconnect: bool,
+    /// What the dead session put on the wire of chunk B.
+    b_sent: WireSpan,
     c: WireSpan,
     c_key_on_wire: u32,
     reconnects: u32,
@@ -98,7 +78,7 @@ async fn severed() -> Severed {
     let (rec_a, server_a, sub_ready_a) = spawn_recording_xiu_server_at(addr).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     let hook = FaultHook::new();
-    let mut pusher = RtmpPusher::new(url, twin_config());
+    let mut pusher = RtmpPusher::new(url, PusherConfig::default());
     pusher.set_fault_hook(hook.clone());
     handshake(&mut pusher, sub_ready_a).await;
     assert!(
@@ -122,6 +102,9 @@ async fn severed() -> Severed {
     .expect("the severed push neither failed nor finished within 10 s");
     let err = pushed.expect_err("the push of B must fail when its session is severed");
     let armed_after_sever = hook.is_armed();
+    let b_sent = pusher
+        .attempt_wire_span()
+        .expect("severed: the sent part of B");
     // Give the server a moment to record anything still in flight.
     tokio::time::sleep(Duration::from_millis(200)).await;
     let recorded_before_reconnect = rec_a.lock().await.len();
@@ -144,6 +127,7 @@ async fn severed() -> Severed {
         recorded_before_reconnect,
         armed_after_sever,
         armed_after_reconnect,
+        b_sent,
         c,
         c_key_on_wire,
         reconnects: pusher.reconnect_count(),
@@ -152,8 +136,7 @@ async fn severed() -> Severed {
 }
 
 #[tokio::test]
-async fn a_severed_session_dies_mid_chunk_like_the_network_and_the_twin_stays_aligned() {
-    let twin_c = unbroken_c().await;
+async fn a_severed_session_dies_mid_chunk_like_the_network_and_the_wire_continues() {
     let got = severed().await;
 
     assert!(
@@ -163,7 +146,7 @@ async fn a_severed_session_dies_mid_chunk_like_the_network_and_the_twin_stays_al
     );
     assert!(
         may_lose_chunk(&got.err),
-        "so the consumer runs its re-send / backup-carries decision"
+        "so the consumer runs its re-send decision"
     );
     let after_a = tags_of(A);
     assert!(
@@ -184,8 +167,14 @@ async fn a_severed_session_dies_mid_chunk_like_the_network_and_the_twin_stays_al
     );
     assert_eq!(got.reconnects, 1, "exactly one reconnect expected");
     assert_eq!(
-        got.c, twin_c,
-        "after the injected death the twin must put the next chunk at the unbroken twin's wire ts"
+        got.c.first_ts_ms,
+        got.b_sent.last_ts_ms + 1,
+        "the chunk after the injected death continues right after the last tag sent"
+    );
+    assert_eq!(
+        got.c.last_ts_ms - got.c.first_ts_ms,
+        u64::from(C.1 - C.0),
+        "and keeps its own length on the wire"
     );
     assert_eq!(u64::from(got.c_key_on_wire), got.c.first_ts_ms);
     assert_eq!(got.av_violations, 0, "the A/V invariant guard stays silent");
@@ -225,7 +214,10 @@ async fn a_closed_session_unregisters_and_its_socket_really_closes() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let (relay, eof) = eof_watching_relay(server_addr).await;
     let hook = FaultHook::new();
-    let mut pusher = RtmpPusher::new(format!("rtmp://{relay}/live/closed"), twin_config());
+    let mut pusher = RtmpPusher::new(
+        format!("rtmp://{relay}/live/closed"),
+        PusherConfig::default(),
+    );
     pusher.set_fault_hook(hook.clone());
     handshake(&mut pusher, sub_ready).await;
     push_within(&mut pusher, &chunk(A), "closed: A").await;
@@ -244,37 +236,4 @@ async fn a_closed_session_unregisters_and_its_socket_really_closes() {
         .await
         .expect("the closed session's socket stayed open for 5 s (a kept dup?)")
         .expect("the relay task died");
-}
-
-/// The chunk right after A, on the same chunker session.
-const A_NEXT: (u32, u32) = (500, 980);
-const STALL: Duration = Duration::from_millis(1_500);
-
-/// #469: a stall holds the live session's next send until it ends, cuts
-/// nothing (no error, no reconnect, every tag arrives) and leaves the session
-/// severable. That is what makes the YouTube backup fall past its queue bound
-/// in the CI gate while it stays up.
-#[tokio::test]
-async fn a_stalled_session_holds_its_sends_until_the_stall_ends_and_cuts_nothing() {
-    let (url, recorded, _server, sub_ready) = spawn_recording_xiu_server().await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let hook = FaultHook::new();
-    let mut pusher = RtmpPusher::new(url, twin_config());
-    pusher.set_fault_hook(hook.clone());
-    handshake(&mut pusher, sub_ready).await;
-    push_within(&mut pusher, &chunk(A), "stalled: A").await;
-
-    hook.stall(STALL).expect("stall the live session");
-    let held_from = std::time::Instant::now();
-    push_within(&mut pusher, &chunk(A_NEXT), "stalled: the chunk after A").await;
-    let held = held_from.elapsed();
-
-    assert!(
-        held >= STALL - Duration::from_millis(50),
-        "the push must wait out the stall, it took {held:?}"
-    );
-    wait_recorded(&recorded, tags_of(A) + tags_of(A_NEXT)).await;
-    assert_eq!(pusher.reconnect_count(), 0, "a stall kills nothing");
-    assert!(hook.is_armed(), "the stalled session stays severable");
-    assert_eq!(hook.stall_deadline(), None, "the ended stall is gone");
 }

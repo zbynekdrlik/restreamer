@@ -99,7 +99,6 @@ pub mod ui_usage_handlers;
 pub mod uploads_endpoints;
 pub mod websocket;
 pub mod youtube;
-pub mod youtube_key_setting;
 #[cfg(test)]
 mod youtube_shape_tests;
 
@@ -446,7 +445,6 @@ async fn delivery_broadcast_loop(
                             av_skew_ms: 0,
                             fast_delay_target_secs: None,
                             skips_ahead: 0,
-                            backup_ingest: None,
                             last_error: None,
                             is_fast: ep.is_fast,
                             delivery_mode: None,
@@ -652,7 +650,6 @@ mod max_non_fast_tests {
             av_skew_ms: 0,
             fast_delay_target_secs: None,
             skips_ahead: 0,
-            backup_ingest: None,
             last_error: None,
             is_fast: fast,
             delivery_mode: None,

@@ -111,18 +111,16 @@ fn classify_maps_outage_and_recovery_actions() {
     assert!(classify(Action::DiskCachePushSample).is_none());
 }
 
-/// #469: the CI gate severs `e2e rtmp`'s primary and backup ingest. Neither
-/// the injected deaths nor the fault rows themselves may page the owner,
+/// #469: the CI gate severs `e2e rtmp`'s ingest. Neither the injected death
+/// nor the fault rows themselves may page the owner,
 /// on any event: a push death is not a notifier signal, so the only real
 /// outage alert stays the outage it causes (none for a fast reconnect).
 #[test]
 fn an_injected_ingest_death_never_pages() {
     for action in [
         Action::FaultInjected,
-        Action::FaultStalled,
         Action::FaultInjectionRequested,
         Action::EndpointRtmpPushDied,
-        Action::EndpointBackupPushDied,
     ] {
         assert!(classify(action).is_none(), "{action:?} must not page");
         let mut n = notifier();
@@ -972,16 +970,6 @@ fn long_stream_warning_suppressed_for_e2e_event() {
 // for the 1000-line cap.
 #[path = "notify_scope_tests.rs"]
 mod scope;
-
-/// #368: a YouTube BACKUP ingest death is not an endpoint outage (the
-/// primary still delivers): no alert, and it opens no episode.
-#[test]
-fn a_backup_ingest_death_never_alerts() {
-    let mut n = notifier();
-    let r = row_ep(Action::EndpointBackupPushDied, "YT NLCH 4K");
-    assert!(!n.is_outage_relevant(&r));
-    assert!(n.observe(&r, None).is_none());
-}
 
 /// #446: `source_resumed` is a host bookkeeping row for the auto-stop
 /// window. It reaches no Discord and ends no episode.

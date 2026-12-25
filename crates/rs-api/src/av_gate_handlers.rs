@@ -53,13 +53,6 @@ struct CreateRequest {
     requester: String,
     #[serde(default)]
     title: Option<String>,
-    /// `false`: only the primary YouTube ingest, the way services run (#476).
-    #[serde(default = "backup_by_default")]
-    backup: bool,
-}
-
-fn backup_by_default() -> bool {
-    true
 }
 
 /// The configured token, read per request (a rotated file applies at once).
@@ -189,14 +182,7 @@ pub async fn create(
         Ok(c) => Arc::new(c),
         Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, "not_provisioned", e),
     };
-    let start = spawn_create(
-        session_ctx(&state),
-        yt,
-        session_id,
-        requester,
-        title,
-        req.backup,
-    );
+    let start = spawn_create(session_ctx(&state), yt, session_id, requester, title);
     let outcome = match start.await {
         Ok(outcome) => outcome,
         Err(e) => CreateOutcome::Internal(format!("the session start task failed: {e}")),

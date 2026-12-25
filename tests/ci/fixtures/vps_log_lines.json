@@ -1,5 +1,5 @@
 {
-  "_comment": "#469: the VPS log lines the CI ingest fault gate (scripts/ci/ingest_fault_gate.py) parses. rs-delivery's tests assert that its line builders produce exactly these strings (chunk_push_log.rs, ingest_fault_tests.rs; the stall check reads `fault_stalled` and `backup_dropped`), and tests/ci/test_ingest_fault_gate.py asserts that its fixture builders and the gate's regexes agree with them. Change a line format here, in Rust and in the gate together.",
+  "_comment": "#469: the VPS log lines the CI ingest fault gate (scripts/ci/ingest_fault_gate.py) parses. rs-delivery's tests assert that its line builders produce exactly these strings (chunk_push_log.rs, ingest_fault_tests.rs), and tests/ci/test_ingest_fault_gate.py asserts that its fixture builders and the gate's regexes agree with them. Change a line format here, in Rust and in the gate together.",
   "chunk_push": {
     "alias": "e2e rtmp",
     "ingest": "primary",
@@ -12,33 +12,14 @@
   },
   "fault_injected": {
     "alias": "e2e rtmp",
-    "ingest": "backup",
+    "ingest": "primary",
     "last_pushed_chunk_id": 2833,
     "unix_ms": 1793139512345,
-    "line": "fault_injected alias=e2e rtmp ingest=backup last_pushed_chunk_id=2833 unix_ms=1793139512345 (#469)"
-  },
-  "backup_carries": {
-    "alias": "e2e rtmp",
-    "chunk_id": 2834,
-    "line": "rtmp_push: the backup ingest carries the failed chunk at the same wire timestamps: no re-send, the primary resumes with the next chunk on its unchanged mapping (#467): alias=e2e rtmp chunk_id=2834"
+    "line": "fault_injected alias=e2e rtmp ingest=primary last_pushed_chunk_id=2833 unix_ms=1793139512345 (#469)"
   },
   "resend": {
     "alias": "e2e rtmp",
     "chunk_id": 2834,
     "line": "rtmp_push: re-sending the failed chunk on the fresh session (#368): alias=e2e rtmp chunk_id=2834"
-  },
-  "fault_stalled": {
-    "alias": "e2e rtmp",
-    "ingest": "backup",
-    "stall_ms": 14000,
-    "last_pushed_chunk_id": 3001,
-    "unix_ms": 1793139612345,
-    "line": "fault_stalled alias=e2e rtmp ingest=backup stall_ms=14000 last_pushed_chunk_id=3001 unix_ms=1793139612345 (#469)"
-  },
-  "backup_dropped": {
-    "alias": "e2e rtmp",
-    "dropped": 4,
-    "chunk_id": 3007,
-    "line": "backup ingest behind by a full queue: its stale chunks are mapped without being sent, the backup goes on at the primary's wire timestamps (#437, #467): dropped=4 alias=e2e rtmp chunk_id=3007"
   }
 }

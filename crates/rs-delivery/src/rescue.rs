@@ -103,7 +103,6 @@ pub async fn run_rescue_loop(
     stats: &crate::endpoint_task::Stats,
     stop_rx: &mut tokio::sync::watch::Receiver<bool>,
     audit_ring: &Option<std::sync::Arc<crate::audit_ring::AuditRing>>,
-    backup_ingest: bool,
 ) -> bool {
     // Resolve the rescue clip source. Falls back to the Slovak countdown
     // segment set when URL is None / empty / non-FLV / fetch-failed (audit
@@ -121,14 +120,11 @@ pub async fn run_rescue_loop(
         "Rescue: entering outage rescue"
     );
 
-    // #368: the rescue clip reaches the YouTube backup ingest too.
     crate::rust_rescue_push::rust_rescue_push(
-        crate::backup_mirror::PushTarget {
+        crate::pushable::PushTarget {
             alias: alias.to_string(),
             service_type,
             stream_key: stream_key.to_string(),
-            backup_ingest,
-            audit_ring: audit_ring.clone(),
         },
         source,
         buffer_state.clone(),
@@ -170,8 +166,7 @@ async fn push_outage(
     audit_ring: &Option<std::sync::Arc<crate::audit_ring::AuditRing>>,
     last_delivered_chunk_id: i64,
     proc: &mut Option<Box<dyn crate::endpoint_task::OutputProcess>>,
-    rust_pusher: &mut Option<crate::backup_mirror::EndpointPusher>,
-    backup_ingest: bool,
+    rust_pusher: &mut Option<rs_rtmp_push::RtmpPusher>,
     tail: Vec<Vec<u8>>,
 ) -> bool {
     let clip = buffer_state
@@ -183,9 +178,7 @@ async fn push_outage(
     }
     let mut live = rust_pusher.take();
     if clip && let Some(p) = live.as_mut() {
-        // #368: returns once the backup mirror's session is gone too, so the
-        // rescue mirror never overlaps it on the same key.
-        p.shutdown().await;
+        p.close().await;
     }
     {
         let mut s = stats.lock().await;
@@ -202,7 +195,6 @@ async fn push_outage(
             stats,
             stop_rx,
             audit_ring,
-            backup_ingest,
         )
         .await;
     }
@@ -252,9 +244,8 @@ pub(crate) async fn run_outage_rescue(
     audit_ring: &Option<std::sync::Arc<crate::audit_ring::AuditRing>>,
     last_delivered_chunk_id: i64,
     proc: &mut Option<Box<dyn crate::endpoint_task::OutputProcess>>,
-    rust_pusher: &mut Option<crate::backup_mirror::EndpointPusher>,
+    rust_pusher: &mut Option<rs_rtmp_push::RtmpPusher>,
     use_rust_pusher: bool,
-    backup_ingest: bool,
     tail: Vec<Vec<u8>>,
 ) -> OutageRescueOutcome {
     let rescue_started = std::time::Instant::now();
@@ -270,7 +261,6 @@ pub(crate) async fn run_outage_rescue(
         last_delivered_chunk_id,
         proc,
         rust_pusher,
-        backup_ingest,
         tail,
     )
     .await;
@@ -283,14 +273,12 @@ pub(crate) async fn run_outage_rescue(
     // (lazy-connects on next push). Timestamps reset from zero — that's
     // expected after a rescue gap.
     if use_rust_pusher {
-        let target = crate::backup_mirror::PushTarget {
+        let target = crate::pushable::PushTarget {
             alias: alias.to_string(),
             service_type,
             stream_key: stream_key.to_string(),
-            backup_ingest,
-            audit_ring: audit_ring.clone(),
         };
-        *rust_pusher = Some(crate::backup_mirror::build_endpoint_pusher(&target, stats).await);
+        *rust_pusher = Some(crate::pushable::build_endpoint_pusher(&target, stats).await);
     }
     {
         let mut s = stats.lock().await;
@@ -337,8 +325,7 @@ pub(crate) async fn run_defensive_rescue(
     audit_ring: &Option<std::sync::Arc<crate::audit_ring::AuditRing>>,
     last_delivered_chunk_id: i64,
     proc: &mut Option<Box<dyn crate::endpoint_task::OutputProcess>>,
-    rust_pusher: &mut Option<crate::backup_mirror::EndpointPusher>,
-    backup_ingest: bool,
+    rust_pusher: &mut Option<rs_rtmp_push::RtmpPusher>,
     tail: Vec<Vec<u8>>,
 ) {
     // Returns when stop_rx fires (endpoint_task tearing us down via the
@@ -356,7 +343,6 @@ pub(crate) async fn run_defensive_rescue(
         last_delivered_chunk_id,
         proc,
         rust_pusher,
-        backup_ingest,
         tail,
     )
     .await;
@@ -386,9 +372,8 @@ pub(crate) async fn run_defensive_rescue(
 /// The pusher runs as a background `tokio::task` (`warmup_push::WarmupPush`)
 /// so it streams in parallel with the chunk-probe loop. When the probe loop
 /// exits (buffer target met, or stop signal), the clip's publish is ENDED
-/// cleanly (#424: unpublish + drain on the primary, backup shut down and
-/// awaited) before this returns. This closes the 2026-05-30 stream.lan
-/// blank-warmup gap (gap #3 of 3 in the design spec).
+/// cleanly (#424: unpublish + drain) before this returns. This closes the
+/// 2026-05-30 stream.lan blank-warmup gap (gap #3 of 3 in the design spec).
 ///
 /// `svc_type` is the endpoint's service type, parsed ONCE by the caller
 /// (#192): this function never re-parses `ep_cfg.service_type`.
@@ -407,13 +392,10 @@ pub async fn run_warmup_loop<F: crate::endpoint_task::ChunkFetcher>(
 ) -> bool {
     // R3 GREEN: always push rescue during warmup for non-fast endpoints.
     // Fast endpoints skip rescue per design (low-latency trade-off).
-    // #368: the warmup clip reaches the YouTube backup ingest too, so the
-    // pusher comes from the one factory. Nothing connects here: both
-    // pushers dial on their first segment.
+    // The pusher comes from the one factory and dials on its first segment.
     let pusher = if !ep_cfg.is_fast {
-        let target =
-            crate::backup_mirror::PushTarget::for_endpoint(ep_cfg, svc_type, audit_ring.cloned());
-        Some(crate::backup_mirror::build_endpoint_pusher(&target, stats).await)
+        let target = crate::pushable::PushTarget::for_endpoint(ep_cfg, svc_type);
+        Some(crate::pushable::build_endpoint_pusher(&target, stats).await)
     } else {
         None
     };
@@ -657,11 +639,9 @@ pub(crate) async fn run_warmup_loop_with_pusher<
     };
 
     // #424: end the warmup publish CLEANLY before the consumer builds the
-    // content pusher on the same key(s): the primary unpublishes
-    // (FCUnpublish + deleteStream) and drains its send queue, then the backup
-    // mirror is shut down and awaited. An abort here used to drop both
-    // sessions mid-stream, and the dropped backup was not even awaited, so
-    // the content backup publish could overlap it (the go-live repeat).
+    // content pusher on the same key: it unpublishes (FCUnpublish +
+    // deleteStream) and drains its send queue. An abort here used to drop the
+    // session mid-stream (the go-live repeat).
     // `stop` is bounded; only a hung end is aborted, with a warning.
     if let Some(warmup) = warmup {
         warmup.stop(alias).await;

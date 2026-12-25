@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """#476: give the CI endpoint its stream key from YouTube, found by the stream's title.
 
-The key must have a variable resolution and frame rate: on a key fixed to 2160p
-every return of a dead ingest breaks the video (measured 24.12.2026), so the
-planned deaths of the E2E test would fail for a reason that is not ours.
+The test channel keeps an older stream whose key is fixed to 2160p. The box and
+the E2E test use the variable one that replaced it, so a fixed key means the
+wrong stream was found. The YouTube key in the GitHub secrets is the old one.
 The key is never printed.
 
 usage: e2e_youtube_key.py <stream title> <endpoint id>
@@ -31,7 +31,7 @@ def pick_key(items: list[dict], title: str) -> str:
     cdn = found[0]
     fixed = [cdn[k] for k in ("resolution", "frameRate") if cdn[k] != "variable"]
     if fixed:
-        raise ValueError(f"the key of '{title}' is fixed to {' '.join(fixed)}; the backup ingest needs a variable one (#476)")
+        raise ValueError(f"the key of '{title}' is fixed to {' '.join(fixed)}; the E2E test uses the variable one (#476)")
     return cdn["ingestionInfo"]["streamName"]
 
 

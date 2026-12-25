@@ -1,9 +1,8 @@
 //! #424: the wire timestamps one `push_flv_bytes` call put on the wire.
 //!
-//! The VPS logs one line per pushed chunk and ingest (primary / YouTube
-//! backup) with this span, so a repeat or a timestamp step around a publish
-//! switch can be read from the log: which chunk went out when, at which
-//! outgoing timestamps, on which ingest.
+//! The VPS logs one line per pushed chunk with this span, so a repeat or a
+//! timestamp step around a publish switch can be read from the log: which
+//! chunk went out when, at which outgoing timestamps.
 
 /// First and last outgoing (wire) media timestamp of one push, in ms.
 ///

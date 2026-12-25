@@ -57,8 +57,6 @@ pub struct IngestionInfo {
     pub stream_name: Option<String>,
     #[serde(default)]
     pub ingestion_address: Option<String>,
-    #[serde(default)]
-    pub backup_ingestion_address: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

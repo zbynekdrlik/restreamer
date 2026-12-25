@@ -3,11 +3,12 @@
 //! backoff and moved on to the NEXT chunk, so the ~2 s of the failed chunk
 //! never reached the platform (the 2026-10-15 YT NLCH 4K stall + jump).
 //!
-//! The mock records every push with its bytes and tells a first push from a
-//! re-send (`repush_flv_bytes`), so a test sees exactly what went where.
+//! The mock records every push with its bytes, so a test sees exactly what
+//! went where.
 
 use super::super::consumer_helpers::{Pushable, RustPushAction, push_chunk};
 use super::super::{EndpointStats, FlvStreamNormalizer};
+use crate::pushable::ChunkContinuity;
 use rs_rtmp_push::PushError;
 use std::collections::VecDeque;
 use std::io;
@@ -17,13 +18,12 @@ use tokio::sync::{Mutex, watch};
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Call {
     Push(Vec<u8>),
-    Repush(Vec<u8>),
+    /// #437: `begin_new_mapping` before the next push.
+    NewMapping,
     Close,
-    /// #467: `skip_unsent` with the payload of the failed push.
-    SkipUnsent(Vec<u8>),
 }
 
-/// Plays back one canned result per push (first push or re-send alike);
+/// Plays back one canned result per push;
 /// `hang_on_call` (1-indexed) never resolves that push, so the consumer's
 /// 30 s write timeout fires (paused clock).
 #[derive(Default)]
@@ -32,8 +32,6 @@ struct ResendMock {
     calls: Vec<Call>,
     pushes: u32,
     hang_on_call: Option<u32>,
-    /// #467: what `mirror_carries` answers (a YouTube backup in step).
-    carries: bool,
 }
 
 impl ResendMock {
@@ -61,11 +59,6 @@ impl Pushable for ResendMock {
         self.next_result().await
     }
 
-    async fn repush_flv_bytes(&mut self, data: &[u8]) -> Result<(), PushError> {
-        self.calls.push(Call::Repush(data.to_vec()));
-        self.next_result().await
-    }
-
     async fn close(&mut self) {
         self.calls.push(Call::Close);
     }
@@ -86,12 +79,8 @@ impl Pushable for ResendMock {
         Vec::new()
     }
 
-    fn mirror_carries(&self, _chunk_id: i64) -> bool {
-        self.carries
-    }
-
-    fn skip_unsent(&mut self, data: &[u8]) {
-        self.calls.push(Call::SkipUnsent(data.to_vec()));
+    fn begin_new_mapping(&mut self) {
+        self.calls.push(Call::NewMapping);
     }
 }
 
@@ -105,6 +94,7 @@ struct Consumer {
     consec_write: u32,
     consec_zero: u32,
     tel: crate::rtmp_push_telemetry::RtmpPushTelemetry,
+    continuity: ChunkContinuity,
 }
 
 impl Consumer {
@@ -119,6 +109,7 @@ impl Consumer {
             consec_write: 0,
             consec_zero: 0,
             tel: crate::rtmp_push_telemetry::RtmpPushTelemetry::new(),
+            continuity: ChunkContinuity::default(),
         }
     }
 
@@ -143,6 +134,7 @@ impl Consumer {
             &mut self.tel,
             &mut self.stop_rx,
             &mut self.norm,
+            &mut self.continuity,
         )
         .await
     }
@@ -184,48 +176,13 @@ async fn a_chunk_whose_push_failed_is_pushed_again_on_the_fresh_session() {
         vec![
             Call::Push(b"chunk-41".to_vec()),
             Call::Close,
-            Call::Repush(b"chunk-41".to_vec()),
+            Call::Push(b"chunk-41".to_vec()),
         ],
         "the failed chunk must be re-sent (same bytes) on the fresh session"
     );
     let s = c.stats.lock().await;
     assert_eq!(s.chunks_processed, 1, "the re-send delivered the chunk");
     assert_eq!(s.current_chunk_id, 41);
-}
-
-/// #467: the backup ingest carries the chunk the primary died on, at the same
-/// wire timestamps. The primary resumes with the NEXT chunk on its unchanged
-/// mapping: a re-send needs a new mapping past what the dead session already
-/// sent, and that shifts the primary against the backup for the rest of the
-/// event (17.12.2026: +1.4 s, 65 s missing from the YouTube archive).
-#[tokio::test(start_paused = true)]
-async fn a_chunk_the_backup_carries_is_not_re_sent() {
-    let _wd = watchdog();
-    let mut pusher = ResendMock::with_results(vec![Err(broken_pipe()), Ok(())]);
-    pusher.carries = true;
-    let mut c = Consumer::new();
-
-    let first = c.push(&mut pusher, b"chunk-41", 41).await;
-    let second = c.push(&mut pusher, b"chunk-42", 42).await;
-
-    assert!(matches!(first, RustPushAction::Continue));
-    assert!(matches!(second, RustPushAction::Continue));
-    assert_eq!(
-        pusher.calls,
-        vec![
-            Call::Push(b"chunk-41".to_vec()),
-            Call::Close,
-            Call::SkipUnsent(b"chunk-41".to_vec()),
-            Call::Push(b"chunk-42".to_vec()),
-        ],
-        "the backup carries chunk 41: no re-send, the primary maps the unsent \
-         rest of chunk 41 as the backup sent it, and chunk 42 is a plain first \
-         push on the fresh session"
-    );
-    assert!(
-        !c.tel.resend_pending(),
-        "nothing is left pending for a later chunk"
-    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -244,7 +201,7 @@ async fn a_chunk_is_resent_at_most_once_then_the_next_chunk_goes_out() {
         vec![
             Call::Push(b"chunk-41".to_vec()),
             Call::Close,
-            Call::Repush(b"chunk-41".to_vec()),
+            Call::Push(b"chunk-41".to_vec()),
             Call::Close,
             Call::Push(b"chunk-42".to_vec()),
         ],
@@ -268,7 +225,7 @@ async fn a_write_timeout_resends_the_chunk() {
         vec![
             Call::Push(b"chunk-7".to_vec()),
             Call::Close,
-            Call::Repush(b"chunk-7".to_vec()),
+            Call::Push(b"chunk-7".to_vec()),
         ],
         "a hung write may have lost the chunk too: re-send it"
     );
@@ -372,9 +329,9 @@ async fn a_resend_rejected_right_after_a_fast_reconnect_gets_one_more_try() {
             Call::Push(b"chunk-41".to_vec()),
             Call::Push(b"chunk-42".to_vec()),
             Call::Close,
-            Call::Repush(b"chunk-42".to_vec()),
+            Call::Push(b"chunk-42".to_vec()),
             Call::Close,
-            Call::Repush(b"chunk-42".to_vec()),
+            Call::Push(b"chunk-42".to_vec()),
         ],
         "a re-send rejected on the fast reconnect gets one more try"
     );
@@ -386,4 +343,51 @@ async fn a_resend_rejected_right_after_a_fast_reconnect_gets_one_more_try() {
         "the fast retry, then the short one"
     );
     assert_eq!(s.chunks_processed, 2, "chunk 42 was delivered after all");
+}
+
+/// #437: a chunk whose id does not follow the last one starts a new wire
+/// mapping, once, before its first push. Its re-send does not: the reconnect
+/// starts that mapping itself.
+#[tokio::test(start_paused = true)]
+async fn a_chunk_id_gap_starts_one_new_mapping_before_the_chunk() {
+    let _wd = watchdog();
+    let mut pusher =
+        ResendMock::with_results(vec![Ok(()), Ok(()), Err(broken_pipe()), Ok(()), Ok(())]);
+    let mut c = Consumer::new();
+    for (id, data) in [(1, b"c1"), (2, b"c2"), (4, b"c4"), (5, b"c5")] {
+        c.push(&mut pusher, data, id).await;
+    }
+    assert_eq!(
+        pusher.calls,
+        vec![
+            Call::Push(b"c1".to_vec()),
+            Call::Push(b"c2".to_vec()),
+            Call::NewMapping,
+            Call::Push(b"c4".to_vec()),
+            Call::Close,
+            Call::Push(b"c4".to_vec()),
+            Call::Push(b"c5".to_vec()),
+        ],
+        "a new mapping only where 2 -> 4 skips a chunk"
+    );
+}
+
+/// #437: only live chunks count for a gap. A keepalive freeze or a clip
+/// segment between two of them goes to the same pusher, not through
+/// `push_chunk`, so the next live chunk continues the mapping.
+#[tokio::test(start_paused = true)]
+async fn a_payload_between_two_live_chunks_is_no_gap() {
+    let _wd = watchdog();
+    let mut pusher = ResendMock::with_results(vec![Ok(()), Ok(()), Ok(())]);
+    let mut c = Consumer::new();
+    c.push(&mut pusher, b"c7", 7).await;
+    pusher
+        .push_flv_bytes(b"freeze")
+        .await
+        .expect("a canned push");
+    c.push(&mut pusher, b"c8", 8).await;
+    assert_eq!(
+        pusher.calls,
+        [&b"c7"[..], b"freeze", b"c8"].map(|d| Call::Push(d.to_vec()))
+    );
 }

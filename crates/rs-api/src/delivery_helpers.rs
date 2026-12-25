@@ -4,7 +4,6 @@
 
 use std::path::PathBuf;
 
-use rs_core::config::Config;
 use rs_core::models::{EndpointConfig, PusherKind};
 
 /// Build the per-endpoint JSON object embedded in the `/api/init` payload sent
@@ -33,56 +32,6 @@ pub(crate) fn build_endpoint_init_entry(
     })
 }
 
-/// The per-endpoint switches the host sends with every VPS endpoint entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct VpsEndpointSwitches {
-    /// #368: the `delivery.youtube_backup_ingest` switch; always on for the
-    /// CI event (#470).
-    pub youtube_backup_ingest: bool,
-    /// #469: arm the VPS ingest fault hooks (the CI event only).
-    pub fault_injection: bool,
-}
-
-impl VpsEndpointSwitches {
-    /// The switches of the endpoints of the event being delivered: its config
-    /// ones, and for the CI event the choice of the A/V-gate session that runs
-    /// it (`"backup": false` = only the primary ingest, #476).
-    pub(crate) async fn for_delivery(
-        pool: &sqlx::SqlitePool,
-        config: &Config,
-        event_id: i64,
-        event_name: &str,
-    ) -> Self {
-        let mut switches = Self::for_event(config, event_name);
-        // Only the CI event has sessions.
-        if switches.fault_injection {
-            match rs_core::db::av_gate::backup_declined(pool, event_id).await {
-                Ok(true) => {
-                    tracing::info!(
-                        event_id,
-                        "backup ingest off: the A/V-gate session declined it"
-                    );
-                    switches.youtube_backup_ingest = false;
-                }
-                Ok(false) => {}
-                Err(e) => tracing::warn!(event_id, "reading the A/V-gate session failed: {e}"),
-            }
-        }
-        switches
-    }
-
-    /// The switches the config gives event `event_name`.
-    fn for_event(config: &Config, event_name: &str) -> Self {
-        let ci_event = fault_injection_enabled(event_name, &config.av_gate.event_name);
-        Self {
-            // #470: the owner keeps the backup off on both boxes. The CI event
-            // runs it anyway, or nothing would test it until it goes back on.
-            youtube_backup_ingest: config.delivery.youtube_backup_ingest || ci_event,
-            fault_injection: ci_event,
-        }
-    }
-}
-
 /// #469: an event's endpoints are severable only when it is the host's CI
 /// event (`av_gate.event_name`, "E2E-Test": immutable through
 /// `PATCH /api/v1/config`). Every church event never gets the hooks.
@@ -90,20 +39,17 @@ pub(crate) fn fault_injection_enabled(event_name: &str, ci_event_name: &str) -> 
     !ci_event_name.is_empty() && event_name == ci_event_name
 }
 
-/// #368: the per-endpoint VPS entry the host sends (`/api/init`,
-/// `/api/endpoints/add`): `build_endpoint_init_entry` plus
-/// `youtube_backup_ingest` (the `delivery.youtube_backup_ingest` switch;
-/// the VPS applies it to YouTube endpoints only, the others have no backup
-/// ingest), `fault_injection` (#469) and `outage_clip` (#455).
+/// The per-endpoint VPS entry the host sends (`/api/init`,
+/// `/api/endpoints/add`): `build_endpoint_init_entry` plus `fault_injection`
+/// (#469, `fault_injection_enabled`) and `outage_clip` (#455).
 pub(crate) fn build_vps_endpoint_entry(
     ep: &EndpointConfig,
     chunk_format: &str,
     start_chunk_id: i64,
-    switches: VpsEndpointSwitches,
+    fault_injection: bool,
 ) -> serde_json::Value {
     let mut entry = build_endpoint_init_entry(ep, chunk_format, start_chunk_id);
-    entry["youtube_backup_ingest"] = serde_json::json!(switches.youtube_backup_ingest);
-    entry["fault_injection"] = serde_json::json!(switches.fault_injection);
+    entry["fault_injection"] = serde_json::json!(fault_injection);
     entry["outage_clip"] = serde_json::json!(!crate::outage_clip::is_silent(ep));
     entry
 }
@@ -487,22 +433,14 @@ mod tests {
         }
     }
 
-    /// #368: the VPS learns the backup-ingest switch per endpoint, on both
-    /// paths that send an endpoint (init and mid-stream add).
+    /// #469: the VPS learns per endpoint whether its fault hook is armed, on
+    /// both paths that send an endpoint (init and mid-stream add).
     #[test]
-    fn vps_endpoint_entry_carries_the_youtube_backup_switch() {
+    fn vps_endpoint_entry_carries_the_fault_injection_switch() {
         let ep = make_endpoint("e2e rtmp", PusherKind::Rust);
         for on in [true, false] {
-            let switches = VpsEndpointSwitches {
-                youtube_backup_ingest: on,
-                fault_injection: !on,
-            };
-            let v = build_vps_endpoint_entry(&ep, "flv", 42, switches);
-            assert_eq!(v["youtube_backup_ingest"], on);
-            assert_eq!(
-                v["fault_injection"], !on,
-                "#469: the two switches stay apart"
-            );
+            let v = build_vps_endpoint_entry(&ep, "flv", 42, on);
+            assert_eq!(v["fault_injection"], on);
             assert_eq!(v["pusher"], "rust", "the init entry is kept whole");
             assert_eq!(v["start_chunk_id"], 42);
             assert_eq!(v["alias"], "e2e rtmp");
@@ -513,14 +451,10 @@ mod tests {
     /// the rescue clip.
     #[test]
     fn vps_endpoint_entry_keeps_the_outage_clip_off_youtube() {
-        let switches = VpsEndpointSwitches {
-            youtube_backup_ingest: false,
-            fault_injection: false,
-        };
         let mut ep = make_endpoint("any", PusherKind::Rust);
         for (service, clip) in [("YT_RTMP", false), ("FB", true), ("CUSTOM_RTMP", true)] {
             ep.service_type = service.to_string();
-            let v = build_vps_endpoint_entry(&ep, "flv", 42, switches);
+            let v = build_vps_endpoint_entry(&ep, "flv", 42, false);
             assert_eq!(v["outage_clip"], clip, "{service}");
         }
     }
@@ -528,72 +462,13 @@ mod tests {
     /// #469: only the host's CI event arms the VPS fault hooks.
     #[test]
     fn only_the_ci_event_arms_fault_injection() {
-        let mut config = Config::for_testing();
-        config.av_gate.event_name = "E2E-Test".to_string();
-        config.delivery.youtube_backup_ingest = true;
-        assert_eq!(
-            VpsEndpointSwitches::for_event(&config, "E2E-Test"),
-            VpsEndpointSwitches {
-                youtube_backup_ingest: true,
-                fault_injection: true
-            }
-        );
-        assert_eq!(
-            VpsEndpointSwitches::for_event(&config, "Nedeľa 10:00"),
-            VpsEndpointSwitches {
-                youtube_backup_ingest: true,
-                fault_injection: false
-            }
-        );
-        config.delivery.youtube_backup_ingest = false;
-        // #470: the boxes run without the backup; the CI gate still tests it.
-        assert!(VpsEndpointSwitches::for_event(&config, "E2E-Test").youtube_backup_ingest);
-        assert!(!VpsEndpointSwitches::for_event(&config, "Nedeľa 10:00").youtube_backup_ingest);
         assert!(fault_injection_enabled("E2E-Test", "E2E-Test"));
+        assert!(!fault_injection_enabled("Nedeľa 10:00", "E2E-Test"));
         assert!(!fault_injection_enabled("E2E-Test-2", "E2E-Test"));
         assert!(
             !fault_injection_enabled("", ""),
             "an unset CI event name arms nothing"
         );
-    }
-
-    /// #476: a session that declined the backup runs the CI event on the
-    /// primary alone, whatever the config says. Only while it drives the event:
-    /// once it waits for its video, another run may own the event.
-    #[tokio::test]
-    async fn a_running_session_can_decline_the_backup() {
-        use rs_core::db::av_gate::{AvGateSessionRow, save};
-        let pool = rs_core::db::create_memory_pool().await.unwrap();
-        rs_core::db::run_migrations(&pool).await.unwrap();
-        let mut config = Config::for_testing();
-        config.av_gate.event_name = "E2E-Test".to_string();
-        config.delivery.youtube_backup_ingest = true;
-        let backup = async |id: i64, name: &str| {
-            let s = VpsEndpointSwitches::for_delivery(&pool, &config, id, name).await;
-            assert_eq!(s.fault_injection, name == "E2E-Test");
-            s.youtube_backup_ingest
-        };
-        assert!(backup(9, "E2E-Test").await, "no session");
-        let mut row = AvGateSessionRow::new_starting("s", "r", "t", "2026-12-25T10:00:00.000Z");
-        row.event_id = Some(9);
-        save(&pool, &row).await.unwrap();
-        assert!(backup(9, "E2E-Test").await, "a session that wants it");
-        row.backup = false;
-        for (state, on) in [
-            ("starting", false),
-            ("ready", false),
-            ("processing", true),
-            ("done", true),
-            ("failed", true),
-        ] {
-            row.state = state.to_string();
-            save(&pool, &row).await.unwrap();
-            assert_eq!(backup(9, "E2E-Test").await, on, "{state}");
-        }
-        row.state = "ready".to_string();
-        save(&pool, &row).await.unwrap();
-        assert!(backup(10, "E2E-Test").await, "a session of another event");
-        assert!(backup(9, "Sunday").await, "never a real event");
     }
 
     /// #444: the custom server URL travels to the VPS on init AND add, and
@@ -603,11 +478,7 @@ mod tests {
         let mut ep = make_endpoint("castr", PusherKind::Rust);
         ep.service_type = "CUSTOM_RTMP".to_string();
         ep.rtmp_url = "rtmp://fr.castr.io/static".to_string();
-        let switches = VpsEndpointSwitches {
-            youtube_backup_ingest: true,
-            fault_injection: false,
-        };
-        let v = build_vps_endpoint_entry(&ep, "flv", 42, switches);
+        let v = build_vps_endpoint_entry(&ep, "flv", 42, false);
         assert_eq!(v["rtmp_url"], "rtmp://fr.castr.io/static");
         assert_eq!(v["service_type"], "CUSTOM_RTMP");
         assert_eq!(
