@@ -99,7 +99,6 @@ pub mod ui_usage_handlers;
 pub mod uploads_endpoints;
 pub mod websocket;
 pub mod youtube;
-pub mod youtube_key_setting;
 #[cfg(test)]
 mod youtube_shape_tests;
 
