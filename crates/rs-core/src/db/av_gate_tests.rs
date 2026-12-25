@@ -18,6 +18,7 @@ fn full_row(id: &str, created_at: &str, state: &str, units: i64) -> AvGateSessio
         broadcast_id: Some("bc-1".to_string()),
         stream_id: Some("st-1".to_string()),
         event_id: Some(9278),
+        backup: false,
         went_live: true,
         cleanup_pending: true,
         broadcast_done: true,
@@ -47,6 +48,10 @@ async fn new_starting_row_round_trips_with_empty_optionals() {
     let p = pool().await;
     let row = AvGateSessionRow::new_starting("s2", "restreamer-ci", "t", "2026-10-06T10:00:00Z");
     assert_eq!(row.state, "starting");
+    assert!(
+        row.backup,
+        "the backup ingest runs unless a caller declines it"
+    );
     assert!(!row.went_live);
     assert!(!row.cleanup_pending);
     assert!(!row.broadcast_done && !row.event_stopped && !row.event_done);
@@ -171,4 +176,37 @@ async fn list_cleanup_pending_returns_only_flagged_rows_oldest_first() {
         .map(|r| r.id)
         .collect();
     assert_eq!(ids, vec!["early", "late"]);
+}
+
+/// #476: only a session that drives the event right now decides about its
+/// backup ingest.
+#[tokio::test]
+async fn backup_declined_only_by_a_running_session_of_the_event() {
+    let p = pool().await;
+    assert!(!backup_declined(&p, 9278).await.unwrap(), "no session");
+    let mut row = full_row("s1", "2026-12-25T10:00:00.000Z", "ready", 1);
+    for (state, declined) in [
+        ("starting", true),
+        ("ready", true),
+        ("processing", false),
+        ("done", false),
+        ("failed", false),
+    ] {
+        row.state = state.to_string();
+        save(&p, &row).await.unwrap();
+        assert_eq!(
+            backup_declined(&p, 9278).await.unwrap(),
+            declined,
+            "{state}"
+        );
+    }
+    row.state = "ready".to_string();
+    save(&p, &row).await.unwrap();
+    assert!(!backup_declined(&p, 1).await.unwrap(), "another event");
+    row.backup = true;
+    save(&p, &row).await.unwrap();
+    assert!(
+        !backup_declined(&p, 9278).await.unwrap(),
+        "it wants the backup"
+    );
 }

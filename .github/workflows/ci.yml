@@ -1566,7 +1566,7 @@ jobs:
           #     is ATTACHED by that job ($needAttach) AND SEEDED by it: created
           #     by a find-or-create (an `alias = '<x>'` create body), or, for
           #     the OAuth-linked 'e2e rtmp' YouTube endpoint, key-synced from
-          #     the YOUTUBE_STREAM_KEY secret. $ciOwnedAliases must be attached.
+          #     YouTube (e2e_youtube_key.py). $ciOwnedAliases must be attached.
           # The job block is sed-extracted (it lies after test-integrity), so
           # this step can never match its own lines (#325); the rule-(1)
           # pattern uses a [ ] class, so it cannot match its own source line.
@@ -1596,7 +1596,7 @@ jobs:
             # (here-string, not `echo | grep -q`: if this step ever runs with
             # pipefail -- e.g. an explicit `shell: bash` -- an early grep -q exit
             # SIGPIPEs echo and reads as "no match")
-            if [ "$a" = "e2e rtmp" ] && grep -qF 'stream_key = $env:YOUTUBE_STREAM_KEY' <<<"$YT_BLOCK"; then
+            if [ "$a" = "e2e rtmp" ] && grep -qF "e2e_youtube_key.py 'e2e rtmp'" <<<"$YT_BLOCK"; then
               continue
             fi
             echo "ERROR: e2e-obs-youtube-test looks up endpoint '$a' but never seeds it (no find-or-create with alias = '$a')."
@@ -1958,6 +1958,8 @@ jobs:
         run: python tests/ci/test_ingest_fault_gate.py
       - name: "Run the ingest fault pwsh helper against a mock host + VPS (#469)"
         run: python tests/ci/test_ingest_fault_ps.py
+      - name: "The e2e YouTube key is a variable one (#476)"
+        run: python tests/ci/test_e2e_youtube_key.py
 
   camera-box-token-check:
     name: Camera-box token check (#357)
@@ -3421,7 +3423,6 @@ jobs:
       YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
       YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
       YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
-      YOUTUBE_STREAM_KEY: ${{ secrets.YOUTUBE_STREAM_KEY }}
     steps:
       - uses: actions/checkout@v4
 
@@ -3513,17 +3514,12 @@ jobs:
           Invoke-RestMethod -Uri "http://127.0.0.1:8910/api/v1/endpoints/$($ep.id)/link-oauth" -Method POST -Body $body -ContentType 'application/json'
           Write-Host "Linked endpoint $($ep.id) ('e2e rtmp') to oauth $($oauth.id)"
 
-          # Sync the endpoint's stream key from the YOUTUBE_STREAM_KEY secret.
-          # The endpoint row on the box carries its own key in the DB; after a
-          # key rotation in YouTube Studio the row silently keeps the DEAD key
-          # and the VPS push dies with "upstream closed connection mid-stream"
-          # while the OBS-direct baseline (which reads the secret) passes
-          # (run 29833571518, #299). The secret is the single source of truth.
-          # The API serves stream keys masked (#391), so there is nothing to
-          # compare against: always write the secret (same key = no-op update).
-          $keyBody = @{ stream_key = $env:YOUTUBE_STREAM_KEY } | ConvertTo-Json
-          Invoke-RestMethod -Uri "http://127.0.0.1:8910/api/v1/endpoints/$($ep.id)" -Method PUT -Body $keyBody -ContentType 'application/json'
-          Write-Host "Endpoint $($ep.id) stream_key synced from YOUTUBE_STREAM_KEY secret"
+          # The endpoint's key comes from YouTube, by the stream's title, on
+          # every run: a row that kept a rotated key dies with "upstream closed
+          # connection mid-stream" (run 29833571518, #299). The script refuses a
+          # key with a fixed resolution (#476).
+          python3 scripts/ci/e2e_youtube_key.py 'e2e rtmp' $ep.id
+          if ($LASTEXITCODE -ne 0) { throw "FAILED (#476): no usable YouTube key for 'e2e rtmp'" }
 
       # #374: stream OBS is camera-box's development target. CI never starts,
       # kills, relaunches or reconfigures it (owner directive 2026-08-30: only

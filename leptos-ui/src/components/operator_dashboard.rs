@@ -20,6 +20,7 @@ use super::rtmp_bind_error_banner::RtmpBindErrorBanner;
 use super::s3_region_banner::S3RegionBanner;
 use super::upload_strip::UploadStrip;
 use super::vps_orphan_banner::VpsOrphanBanner;
+use super::youtube_key_banner::YoutubeKeyBanner;
 use super::zero_endpoint_banner::ZeroEndpointBanner;
 use crate::api;
 use crate::store::DashboardStore;
@@ -48,6 +49,7 @@ pub fn OperatorDashboard() -> impl IntoView {
             <IngestSkewBanner />
             <LongStreamBanner />
             <NoRescueVideoBanner />
+            <YoutubeKeyBanner />
             <DiskPressureBanner />
             <S3RegionBanner />
             <VpsOrphanBanner />

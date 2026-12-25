@@ -18,7 +18,9 @@ Restreamer (`crates/rs-api/src/av_gate*.rs`). Both release gates (restreamer CI 
 camera-box) call it; the caller still drives OBS, the recording, the trigger and the
 measurement.
 
-- `POST /api/v1/av-gate/session` `{"requester": "...", "title"?: "..."}` -> `201
+- `POST /api/v1/av-gate/session` `{"requester": "...", "title"?: "...", "backup"?: false}`
+  (`backup: false` = only the primary ingest, #476; the GET view reports `backup`, an older
+  server ignores the field and reports none) -> `201
   {session_id, broadcast_id}`. `409 {error:"busy", holder:{session_id, requester}}` while
   another session holds the rig; `429 quota` over the rolling-24 h budget
   (`av_gate.daily_quota_budget`, default 4000, ~400 per session) and `429 project_quota`

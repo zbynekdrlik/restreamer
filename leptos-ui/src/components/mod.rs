@@ -28,6 +28,7 @@ pub mod vps_orphan_banner;
 mod templates;
 pub mod upload_strip;
 mod uploads;
+pub mod youtube_key_banner;
 pub mod zero_endpoint_banner;
 
 pub use alert_glow::AlertGlow;

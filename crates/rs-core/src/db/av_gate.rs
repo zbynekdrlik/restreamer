@@ -21,6 +21,9 @@ pub struct AvGateSessionRow {
     pub broadcast_id: Option<String>,
     pub stream_id: Option<String>,
     pub event_id: Option<i64>,
+    /// The event's delivery runs the YouTube backup ingest (#476). False: the
+    /// caller asked for a session on the primary alone.
+    pub backup: bool,
     /// A `live` transition was ATTEMPTED (set before the call, so a lost
     /// response still counts): the broadcast MUST be completed on every exit
     /// path (owner rule, 2026-10-05). False = it never went on air.
@@ -55,6 +58,7 @@ impl AvGateSessionRow {
             broadcast_id: None,
             stream_id: None,
             event_id: None,
+            backup: true,
             went_live: false,
             cleanup_pending: false,
             broadcast_done: false,
@@ -74,7 +78,7 @@ impl AvGateSessionRow {
 
 const COLUMNS: &str = "id, requester, title, state, broadcast_id, stream_id, event_id, went_live, \
      cleanup_pending, broadcast_done, event_stopped, event_done, vod_id, reason, quota_units, created_at, ready_at, stop_requested_at, processing_at, \
-     finished_at";
+     finished_at, backup";
 
 fn row_to_session(r: sqlx::sqlite::SqliteRow) -> AvGateSessionRow {
     AvGateSessionRow {
@@ -85,6 +89,7 @@ fn row_to_session(r: sqlx::sqlite::SqliteRow) -> AvGateSessionRow {
         broadcast_id: r.get("broadcast_id"),
         stream_id: r.get("stream_id"),
         event_id: r.get("event_id"),
+        backup: r.get::<i64, _>("backup") != 0,
         went_live: r.get::<i64, _>("went_live") != 0,
         cleanup_pending: r.get::<i64, _>("cleanup_pending") != 0,
         broadcast_done: r.get::<i64, _>("broadcast_done") != 0,
@@ -109,9 +114,9 @@ pub async fn save(pool: &SqlitePool, s: &AvGateSessionRow) -> Result<()> {
         "INSERT INTO av_gate_sessions (id, requester, title, state, broadcast_id, stream_id, \
              event_id, went_live, cleanup_pending, broadcast_done, event_stopped, event_done, \
              vod_id, reason, quota_units, created_at, ready_at, stop_requested_at, \
-             processing_at, finished_at)
+             processing_at, finished_at, backup)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20)
+             ?18, ?19, ?20, ?21)
          ON CONFLICT(id) DO UPDATE SET
              requester = excluded.requester,
              title = excluded.title,
@@ -131,7 +136,8 @@ pub async fn save(pool: &SqlitePool, s: &AvGateSessionRow) -> Result<()> {
              ready_at = excluded.ready_at,
              stop_requested_at = excluded.stop_requested_at,
              processing_at = excluded.processing_at,
-             finished_at = excluded.finished_at",
+             finished_at = excluded.finished_at,
+             backup = excluded.backup",
     )
     .bind(&s.id)
     .bind(&s.requester)
@@ -153,6 +159,7 @@ pub async fn save(pool: &SqlitePool, s: &AvGateSessionRow) -> Result<()> {
     .bind(&s.stop_requested_at)
     .bind(&s.processing_at)
     .bind(&s.finished_at)
+    .bind(i64::from(s.backup))
     .execute(pool)
     .await?;
     Ok(())
@@ -181,6 +188,20 @@ pub async fn list_unfinished(pool: &SqlitePool) -> Result<Vec<AvGateSessionRow>>
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(row_to_session).collect())
+}
+
+/// True while a session that drives event `event_id` declined the backup
+/// ingest (#476). A `processing` session only waits for its video: another run
+/// may own the event by then.
+pub async fn backup_declined(pool: &SqlitePool, event_id: i64) -> Result<bool> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM av_gate_sessions \
+         WHERE event_id = ?1 AND backup = 0 AND state IN ('starting', 'ready')",
+    )
+    .bind(event_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(n > 0)
 }
 
 /// Sessions whose teardown failed and must be retried, oldest first.

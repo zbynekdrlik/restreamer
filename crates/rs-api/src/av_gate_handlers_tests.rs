@@ -556,3 +556,25 @@ async fn a_failed_event_start_reads_failed_on_poll() {
     assert_eq!(row["reason"], "vps create failed");
     assert_eq!(row["cleanup_pending"], false);
 }
+
+/// #476: `"backup": false` reaches the session and is reported back; without
+/// the field a session runs the backup.
+#[tokio::test]
+async fn a_session_can_be_asked_for_without_the_backup_ingest() {
+    for (field, backup) in [
+        ("", true),
+        (r#","backup":true"#, true),
+        (r#","backup":false"#, false),
+    ] {
+        let a = api().await;
+        let body = format!(r#"{{"requester":"camera-box"{field}}}"#);
+        let (status, made) = send(&a.state, authed("POST", "/api/v1/av-gate/session", &body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{made}");
+        let uri = format!(
+            "/api/v1/av-gate/session/{}",
+            made["session_id"].as_str().unwrap()
+        );
+        let (_, view) = send(&a.state, authed("GET", &uri, "")).await;
+        assert_eq!(view["backup"], backup, "{body}");
+    }
+}

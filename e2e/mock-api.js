@@ -49,6 +49,7 @@ app.use(express.static(distDir));
 // OAuth Device Flow state for the OAuthAuthorize E2E test.
 // Keyed by label.  Each entry: { user_code, verification_url, status, channel_id }
 let oauthGrants = {};
+let youtubeKeySettings = []; // #476, set via _test/youtube-key-settings
 let oauthRows = []; // persisted rows returned by GET /api/v1/youtube/oauths
 let oauthSuggestByEndpoint = {}; // #199: { endpointId: {oauth_id, owners, probed_ok} }
 
@@ -1243,6 +1244,15 @@ app.get("/api/v1/youtube/status", (_req, res) => {
 // --- OAuth Device Flow mock endpoints ---
 
 // List authorized channels (initially empty; grows when _test/oauth-device-grant fires).
+// #476: the resolution setting of each YouTube endpoint's key.
+app.get("/api/v1/youtube/key-settings", (_req, res) => {
+  res.json(youtubeKeySettings);
+});
+app.post("/api/v1/_test/youtube-key-settings", (req, res) => {
+  youtubeKeySettings = req.body;
+  res.json({ ok: true });
+});
+
 app.get("/api/v1/youtube/oauths", (_req, res) => {
   res.json(oauthRows);
 });
@@ -1418,6 +1428,7 @@ app.post("/api/v1/__reset", (_req, res) => {
   eventEndpoints = JSON.parse(JSON.stringify(initialEventEndpoints));
   templateEndpoints = JSON.parse(JSON.stringify(initialTemplateEndpoints));
   scenario = "default";
+  youtubeKeySettings = [];
   rtmpStableSecs = 999;
   rtmpTickStartMs = null;
   rtmpStableSecsOverride = null;

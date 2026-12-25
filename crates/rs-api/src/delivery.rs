@@ -756,8 +756,14 @@ impl DeliveryOrchestrator {
         }
 
         let chunk_format = &self.config.inpoint.chunk_format;
+        let switches = crate::youtube_key_setting::switches_per_endpoint(
+            &self.pool,
+            &endpoints,
+            VpsEndpointSwitches::for_delivery(&self.pool, &self.config, event_id, event_name).await,
+        )
+        .await;
         let init_body = serde_json::json!({
-            "endpoints": endpoints.iter().map(|ep| {
+            "endpoints": endpoints.iter().zip(switches).map(|(ep, switches)| {
                 // Use per-endpoint resume position if available
                 let ep_start = resume_pos.as_ref()
                     .and_then(|rp| rp.get(&ep.alias).copied())
@@ -766,7 +772,7 @@ impl DeliveryOrchestrator {
                     ep,
                     chunk_format,
                     ep_start,
-                    VpsEndpointSwitches::for_event(&self.config, event_name),
+                    switches,
                 )
             }).collect::<Vec<_>>(),
             "s3_config": {
