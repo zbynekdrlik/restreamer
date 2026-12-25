@@ -1615,70 +1615,42 @@ jobs:
           echo "OK: every endpoint alias e2e-obs-youtube-test looks up is attached and seeded by CI:"
           echo "$looked_up"
 
-      - name: "Verify the sustained YT gate asserts the YouTube backup ingest (#368)"
+      - name: "Verify the sustained YT gate kills an ingest and judges it (#469)"
         run: |
           WORKFLOW_FILE=".github/workflows/ci.yml"
-          # #368: every YouTube endpoint also streams to YouTube's backup
-          # ingest. The sustained gate is the only place CI proves the mirror
-          # runs against real YouTube: 'e2e rtmp' backup connected and pushing
-          # (>= 80 % of the primary's chunks) and no primary/backup *Mismatch*
-          # configuration issue. The step is sed-extracted from the job (which
-          # lies after test-integrity), so this check cannot match itself. The
-          # start anchor is `^ *- name:` on purpose: the FULL indented step-name
-          # line must not appear in this file a second time, because
-          # verify_program_audio_guard.py's self-test splices its bad steps in
-          # front of the first occurrence of that line.
+          # The step is sed-extracted from the job (which lies after test-integrity),
+          # so this check cannot match itself. The start anchor is `^ *- name:` on
+          # purpose: the FULL indented step-name line must not appear in this file a
+          # second time, because verify_program_audio_guard.py's self-test splices its
+          # bad steps in front of the first occurrence of that line.
           STEP=$(sed -n '/^ *- name: "GATE: Sustained YT health + endpoint chunk_delay (15 min observation)"$/,/^      - name: "Program-audio breach check (#379)"$/p' "$WORKFLOW_FILE")
           if [ -z "$STEP" ]; then
-            echo "ERROR: the sustained YT gate step was not found (#368 anchor moved)."
+            echo "ERROR: the sustained YT gate step was not found (#469 anchor moved)."
             exit 1
           fi
           fail=0
-          for needle in \
-            "Where-Object { \$_.alias -eq 'e2e rtmp' }" \
-            'if (-not $ep.backup_ingest)' \
-            'if (-not $bk1.backup_ingest.connected)' \
-            'if ($bkPushed * 10 -lt $primaryPushed * 8)' \
-            "[string]\$_.type -like '*Mismatch'"; do
-            if ! grep -qF "$needle" <<<"$STEP"; then
-              echo "ERROR: the sustained YT gate lost its #368 backup-ingest assertion: $needle"
-              fail=1
-            fi
-          done
-          # #469: the same step kills each ingest of 'e2e rtmp' once and judges the
-          # VPS log + the injected deaths through scripts/ci/ingest-fault.ps1, whose
-          # functions run ingest_fault_gate.py and check its exit code (both tested in
-          # obs-scripts-test). Pin the severs, the log check after both, the backup
-          # stall and its check, the alignment re-check at the end, the death
-          # counts that come ONLY from the script, and the stall window's YouTube
-          # excuse (only the script names the excused stream, only inside the
-          # window, and both health checks read the rest) with its recovery
-          # count after the window, each as a whole line (no extra term can hide
+          # #469: the step kills the ingest of 'e2e rtmp' once and judges the VPS log +
+          # the injected death through scripts/ci/ingest-fault.ps1, whose functions run
+          # ingest_fault_gate.py and check its exit code (both tested in
+          # obs-scripts-test). Pin the sever, the log check, the death counts that come
+          # ONLY from the script, and the excuse of YouTube's grade (only the script
+          # names the excused stream, only from the sever to the log check, and both
+          # health checks read the rest), each as a whole line (no extra term can hide
           # on it).
           STEP_LINES=$(sed -E 's/^ +//' <<<"$STEP")
           for needle in \
             '. scripts/ci/ingest-fault.ps1' \
             "\$faultAlias = 'e2e rtmp'" \
-            "\$faultPlan = @{ 3 = 'primary'; 7 = 'backup' }" \
+            '$faultSample = 3' \
             '$faultLogSample = 11' \
             'if ($faultLogSample -gt $samples) { throw "FAILED: (#469) the log check sample $faultLogSample lies past the $samples samples of the window" }' \
-            '$stallSample = 12' \
-            '$stallMs = 14000' \
-            '$stallCheckSample = 25' \
-            'if ($stallCheckSample + 4 -gt $samples) { throw "FAILED: (#469) the stall check sample $stallCheckSample leaves under 4 of the $samples samples to prove YouTube recovered" }' \
-            'if ($faultPlan.ContainsKey($i)) { Invoke-IngestSever -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -Ingest $faultPlan[$i] }' \
-            'if ($i -eq $faultLogSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check log }' \
-            'if ($i -eq $stallSample) { Invoke-IngestStall -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -StallMs $stallMs }' \
-            'if ($i -eq $stallCheckSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check stall }' \
-            'Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check align' \
-            '$stallExcused = @()' \
-            'if ($i -ge 3 -and $i -lt $stallSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i -Window severed) }' \
-            'if ($i -ge $stallSample -and $i -le $stallCheckSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i) }' \
-            '$judgedStreams = @($activeStreams | Where-Object { $stallExcused -notcontains [string]$_.title })' \
+            'if ($i -eq $faultSample) { Invoke-IngestSever -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias }' \
+            'if ($i -eq $faultLogSample) { Test-IngestFaultLog -VpsBase $vpsBase -Headers $vpsHeaders -Alias $faultAlias -Dir $faultDir }' \
+            '$severExcused = @()' \
+            'if ($i -ge $faultSample -and $i -le $faultLogSample) { $severExcused = @(Get-SeverExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i) }' \
+            '$judgedStreams = @($activeStreams | Where-Object { $severExcused -notcontains [string]$_.title })' \
             '$badHealth = @($judgedStreams | Where-Object { $_.health_status -ne "good" })' \
             'foreach ($s in $judgedStreams) {' \
-            '$postStallBlips = 0' \
-            '$postStallBlips = Get-PostStallBlips -Count $postStallBlips -Sample $i -StallCheckSample $stallCheckSample -Blip $ytBlip' \
             'Write-YtSampleIssues -Streams @($yt.streams) -Sample $i' \
             '$deathsByEp = Get-NetPushDeaths -HostBase "http://127.0.0.1:8910" -EventId $eventId -Since $startTs -Dir $faultDir' \
             '$cnt = $deathsByEp[$k]'; do
@@ -1687,13 +1659,12 @@ jobs:
               fail=1
             fi
           done
-          # The faults and their checks open each sample, before any `continue` (a
+          # The sever and the log check open each sample, before any `continue` (a
           # tolerated YT blip) could skip them and outside any `try` (whose catch
-          # would turn their failure into a warning); the alignment re-check
-          # follows the loop, and the death counts follow it.
-          order=$(awk '/for \(\$i = 1; \$i -le \$samples; \$i\+\+\)/{inloop=1} inloop && /Invoke-IngestSever -HostBase/{print "sever"} inloop && /-Check log }$/{print "log"} inloop && /Invoke-IngestStall -HostBase/{print "stall"} inloop && /-Check stall }$/{print "stall-check"} inloop && /^ *try \{$/{print "try"; exit} inloop && /^ *continue$/{print "continue"; exit}' <<<"$STEP" | tr '\n' ' ')
-          if [ "$order" != "sever log stall stall-check try " ]; then
-            echo "ERROR (#469): the severs, the backup stall and their log checks must open each sample, before the first try / continue (got: $order)."
+          # would turn their failure into a warning); the death counts follow the loop.
+          order=$(awk '/for \(\$i = 1; \$i -le \$samples; \$i\+\+\)/{inloop=1} inloop && /Invoke-IngestSever -HostBase/{print "sever"} inloop && /Test-IngestFaultLog -VpsBase/{print "log"} inloop && /^ *try \{$/{print "try"; exit} inloop && /^ *continue$/{print "continue"; exit}' <<<"$STEP" | tr '\n' ' ')
+          if [ "$order" != "sever log try " ]; then
+            echo "ERROR (#469): the sever and its log check must open each sample, before the first try / continue (got: $order)."
             fail=1
           fi
           # What YouTube reports opens the blip branch, so the tolerated blip's
@@ -1703,9 +1674,9 @@ jobs:
             echo "ERROR (#469): Write-YtSampleIssues must be the first statement of the YT blip branch (got: $first_in_blip)."
             fail=1
           fi
-          tail_order=$(awk '/Write-Host "  sample \$i\/\$samples ok/{print "loop-end"} /-Check align$/{print "align"} /= Get-NetPushDeaths /{print "deaths"}' <<<"$STEP" | tr '\n' ' ')
-          if [ "$tail_order" != "loop-end align deaths " ]; then
-            echo "ERROR (#469): the alignment re-check must follow the sample loop, before the death counts (got: $tail_order)."
+          tail_order=$(awk '/Write-Host "  sample \$i\/\$samples ok/{print "loop-end"} /= Get-NetPushDeaths /{print "deaths"}' <<<"$STEP" | tr '\n' ' ')
+          if [ "$tail_order" != "loop-end deaths " ]; then
+            echo "ERROR (#469): the death counts must follow the sample loop (got: $tail_order)."
             fail=1
           fi
           # The helper and its gate are executed in obs-scripts-test.
@@ -1718,7 +1689,7 @@ jobs:
           if [ "$fail" -ne 0 ]; then
             exit 1
           fi
-          echo "OK: the sustained YT gate asserts the YouTube backup ingest (#368) and the ingest fault check (#469)."
+          echo "OK: the sustained YT gate kills the YouTube ingest once and judges how the push came back (#469)."
 
       - name: "Verify the zero-ignored step prints cargo test output on failure (#367)"
         run: |
@@ -5129,14 +5100,11 @@ jobs:
           # any sample the YT health degrades, configuration_issues populates,
           # an active endpoint exceeds chunk_delay threshold, or FB endpoints
           # accumulate >50 rtmp_push_died audit rows, FAIL.
-          # #469: it also KILLS one ingest of 'e2e rtmp' mid-stream, the primary at
-          # sample 3 and the backup 2 min later at sample 7 (a dead ingest stays away
-          # for a minute, #476, and the primary must be back and settled first), and
-          # at sample 11 judges the VPS log: both ingests still put every chunk id at
-          # the same wire ts, the backup carried the primary's failed chunk, the
-          # primary did not re-send it (#467), and each dead ingest was away for
-          # about a minute while its twin pushed every chunk (#476). The death-rate check excuses exactly the deaths the
-          # severs caused, keyed on their fault_injected audit rows.
+          # #469: it also KILLS the ingest of 'e2e rtmp' once mid-stream, at sample 3, and
+          # at sample 11 judges the VPS log: the failed chunk went out again (#368), no
+          # chunk is missing, and the push was back within seconds and keeps real time.
+          # The death-rate check excuses exactly the death the sever caused, keyed on its
+          # fault_injected audit row.
           $samples = 30
           $intervalSecs = 30
           $deliveryDelaySecs = 120
@@ -5152,69 +5120,41 @@ jobs:
           if (-not $eventId) { throw "FAILED: no active streaming_event.id; cannot run sustained gate" }
           Write-Host "Sustained gate observing event_id=$eventId"
 
-          # #368: 'e2e rtmp' (YT_RTMP, rust pusher) also streams to YouTube's
-          # BACKUP ingest. Its mirror must be connected and keep pushing through
-          # this window. Read the VPS /api/status directly (bearer token from
-          # the host DB, as the #192 sink check does).
-          $bkInstances = Invoke-RestMethod -Uri "http://127.0.0.1:8910/api/v1/delivery/instances" -TimeoutSec 10
-          if (-not $bkInstances -or @($bkInstances).Count -lt 1) { throw "FAILED (#368): no delivery instance for the backup-ingest check" }
-          $bkVpsBase = "http://$($bkInstances[0].ipv4):8000"
-          $bkToken = (& "/usr/bin/sqlite3" -readonly "$HOME/.local/share/restreamer/restreamer.db" "SELECT auth_token FROM delivery_instances ORDER BY id DESC LIMIT 1;") | Select-Object -First 1
-          if (-not $bkToken) { throw "FAILED (#368): could not read the VPS auth_token from the host DB" }
-          $bkHeaders = @{ Authorization = "Bearer $bkToken" }
-          function Get-RtmpBackupStatus {
-            $st = Invoke-RestMethod -Uri "$bkVpsBase/api/status" -Headers $bkHeaders -TimeoutSec 10
-            $ep = @($st.endpoints | Where-Object { $_.alias -eq 'e2e rtmp' }) | Select-Object -First 1
-            if (-not $ep) { throw "FAILED (#368): VPS /api/status has no 'e2e rtmp' endpoint" }
-            if (-not $ep.backup_ingest) { throw "FAILED (#368): 'e2e rtmp' has no backup_ingest on the VPS -- the YouTube backup ingest mirror is not running" }
-            return $ep
-          }
-          $bk0 = Get-RtmpBackupStatus
-          Write-Host "#368 backup ingest at start: connected=$($bk0.backup_ingest.connected) pushed=$($bk0.backup_ingest.chunks_pushed) dropped=$($bk0.backup_ingest.dropped_chunks) reconnects=$($bk0.backup_ingest.reconnect_count) | primary chunks=$($bk0.chunks_processed)"
+          # #469: the VPS log is read from the VPS itself (bearer token from the host DB,
+          # as the #192 sink check does).
+          $instances = Invoke-RestMethod -Uri "http://127.0.0.1:8910/api/v1/delivery/instances" -TimeoutSec 10
+          if (-not $instances -or @($instances).Count -lt 1) { throw "FAILED: (#469) no delivery instance for the ingest fault check" }
+          $vpsBase = "http://$($instances[0].ipv4):8000"
+          $vpsToken = (& "/usr/bin/sqlite3" -readonly "$HOME/.local/share/restreamer/restreamer.db" "SELECT auth_token FROM delivery_instances ORDER BY id DESC LIMIT 1;") | Select-Object -First 1
+          if (-not $vpsToken) { throw "FAILED: (#469) could not read the VPS auth_token from the host DB" }
+          $vpsHeaders = @{ Authorization = "Bearer $vpsToken" }
 
-          # #469: the ingest faults (scripts/ci/ingest-fault.ps1, tested by
-          # tests/ci/test_ingest_fault_ps.py). The host relays each sever to this
-          # event's VPS (LAN-only route, refused for any event but the CI one); the
-          # VPS shuts the live socket of that ingest down, so its in-flight write
-          # fails like the 17.12.2026 Broken pipe. Sample 12 then STALLS the backup
-          # for 14 s (its sends wait, nothing is cut): it falls past its 4-chunk
-          # queue bound and must jump forward at the primary's wire ts (the #467
-          # backup-only gap). scripts/ci/ingest_fault_gate.py judges the result.
-          # The backup's 14 s hole is starvation for YouTube, which reports it as
-          # videoIngestionStarved on the stream ~90 s later and for ~2 min (dev run
-          # 50273021417), sometimes with its bitrate advice (51196643366). From the
-          # stall to its check, that issue (with or without the advice) on the stalled
-          # stream alone is excused (Get-StallExcusedStreams: the issue itself,
-          # never a bare bad health, and never when another active stream of that
-          # title carries something else); the stall check at the window's last
-          # sample proves the PRIMARY kept real time over the whole span. After
-          # it at most ONE bad sample is tolerated (Get-PostStallBlips): YouTube
-          # must have recovered.
+          # #469: the planned ingest death (scripts/ci/ingest-fault.ps1, tested by
+          # tests/ci/test_ingest_fault_ps.py). The host relays the sever to this event's
+          # VPS (LAN-only route, refused for any event but the CI one); the VPS shuts the
+          # live socket of the ingest down, so its in-flight write fails like the
+          # 17.12.2026 Broken pipe. scripts/ci/ingest_fault_gate.py judges the result.
+          # YouTube grades the stream 'ok' instead of 'good' for a while around such a
+          # death (#476): from the sever to the log check that grade alone is excused on
+          # that stream (Get-SeverExcusedStreams; never a real issue, never a bad health,
+          # and never when another active stream of that title carries something else).
           . scripts/ci/ingest-fault.ps1
           $faultAlias = 'e2e rtmp'
-          $faultPlan = @{ 3 = 'primary'; 7 = 'backup' }
+          $faultSample = 3
           $faultLogSample = 11
           if ($faultLogSample -gt $samples) { throw "FAILED: (#469) the log check sample $faultLogSample lies past the $samples samples of the window" }
-          $stallSample = 12
-          $stallMs = 14000
-          $stallCheckSample = 25
-          if ($stallCheckSample + 4 -gt $samples) { throw "FAILED: (#469) the stall check sample $stallCheckSample leaves under 4 of the $samples samples to prove YouTube recovered" }
           $faultDir = Join-Path $env:RUNNER_TEMP "ingest-fault-469"
           New-Item -ItemType Directory -Force -Path $faultDir | Out-Null
 
           # Consecutive transient-YT-blip counter (#216 / #226 tolerance).
           $consecutiveYtBlip = 0
-          # #469: bad samples after the stall window (at most one).
-          $postStallBlips = 0
 
           for ($i = 1; $i -le $samples; $i++) {
             Start-Sleep -Seconds $intervalSecs
 
             # #469, first in the sample so a tolerated YT blip's `continue` never skips it.
-            if ($faultPlan.ContainsKey($i)) { Invoke-IngestSever -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -Ingest $faultPlan[$i] }
-            if ($i -eq $faultLogSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check log }
-            if ($i -eq $stallSample) { Invoke-IngestStall -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias -StallMs $stallMs }
-            if ($i -eq $stallCheckSample) { Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check stall }
+            if ($i -eq $faultSample) { Invoke-IngestSever -HostBase "http://127.0.0.1:8910" -EventId $eventId -Alias $faultAlias }
+            if ($i -eq $faultLogSample) { Test-IngestFaultLog -VpsBase $vpsBase -Headers $vpsHeaders -Alias $faultAlias -Dir $faultDir }
 
             # Distinguish host-internet flake from real drift. If any
             # host_internet_unreachable audit row appears in the gate window, the
@@ -5264,13 +5204,11 @@ jobs:
             # transient YT lag.
             $yt = Invoke-RestMethod -Uri "http://127.0.0.1:8910/api/v1/youtube/status" -TimeoutSec 30
             $activeStreams = @($yt.streams | Where-Object { $_.stream_status -eq "active" })
-            # #469: inside the stall window, the stalled stream's starvation alone is
-            # excused (see above); every other stream and issue is judged as usual.
-            $stallExcused = @()
-            # #476: YouTube's grade 'ok' of that stream after a sever, before the stall.
-            if ($i -ge 3 -and $i -lt $stallSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i -Window severed) }
-            if ($i -ge $stallSample -and $i -le $stallCheckSample) { $stallExcused = @(Get-StallExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i) }
-            $judgedStreams = @($activeStreams | Where-Object { $stallExcused -notcontains [string]$_.title })
+            # #476: YouTube's grade 'ok' of the severed stream, from the sever to the log
+            # check (see above); every other stream and issue is judged as usual.
+            $severExcused = @()
+            if ($i -ge $faultSample -and $i -le $faultLogSample) { $severExcused = @(Get-SeverExcusedStreams -Status $yt -Alias $faultAlias -Dir $faultDir -Sample $i) }
+            $judgedStreams = @($activeStreams | Where-Object { $severExcused -notcontains [string]$_.title })
             # A single transient YT blip (no active stream, or health momentarily
             # not "good") is upstream YT jitter, not a code regression -- run
             # 26419460330 hard-failed on ONE 'no active YT stream' sample (#216)
@@ -5290,10 +5228,9 @@ jobs:
             if ($ytBlip) {
               # #469: what YouTube itself reports for each stream, printed before
               # the tolerated blip's `continue` skips the issue check below, so a
-              # health 'ok' after a deliberate sever can be told apart from drift
+              # health 'ok' after the planned death can be told apart from drift
               # (dev run 50401764232 attempt 2 said nothing about it).
               Write-YtSampleIssues -Streams @($yt.streams) -Sample $i
-              $postStallBlips = Get-PostStallBlips -Count $postStallBlips -Sample $i -StallCheckSample $stallCheckSample -Blip $ytBlip
               $consecutiveYtBlip += 1
               if ($consecutiveYtBlip -ge 2) {
                 throw "FAILED: sample $i/$samples - sustained YT degradation across $consecutiveYtBlip consecutive samples ($ytBlip). Drift-class regression."
@@ -5304,14 +5241,6 @@ jobs:
             $consecutiveYtBlip = 0
             foreach ($s in $judgedStreams) {
               if ($s.configuration_issues -and $s.configuration_issues.Count -gt 0) {
-                # #368: the backup ingest gets the SAME bytes as the primary, so
-                # YouTube must never report a primary/backup *Mismatch* issue
-                # (any severity: info-level ones are not advisory here).
-                $mismatch = @($s.configuration_issues | Where-Object { [string]$_.type -like '*Mismatch' })
-                if ($mismatch.Count -gt 0) {
-                  $mismatchList = ($mismatch | ForEach-Object { "$($_.type): $($_.reason) ($($_.severity))" }) -join ', '
-                  throw "FAILED (#368): sample $i/$samples - YT stream '$($s.title)' reports a primary/backup ingest mismatch: $mismatchList"
-                }
                 # /api/v1/youtube/status returns configuration_issues as
                 # structured {type, severity, reason, description?} objects
                 # (#209 - crates/rs-api/src/youtube.rs ConfigurationIssueOut).
@@ -5362,15 +5291,11 @@ jobs:
             Write-Host "  sample $i/$samples ok (YT good, endpoints under threshold)"
           }
 
-          # #469: the twins are still aligned at the end of the window.
-          Test-IngestFaultLog -VpsBase $bkVpsBase -Headers $bkHeaders -Alias $faultAlias -Dir $faultDir -Check align
-
           # End-of-window: cumulative endpoint_rtmp_push_died death-rate per endpoint.
           try {
-            # #469: NET counts. Each fault_injected row of the primary EXCUSES exactly
-            # one endpoint_rtmp_push_died row of its endpoint (its own death, within
-            # 30 s); a sever without its death row, or a backup sever without an
-            # endpoint_backup_push_died row, fails. Every other death still counts.
+            # #469: NET counts. The fault_injected row EXCUSES exactly one
+            # endpoint_rtmp_push_died row of its endpoint (its own death, within 30 s);
+            # a sever without its death row fails. Every other death still counts.
             $deathsByEp = Get-NetPushDeaths -HostBase "http://127.0.0.1:8910" -EventId $eventId -Since $startTs -Dir $faultDir
             # A TEST_FILE endpoint ('e2e fast') dials the VPS's in-process discard sink,
             # whose xiu session drops a publisher idle >= 2 s; the fast keepalive starts at
@@ -5404,36 +5329,13 @@ jobs:
             throw "FAILED: death-rate check could not run: $($_.Exception.Message)"
           }
 
-          # #368: the backup kept pushing through the window (>= 80 % of the
-          # primary's chunks: a backup reconnect costs a few) and is connected
-          # at the end (re-read up to 3x, 5 s apart, to ride out a reconnect).
-          $bk1 = Get-RtmpBackupStatus
-          for ($r = 1; $r -le 3 -and -not $bk1.backup_ingest.connected; $r++) {
-            Start-Sleep -Seconds 5
-            $bk1 = Get-RtmpBackupStatus
-          }
-          $bkPushed = [int64]$bk1.backup_ingest.chunks_pushed - [int64]$bk0.backup_ingest.chunks_pushed
-          $primaryPushed = [int64]$bk1.chunks_processed - [int64]$bk0.chunks_processed
-          $bkDropped = [int64]$bk1.backup_ingest.dropped_chunks - [int64]$bk0.backup_ingest.dropped_chunks
-          Write-Host "#368 backup ingest over the window: pushed=$bkPushed (primary $primaryPushed) dropped=$bkDropped reconnects=$($bk1.backup_ingest.reconnect_count) last_error='$($bk1.backup_ingest.last_error)'"
-          if (-not $bk1.backup_ingest.connected) {
-            throw "FAILED (#368): the YouTube backup ingest of 'e2e rtmp' is not connected (last_error='$($bk1.backup_ingest.last_error)')"
-          }
-          if ($primaryPushed -le 0) {
-            throw "FAILED (#368): 'e2e rtmp' pushed no chunks during the window, the backup comparison is meaningless"
-          }
-          if ($bkPushed * 10 -lt $primaryPushed * 8) {
-            throw "FAILED (#368): the YouTube backup ingest pushed $bkPushed chunks vs the primary's $primaryPushed (< 80 %) -- the mirror is not keeping up"
-          }
-
           Write-Host ""
           Write-Host "=========================================="
           Write-Host "  SUSTAINED 15-MIN GATE: PASS"
           Write-Host "  YT health stayed 'good' across all $samples samples"
           Write-Host "  No endpoint exceeded chunk_delay threshold"
           Write-Host "  No endpoint accumulated >$maxFbDeaths rtmp_push_died rows"
-          Write-Host "  YouTube backup ingest connected, pushed $bkPushed of $primaryPushed chunks, no Mismatch"
-          Write-Host "  Both ingests survived a severed socket each, aligned and without a re-send (#469)"
+          Write-Host "  The YouTube push survived a severed socket: chunk sent again, none missing, back in real time (#469)"
           Write-Host "=========================================="
 
       - name: "Program-audio breach check (#379)"

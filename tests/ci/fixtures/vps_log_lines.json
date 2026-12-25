@@ -12,10 +12,10 @@
   },
   "fault_injected": {
     "alias": "e2e rtmp",
-    "ingest": "backup",
+    "ingest": "primary",
     "last_pushed_chunk_id": 2833,
     "unix_ms": 1793139512345,
-    "line": "fault_injected alias=e2e rtmp ingest=backup last_pushed_chunk_id=2833 unix_ms=1793139512345 (#469)"
+    "line": "fault_injected alias=e2e rtmp ingest=primary last_pushed_chunk_id=2833 unix_ms=1793139512345 (#469)"
   },
   "backup_carries": {
     "alias": "e2e rtmp",
