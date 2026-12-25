@@ -22,7 +22,10 @@ measurement.
   {session_id, broadcast_id}`. `409 {error:"busy", holder:{session_id, requester}}` while
   another session holds the rig; `429 quota` over the rolling-24 h budget
   (`av_gate.daily_quota_budget`, default 4000, ~400 per session) and `429 project_quota`
-  when the project bucket shared with the health polling has < 400 left; `409
+  when the project bucket shared with the health polling has < 400 left; `429
+  {error:"youtube_limit", retry_after:3600, state:"failed", ...}` when YouTube takes no
+  new broadcast from the channel for now (`userRequestsExceedRateLimit`, #479: seen after
+  about 31 new ones in 24 h or 48 in 48 h; YouTube names no time); `409
   {error:"cleanup_pending", sessions}` while an earlier teardown is being retried; `502
   {session_id, state:"failed", reason}` when a step BEFORE the event start failed
   (stream lookup, broadcast insert, bind, recording the event; already torn down);

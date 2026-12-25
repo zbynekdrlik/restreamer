@@ -12,7 +12,9 @@ use crate::av_gate::Holder;
 
 async fn start_fails(h: &Harness, id: &str) -> AvGateSessionRow {
     match h.create(id).await {
-        CreateOutcome::StartFailed { session_id, reason } => {
+        CreateOutcome::StartFailed {
+            session_id, reason, ..
+        } => {
             assert_eq!(session_id, id);
             let row = h.row(id).await;
             assert_eq!(row.state, "failed");

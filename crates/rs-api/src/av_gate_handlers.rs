@@ -46,6 +46,10 @@ use crate::state::AppState;
 /// A shorter token file is treated as not provisioned.
 pub const MIN_TOKEN_CHARS: usize = 32;
 
+/// When a caller may try again after YouTube refused a new broadcast (#479).
+/// Our choice, not a promise: YouTube names no time.
+const BROADCAST_LIMIT_RETRY_SECS: u32 = 3_600;
+
 pub(crate) type Peer = Option<Extension<ConnectInfo<SocketAddr>>>;
 
 #[derive(Debug, Deserialize)]
@@ -230,7 +234,29 @@ pub async fn create(
             })),
         )
             .into_response(),
-        CreateOutcome::StartFailed { session_id, reason } => (
+        CreateOutcome::StartFailed {
+            session_id,
+            reason,
+            broadcast_limit: true,
+        } => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, BROADCAST_LIMIT_RETRY_SECS.to_string())],
+            Json(json!({
+                "error": "youtube_limit",
+                "detail": "YouTube takes no new broadcast from this channel for now. It does \
+                           not say until when; it can last up to a day.",
+                "session_id": session_id,
+                "state": SessionState::Failed,
+                "reason": reason,
+                "retry_after": BROADCAST_LIMIT_RETRY_SECS,
+            })),
+        )
+            .into_response(),
+        CreateOutcome::StartFailed {
+            session_id,
+            reason,
+            broadcast_limit: false,
+        } => (
             StatusCode::BAD_GATEWAY,
             Json(json!({
                 "session_id": session_id,
