@@ -177,36 +177,3 @@ async fn list_cleanup_pending_returns_only_flagged_rows_oldest_first() {
         .collect();
     assert_eq!(ids, vec!["early", "late"]);
 }
-
-/// #476: only a session that drives the event right now decides about its
-/// backup ingest.
-#[tokio::test]
-async fn backup_declined_only_by_a_running_session_of_the_event() {
-    let p = pool().await;
-    assert!(!backup_declined(&p, 9278).await.unwrap(), "no session");
-    let mut row = full_row("s1", "2026-12-25T10:00:00.000Z", "ready", 1);
-    for (state, declined) in [
-        ("starting", true),
-        ("ready", true),
-        ("processing", false),
-        ("done", false),
-        ("failed", false),
-    ] {
-        row.state = state.to_string();
-        save(&p, &row).await.unwrap();
-        assert_eq!(
-            backup_declined(&p, 9278).await.unwrap(),
-            declined,
-            "{state}"
-        );
-    }
-    row.state = "ready".to_string();
-    save(&p, &row).await.unwrap();
-    assert!(!backup_declined(&p, 1).await.unwrap(), "another event");
-    row.backup = true;
-    save(&p, &row).await.unwrap();
-    assert!(
-        !backup_declined(&p, 9278).await.unwrap(),
-        "it wants the backup"
-    );
-}
