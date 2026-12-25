@@ -18,6 +18,7 @@ fn full_row(id: &str, created_at: &str, state: &str, units: i64) -> AvGateSessio
         broadcast_id: Some("bc-1".to_string()),
         stream_id: Some("st-1".to_string()),
         event_id: Some(9278),
+        backup: false,
         went_live: true,
         cleanup_pending: true,
         broadcast_done: true,
@@ -47,6 +48,10 @@ async fn new_starting_row_round_trips_with_empty_optionals() {
     let p = pool().await;
     let row = AvGateSessionRow::new_starting("s2", "restreamer-ci", "t", "2026-10-06T10:00:00Z");
     assert_eq!(row.state, "starting");
+    assert!(
+        row.backup,
+        "the backup ingest runs unless a caller declines it"
+    );
     assert!(!row.went_live);
     assert!(!row.cleanup_pending);
     assert!(!row.broadcast_done && !row.event_stopped && !row.event_done);

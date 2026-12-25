@@ -44,8 +44,20 @@ pub(crate) struct VpsEndpointSwitches {
 }
 
 impl VpsEndpointSwitches {
-    /// The switches of an endpoint of event `event_name`.
-    pub(crate) fn for_event(config: &Config, event_name: &str) -> Self {
+    /// The switches of the endpoints of the event being delivered: its config
+    /// ones, and for the CI event the choice of the A/V-gate session that runs
+    /// it (`"backup": false` = only the primary ingest, #476).
+    pub(crate) async fn for_delivery(
+        _pool: &sqlx::SqlitePool,
+        config: &Config,
+        _event_id: i64,
+        event_name: &str,
+    ) -> Self {
+        Self::for_event(config, event_name)
+    }
+
+    /// The switches the config gives event `event_name`.
+    fn for_event(config: &Config, event_name: &str) -> Self {
         let ci_event = fault_injection_enabled(event_name, &config.av_gate.event_name);
         Self {
             // #470: the owner keeps the backup off on both boxes. The CI event
@@ -528,6 +540,45 @@ mod tests {
             !fault_injection_enabled("", ""),
             "an unset CI event name arms nothing"
         );
+    }
+
+    /// #476: a session that declined the backup runs the CI event on the
+    /// primary alone, whatever the config says. Only while it drives the event:
+    /// once it waits for its video, another run may own the event.
+    #[tokio::test]
+    async fn a_running_session_can_decline_the_backup() {
+        use rs_core::db::av_gate::{AvGateSessionRow, save};
+        let pool = rs_core::db::create_memory_pool().await.unwrap();
+        rs_core::db::run_migrations(&pool).await.unwrap();
+        let mut config = Config::for_testing();
+        config.av_gate.event_name = "E2E-Test".to_string();
+        config.delivery.youtube_backup_ingest = true;
+        let backup = async |id: i64, name: &str| {
+            let s = VpsEndpointSwitches::for_delivery(&pool, &config, id, name).await;
+            assert_eq!(s.fault_injection, name == "E2E-Test");
+            s.youtube_backup_ingest
+        };
+        assert!(backup(9, "E2E-Test").await, "no session");
+        let mut row = AvGateSessionRow::new_starting("s", "r", "t", "2026-12-25T10:00:00.000Z");
+        row.event_id = Some(9);
+        save(&pool, &row).await.unwrap();
+        assert!(backup(9, "E2E-Test").await, "a session that wants it");
+        row.backup = false;
+        for (state, on) in [
+            ("starting", false),
+            ("ready", false),
+            ("processing", true),
+            ("done", true),
+            ("failed", true),
+        ] {
+            row.state = state.to_string();
+            save(&pool, &row).await.unwrap();
+            assert_eq!(backup(9, "E2E-Test").await, on, "{state}");
+        }
+        row.state = "ready".to_string();
+        save(&pool, &row).await.unwrap();
+        assert!(backup(10, "E2E-Test").await, "a session of another event");
+        assert!(backup(9, "Sunday").await, "never a real event");
     }
 
     /// #444: the custom server URL travels to the VPS on init AND add, and

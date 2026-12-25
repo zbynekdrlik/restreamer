@@ -120,6 +120,7 @@ fn the_view_carries_every_row_field() {
         broadcast_id: Some("b".to_string()),
         stream_id: Some("st".to_string()),
         event_id: Some(1),
+        backup: false,
         went_live: true,
         cleanup_pending: true,
         broadcast_done: true,
@@ -140,7 +141,7 @@ fn the_view_carries_every_row_field() {
         serde_json::json!({
             "session_id": "s", "state": "done", "requester": "r", "title": "t",
             "broadcast_id": "b", "vod_id": "v", "reason": "why", "quota_units": 9,
-            "cleanup_pending": true,
+            "backup": false, "cleanup_pending": true,
             "timestamps": {"created": "c", "ready": "r1", "stop_requested": "s1",
                            "processing": "p1", "finished": "f1"}
         })

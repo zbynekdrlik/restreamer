@@ -474,6 +474,7 @@ impl Harness {
             id.to_string(),
             "camera-box".to_string(),
             "gate title".to_string(),
+            true,
         )
         .await
     }

@@ -759,7 +759,7 @@ impl DeliveryOrchestrator {
         let switches = crate::youtube_key_setting::switches_per_endpoint(
             &self.pool,
             &endpoints,
-            VpsEndpointSwitches::for_event(&self.config, event_name),
+            VpsEndpointSwitches::for_delivery(&self.pool, &self.config, event_id, event_name).await,
         )
         .await;
         let init_body = serde_json::json!({
