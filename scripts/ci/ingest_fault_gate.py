@@ -15,10 +15,13 @@ judges what the VPS did with it.
             the handler logs the sever;
           - no chunk id missing over the whole log, the severed one included;
           - no eviction gap after the sever, and >= --min-after pushes there;
-          - the push was back within seconds (BACK_MS) and ends in real time
-            again: the last --min-after pushes start at most REAL_TIME_MS later
-            against their wire ts than the last push before the sever did, and
-            spread by at most that.
+          - the wire goes on where the sever cut it: the re-sent chunk does not go
+            back over what the dead session sent, and no later chunk steps away
+            from the one before it (unless a real death made it a re-send);
+          - the push was back within seconds (BACK_MS, a jump ahead on the wire
+            counted: the push sleeps it out) and ends in real time again: the last
+            --min-after pushes start within REAL_TIME_MS of where the last push
+            before the sever did against their wire ts, and spread by at most that.
   severed The host `/api/v1/youtube/status` answer of one sample between the sever
           and the log check: prints the active streams of the severed alias that
           YouTube only grades 'ok' instead of 'good', which it does for a while
@@ -50,13 +53,13 @@ GAP_TARGET = "log_buffer::gap"
 # rs-delivery chunk_push_log.rs `chunk_push_line`; the alias may hold spaces.
 CHUNK_PUSH = re.compile(
     r"^chunk_push alias=(?P<alias>.+?) ingest=primary "
-    r"chunk_id=(?P<id>\d+|-) first_ts=(?P<first>\d+) last_ts=\d+ "
+    r"chunk_id=(?P<id>\d+|-) first_ts=(?P<first>\d+) last_ts=(?P<last>\d+) "
     r"start_unix_ms=(?P<start>\d+) "
 )
 # rs-delivery ingest_fault.rs `fault_injected_line`.
 FAULT = re.compile(
     r"^fault_injected alias=(?P<alias>.+?) ingest=primary "
-    r"last_pushed_chunk_id=(?P<id>-?\d+|-) unix_ms=(?P<ms>\d+) \(#469\)$"
+    r"last_pushed_chunk_id=(?P<id>-?\d+) unix_ms=(?P<ms>\d+) \(#469\)$"
 )
 # rs-delivery chunk_push_log.rs `resend_line`.
 RESEND = re.compile(
@@ -69,7 +72,8 @@ RESEND = re.compile(
 BACK_MS = 10_000
 # A pusher in real time starts every chunk at the same wall-clock offset from its
 # wire ts (24 ms of spread in dev run 50273021417). After a reconnect it catches up
-# at most at 1.2x, so a 10 s delay is gone after about a minute.
+# at most at 1.2x, so a 10 s delay is gone after about a minute. The same bound holds
+# for a step of the wire ts between two chunks (one frame in a healthy stream).
 REAL_TIME_MS = 500
 # Issues that may stand next to the grade 'ok' after a planned death (#476).
 GRADE_NOTES = frozenset({"typeUnspecified", "audioBitrateLow"})
@@ -89,14 +93,28 @@ class InputError(Exception):
 class Push:
     line: int  # index in log order
     chunk: int
-    offset: int  # start_unix_ms - first_ts: constant while the push keeps real time
+    start: int  # wall clock (unix ms) of its first try
+    first: int  # wire ts of its first media tag
+    last: int  # and of its highest one
+
+    @property
+    def offset(self) -> int:
+        """Constant while the push keeps real time."""
+        return self.start - self.first
+
+
+@dataclass(frozen=True)
+class Sever:
+    line: int  # index in log order
+    pushed: int  # the last chunk id that had gone out
+    ms: int  # wall clock (unix ms)
 
 
 @dataclass
 class LogFacts:
     """What the VPS log says about one endpoint, in log order."""
 
-    faults: list[tuple[int, int | None]] = field(default_factory=list)  # (index, last pushed id)
+    faults: list[Sever] = field(default_factory=list)
     pushes: list[Push] = field(default_factory=list)
     resends: list[tuple[int, int]] = field(default_factory=list)  # (index, chunk id)
     gaps: list[int] = field(default_factory=list)  # index of evicted-entries lines
@@ -130,10 +148,11 @@ def collect(messages: list[tuple[str, str]], alias: str) -> LogFacts:
             facts.gaps.append(i)
         elif m := CHUNK_PUSH.match(msg):
             if m["alias"] == alias and m["id"] != "-":
-                facts.pushes.append(Push(i, int(m["id"]), int(m["start"]) - int(m["first"])))
+                facts.pushes.append(Push(i, int(m["id"]), int(m["start"]), int(m["first"]),
+                                         int(m["last"])))
         elif m := FAULT.match(msg):
             if m["alias"] == alias:
-                facts.faults.append((i, None if m["id"] == "-" else int(m["id"])))
+                facts.faults.append(Sever(i, int(m["id"]), int(m["ms"])))
         elif m := RESEND.match(msg):
             if m["alias"] == alias:
                 facts.resends.append((i, int(m["id"])))
@@ -151,37 +170,63 @@ def missing_chunks(facts: LogFacts) -> list[int]:
     return sorted(out)
 
 
-def severed_chunks(facts: LogFacts, at: int, last: int | None) -> list[int]:
+def severed_chunks(facts: LogFacts, sever: Sever) -> list[int]:
     """The re-sent ids that can be the severed chunk itself; a later one belongs to a
-    later (real) death. Without the last pushed id: the first re-send after the
-    fault line."""
-    if last is None:
-        return [cid for i, cid in facts.resends if i > at][:1]
-    return sorted({cid for _, cid in facts.resends if last < cid <= last + SEVERED_SPAN})
+    later (real) death."""
+    return sorted({cid for _, cid in facts.resends
+                   if sever.pushed < cid <= sever.pushed + SEVERED_SPAN})
 
 
-def judge_return(facts: LogFacts, failed: int, at: int, min_after: int) -> tuple[list[str], dict]:
+def judge_wire(facts: LogFacts, failed: int, sever: Sever, offset: int) -> tuple[list[str], int]:
+    """The wire timestamps from the severed chunk on, and how far the re-sent chunk
+    jumped against the point the push had reached at the sever (`offset`: wall clock
+    minus wire ts of the push before it). The dead session sent up to that point."""
+    fails = []
+    jump = 0
+    resent = next((p for p in facts.pushes if p.chunk == failed), None)
+    if resent is not None:  # else it is a missing chunk
+        jump = resent.first - (sever.ms - offset)
+        if jump < -REAL_TIME_MS:
+            fails.append(f"the re-sent chunk {failed} went {-jump} ms back on the wire, over what "
+                         "the dead session had already sent")
+    again = {cid for _, cid in facts.resends}
+    after = [p for p in facts.pushes if p.chunk >= failed]
+    steps = [(b.chunk, b.first - a.last) for a, b in zip(after, after[1:])
+             if b.chunk == a.chunk + 1 and b.chunk not in again]
+    torn = [f"{step} ms before chunk {cid}" for cid, step in steps if abs(step) > REAL_TIME_MS]
+    if torn:
+        fails.append(f"the wire ts step away between two chunks after the sever (max "
+                     f"{REAL_TIME_MS} ms): {', '.join(torn[:3])}")
+    return fails, jump
+
+
+def judge_return(facts: LogFacts, failed: int, sever: Sever,
+                 min_after: int) -> tuple[list[str], dict]:
     """The push after the sever: back within seconds, then in real time again. The
     failed chunk's own line counts for neither: it starts at its first, dead try."""
-    before = [p for p in facts.pushes if p.chunk < failed and p.line < at]
+    before = [p for p in facts.pushes if p.chunk < failed and p.line < sever.line]
     after = [p for p in facts.pushes if p.chunk > failed]
     if not before:
         return ["no push before the sever: nothing to compare the push after it with"], {}
     if len(after) < min_after:
         return [f"only {len(after)} chunk(s) went out after the severed one (need >= "
                 f"{min_after}): the push did not come back"], {}
-    late = [p.offset - before[-1].offset for p in after]
+    offset = before[-1].offset
+    fails, jump = judge_wire(facts, failed, sever, offset)
+    late = [p.offset - offset for p in after]
+    behind = max(late) + max(jump, 0)
     settled = late[-min_after:]
+    off = max(settled, key=abs)
     spread = max(settled) - min(settled)
-    fails = []
-    if max(late) > BACK_MS:
-        fails.append(f"the push fell {max(late) / 1000:.1f} s behind after the sever (max "
+    if behind > BACK_MS:
+        fails.append(f"the push fell {behind / 1000:.1f} s behind after the sever (max "
                      f"{BACK_MS // 1000} s): it was not back within seconds")
-    if max(settled) > REAL_TIME_MS or spread > REAL_TIME_MS:
+    if abs(off) > REAL_TIME_MS or spread > REAL_TIME_MS:
         fails.append(f"the push does not keep real time after the sever: its last {min_after} "
-                     f"chunks started up to {max(settled)} ms late and drifted {spread} ms against "
-                     f"the wire ts (max {REAL_TIME_MS})")
-    return fails, {"behind_ms": max(late), "settled_late_ms": max(settled), "spread_ms": spread}
+                     f"chunks started up to {off} ms late and drifted {spread} ms against the "
+                     f"wire ts (max {REAL_TIME_MS})")
+    return fails, {"behind_ms": behind, "wire_jump_ms": jump, "settled_late_ms": off,
+                   "spread_ms": spread}
 
 
 def judge_log(facts: LogFacts, alias: str, min_after: int) -> tuple[list[str], dict]:
@@ -197,18 +242,18 @@ def judge_log(facts: LogFacts, alias: str, min_after: int) -> tuple[list[str], d
                      "need exactly one: the sever never reached the VPS, its line was evicted, "
                      "or something severed the ingest again")
         return fails, summary
-    at, last = facts.faults[0]
-    if any(g > at for g in facts.gaps):
+    sever = facts.faults[0]
+    if any(g > sever.line for g in facts.gaps):
         fails.append("the VPS log lost entries after the sever (eviction gap): the window after "
                      "it is incomplete, so nothing after it can be judged")
         return fails, summary
-    resent = severed_chunks(facts, at, last)
+    resent = severed_chunks(facts, sever)
     summary["resent"] = resent
     if not resent:
         fails.append("no \"re-sending the failed chunk\" line for the chunk the sever killed: "
                      "its rest is missing on YouTube (#368)")
         return fails, summary
-    return_fails, numbers = judge_return(facts, resent[0], at, min_after)
+    return_fails, numbers = judge_return(facts, resent[0], sever, min_after)
     return fails + return_fails, summary | numbers
 
 

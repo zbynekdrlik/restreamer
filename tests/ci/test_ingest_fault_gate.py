@@ -51,11 +51,11 @@ def push(cid: int, first_ts: int, alias: str = ALIAS, late_ms: int = 0) -> tuple
             f"end_unix_ms={start + 990}")
 
 
-def fault(last: int | str, alias: str = ALIAS, unix_ms: int | None = None) -> tuple[str, str]:
+def fault(last: int, alias: str = ALIAS, unix_ms: int | None = None) -> tuple[str, str]:
     """ingest_fault.rs `fault_injected_line` (golden: `fault_injected`). The sever
-    lands in the middle of the chunk after the last pushed one."""
+    lands SENT_MS into the chunk after the last pushed one."""
     if unix_ms is None:
-        unix_ms = WALL0 + ts(8 if last == "-" else int(last)) + 3000
+        unix_ms = WALL0 + ts(last) + 2000 + SENT_MS
     return ("rs_delivery::api_fault", f"fault_injected alias={alias} ingest=primary "
             f"last_pushed_chunk_id={last} unix_ms={unix_ms} (#469)")
 
@@ -121,10 +121,11 @@ def log_cases(tmp: Path) -> None:
     check("log: one sever, the chunk re-sent, real time again -> pass", code == 0, (code, err))
     check("log: the summary holds the numbers", out == {
         "alias": ALIAS, "pushed": 40, "missing": 0, "resent": [9], "behind_ms": 700,
-        "settled_late_ms": 0, "spread_ms": 0}, out)
+        "wire_jump_ms": 0, "settled_late_ms": 0, "spread_ms": 0}, out)
 
     resend_cases(tmp)
     return_cases(tmp)
+    wire_cases(tmp)
 
     code, _, err = run_log(tmp, [x for x in good_log() if x != fault(8)])
     check("log: no fault line -> fail", code == 1
@@ -168,11 +169,11 @@ def log_cases(tmp: Path) -> None:
 def resend_cases(tmp: Path) -> None:
     """#368: the severed chunk is sent again. Keyed on chunk ids: the push task can log
     its re-send a moment before the handler logs the sever."""
-    def with_resend(*cids: int, before: bool = False, last: int | str = 8):
+    def with_resend(*cids: int, before: bool = False):
         lines = [x for x in good_log() if x != resend(9)]
         i = lines.index(fault(8)) + (0 if before else 1)
         lines[i:i] = [resend(c) for c in cids]
-        return [fault(last) if x == fault(8) else x for x in lines]
+        return lines
 
     for name, lines, ok in (
             ("no re-send at all", with_resend(), False),
@@ -182,10 +183,7 @@ def resend_cases(tmp: Path) -> None:
              with_resend(10), True),
             ("only a LATER real death's chunk", with_resend(14), False),
             ("only the last chunk pushed before the sever", with_resend(8), False),
-            ("only an older chunk", with_resend(5), False),
-            ("no last pushed id, the re-send after the fault line", with_resend(9, last="-"), True),
-            ("no last pushed id, the re-send before the fault line",
-             with_resend(9, before=True, last="-"), False)):
+            ("only an older chunk", with_resend(5), False)):
         code, _, err = run_log(tmp, lines)
         check(f"re-send: {name} -> {'pass' if ok else 'fail'}", code == (0 if ok else 1)
               and ("for the chunk the sever killed" in err) != ok, (code, err))
@@ -213,6 +211,10 @@ def return_cases(tmp: Path) -> None:
     check("return: never caught up -> fail", code == 1
           and "does not keep real time after the sever" in err
           and out["settled_late_ms"] == 1500 and out["spread_ms"] == 0, (code, out, err))
+    code, out, err = run_log(tmp, good_log({c: -1500 for c in range(10, 41)}))
+    check("return: always 1.5 s ahead of real time -> fail", code == 1
+          and "does not keep real time after the sever" in err
+          and out["settled_late_ms"] == -1500, (code, out, err))
     code, out, err = run_log(tmp, good_log({c: -200 * (c - 10) for c in range(10, 41)}))
     check("return: too fast at the end -> fail", code == 1
           and "drifted 800 ms" in err, (code, out, err))
@@ -235,6 +237,42 @@ def return_cases(tmp: Path) -> None:
     code, _, err = run_log(tmp, [GAP] + good_log()[8:])
     check("return: no push before the sever (evicted) -> fail", code == 1
           and "nothing to compare" in err, (code, err))
+
+
+def wire_cases(tmp: Path) -> None:
+    """The wire goes on where the sever cut it. Every push here starts in real time
+    against its own wire ts, so the lateness alone shows nothing."""
+    def from_9(jump: int) -> list[tuple[str, str]]:
+        """The re-sent chunk 9 and all after it, `jump` ms off the cut."""
+        lines = good_log()[:10] + [push(9, ts(9) + SENT_MS + jump, late_ms=-SENT_MS - jump)]
+        return lines + [push(c, ts(c) + SENT_MS + jump) for c in range(10, 41)]
+
+    for name, jump, reason in (
+            ("20 s ahead, the push sleeps it out", 20_000, "the push fell 20.0 s behind"),
+            ("back over what the dead session sent", -SENT_MS,
+             "the re-sent chunk 9 went 1000 ms back on the wire")):
+        code, out, err = run_log(tmp, from_9(jump))
+        check(f"wire: the re-send {name} -> fail", code == 1 and reason in err
+              and out["wire_jump_ms"] == jump, (code, out, err))
+    for jump in (-500, 500):
+        code, out, err = run_log(tmp, from_9(jump))
+        check(f"wire: the re-send {jump} ms off the cut -> pass", code == 0
+              and out["wire_jump_ms"] == jump, (code, out, err))
+
+    def from_20(jump: int) -> list[tuple[str, str]]:
+        """The wire jumps between chunk 19 and 20, long after the sever."""
+        return [push(c, ts(c) + SENT_MS + jump) if (c := chunk_of(x) or 0) >= 20 else x
+                for x in good_log()]
+
+    for jump in (3000, -3000):
+        code, _, err = run_log(tmp, from_20(jump))
+        check(f"wire: a step of {jump} ms between two later chunks -> fail", code == 1
+              and f"{jump + 20} ms before chunk 20" in err, (code, err))
+    late_death = from_20(800)
+    late_death.insert(late_death.index(push(20, ts(20) + SENT_MS + 800)), resend(20))
+    code, _, err = run_log(tmp, late_death)
+    check("wire: a later real death re-sends its chunk after the part it sent -> pass",
+          code == 0, (code, err))
 
 
 def chunk_of(line: tuple[str, str]) -> int | None:
@@ -316,8 +354,9 @@ def golden_cases() -> None:
           and cp["last_ts"] == cp["first_ts"] + 1980, cp)
     m = gate.CHUNK_PUSH.match(cp["line"])
     check("golden: the gate parses the chunk_push line", m is not None
-          and (m["alias"], m["id"], m["first"], m["start"])
-          == (cp["alias"], str(cp["chunk_id"]), str(cp["first_ts"]), str(cp["start_unix_ms"])), cp)
+          and [m[k] for k in ("alias", "id", "first", "last", "start")]
+          == [str(cp[k]) for k in ("alias", "chunk_id", "first_ts", "last_ts", "start_unix_ms")],
+          cp)
     check("golden: the fault_injected fixture is the Rust line",
           fault(fi["last_pushed_chunk_id"], fi["alias"], fi["unix_ms"])[1] == fi["line"], fi)
     m = gate.FAULT.match(fi["line"])
