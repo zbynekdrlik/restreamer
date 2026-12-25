@@ -140,7 +140,7 @@ pub async fn add_endpoint_to_delivery(
     let switches = crate::youtube_key_setting::switches_per_endpoint(
         pool,
         std::slice::from_ref(&ep),
-        VpsEndpointSwitches::for_delivery(pool, config, event_id, &event.name).await,
+        VpsEndpointSwitches::for_event(config, &event.name),
     )
     .await[0];
 

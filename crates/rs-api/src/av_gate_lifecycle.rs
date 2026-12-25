@@ -155,7 +155,6 @@ pub(crate) async fn create_session(
     session_id: String,
     requester: String,
     title: String,
-    backup: bool,
 ) -> CreateOutcome {
     if !ctx.registry.is_reconciled() {
         return CreateOutcome::NotReady;
@@ -172,7 +171,6 @@ pub(crate) async fn create_session(
         ctx.registry.release(&session_id);
         return outcome;
     }
-    let _ = backup;
     let row = AvGateSessionRow::new_starting(&session_id, &requester, &title, &now_ts());
     if let Err(e) = store::save(&ctx.pool, &row).await {
         ctx.registry.release(&session_id);
@@ -244,7 +242,6 @@ pub fn spawn_create(
     session_id: String,
     requester: String,
     title: String,
-    backup: bool,
 ) -> JoinHandle<CreateOutcome> {
     tokio::spawn(async move {
         let start = tokio::spawn(create_session(
@@ -253,7 +250,6 @@ pub fn spawn_create(
             session_id.clone(),
             requester,
             title,
-            backup,
         ));
         match start.await {
             Ok(outcome) => outcome,

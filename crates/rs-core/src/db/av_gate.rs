@@ -21,9 +21,6 @@ pub struct AvGateSessionRow {
     pub broadcast_id: Option<String>,
     pub stream_id: Option<String>,
     pub event_id: Option<i64>,
-    /// The event's delivery runs the YouTube backup ingest (#476). False: the
-    /// caller asked for a session on the primary alone.
-    pub backup: bool,
     /// A `live` transition was ATTEMPTED (set before the call, so a lost
     /// response still counts): the broadcast MUST be completed on every exit
     /// path (owner rule, 2026-10-05). False = it never went on air.
@@ -58,7 +55,6 @@ impl AvGateSessionRow {
             broadcast_id: None,
             stream_id: None,
             event_id: None,
-            backup: true,
             went_live: false,
             cleanup_pending: false,
             broadcast_done: false,
@@ -78,7 +74,7 @@ impl AvGateSessionRow {
 
 const COLUMNS: &str = "id, requester, title, state, broadcast_id, stream_id, event_id, went_live, \
      cleanup_pending, broadcast_done, event_stopped, event_done, vod_id, reason, quota_units, created_at, ready_at, stop_requested_at, processing_at, \
-     finished_at, backup";
+     finished_at";
 
 fn row_to_session(r: sqlx::sqlite::SqliteRow) -> AvGateSessionRow {
     AvGateSessionRow {
@@ -89,7 +85,6 @@ fn row_to_session(r: sqlx::sqlite::SqliteRow) -> AvGateSessionRow {
         broadcast_id: r.get("broadcast_id"),
         stream_id: r.get("stream_id"),
         event_id: r.get("event_id"),
-        backup: r.get::<i64, _>("backup") != 0,
         went_live: r.get::<i64, _>("went_live") != 0,
         cleanup_pending: r.get::<i64, _>("cleanup_pending") != 0,
         broadcast_done: r.get::<i64, _>("broadcast_done") != 0,
@@ -114,9 +109,9 @@ pub async fn save(pool: &SqlitePool, s: &AvGateSessionRow) -> Result<()> {
         "INSERT INTO av_gate_sessions (id, requester, title, state, broadcast_id, stream_id, \
              event_id, went_live, cleanup_pending, broadcast_done, event_stopped, event_done, \
              vod_id, reason, quota_units, created_at, ready_at, stop_requested_at, \
-             processing_at, finished_at, backup)
+             processing_at, finished_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
-             ?18, ?19, ?20, ?21)
+             ?18, ?19, ?20)
          ON CONFLICT(id) DO UPDATE SET
              requester = excluded.requester,
              title = excluded.title,
@@ -136,8 +131,7 @@ pub async fn save(pool: &SqlitePool, s: &AvGateSessionRow) -> Result<()> {
              ready_at = excluded.ready_at,
              stop_requested_at = excluded.stop_requested_at,
              processing_at = excluded.processing_at,
-             finished_at = excluded.finished_at,
-             backup = excluded.backup",
+             finished_at = excluded.finished_at",
     )
     .bind(&s.id)
     .bind(&s.requester)
@@ -159,7 +153,6 @@ pub async fn save(pool: &SqlitePool, s: &AvGateSessionRow) -> Result<()> {
     .bind(&s.stop_requested_at)
     .bind(&s.processing_at)
     .bind(&s.finished_at)
-    .bind(i64::from(s.backup))
     .execute(pool)
     .await?;
     Ok(())

@@ -377,7 +377,6 @@ async fn nothing_starts_before_the_boot_reconcile_ran() {
         "s1".to_string(),
         "r".to_string(),
         "t".to_string(),
-        true,
     )
     .await;
     assert_eq!(outcome, CreateOutcome::NotReady);
@@ -396,7 +395,6 @@ async fn a_dropped_create_request_still_runs_the_session_to_its_end() {
         "s1".to_string(),
         "camera-box".to_string(),
         "t".to_string(),
-        true,
     );
     let wait_start = async {
         while !h.rig.called(&format!("start:{EVENT}")) {
@@ -428,7 +426,6 @@ async fn a_start_that_panics_is_reaped() {
         "s1".to_string(),
         "camera-box".to_string(),
         "t".to_string(),
-        true,
     )
     .await
     .unwrap();
@@ -455,7 +452,6 @@ async fn a_create_that_panics_before_the_event_start_is_reaped() {
         "s1".to_string(),
         "camera-box".to_string(),
         "t".to_string(),
-        true,
     )
     .await
     .unwrap();
@@ -480,7 +476,6 @@ async fn spawn_create_returns_the_outcome() {
         "s1".to_string(),
         "camera-box".to_string(),
         "t".to_string(),
-        true,
     )
     .await
     .unwrap();
@@ -523,7 +518,6 @@ async fn a_low_project_bucket_refuses_the_session_and_frees_the_slot() {
         "s1".into(),
         "r".into(),
         "t".into(),
-        true,
     )
     .await;
     assert_eq!(outcome, CreateOutcome::ProjectQuotaLow { remaining: 399 });
@@ -548,7 +542,7 @@ async fn a_project_bucket_with_room_admits_the_session() {
         stream_title: "e2e rtmp".to_string(),
         daily_quota_budget: 4_000,
     });
-    let outcome = create_session(ctx, h.yt(), "s1".into(), "r".into(), "t".into(), true).await;
+    let outcome = create_session(ctx, h.yt(), "s1".into(), "r".into(), "t".into()).await;
     assert!(
         matches!(outcome, CreateOutcome::Created { .. }),
         "{outcome:?}"
@@ -564,7 +558,7 @@ async fn an_event_that_cannot_be_recorded_is_never_started() {
     let create = tokio::spawn({
         let ctx = Arc::clone(&h.ctx);
         let yt = h.yt();
-        async move { create_session(ctx, yt, "s1".into(), "r".into(), "t".into(), true).await }
+        async move { create_session(ctx, yt, "s1".into(), "r".into(), "t".into()).await }
     });
     let at_resolve = async {
         while !h.rig.called("resolve:E2E-Test") {

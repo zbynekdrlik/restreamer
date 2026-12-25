@@ -76,9 +76,6 @@ pub struct SessionView {
     pub vod_id: Option<String>,
     pub reason: Option<String>,
     pub quota_units: i64,
-    /// The session runs the YouTube backup ingest (`"backup": false` = only
-    /// the primary, #476).
-    pub backup: bool,
     /// The teardown failed and is being retried; no new session starts
     /// until it is clean.
     pub cleanup_pending: bool,
@@ -105,7 +102,6 @@ impl From<AvGateSessionRow> for SessionView {
             vod_id: r.vod_id,
             reason: r.reason,
             quota_units: r.quota_units,
-            backup: r.backup,
             cleanup_pending: r.cleanup_pending,
             timestamps: SessionTimestamps {
                 created: r.created_at,
