@@ -103,7 +103,11 @@ pub fn start(api: &ApiConfig, config_dir: &Path, app: Router, state: &Arc<HttpsS
     let token_file = config_dir.join(&acme.token_file);
     let folder = config_dir.join(FOLDER);
     let store = Store::new(&folder).token_in(&token_file);
-    carry_over(&store, &folder, name);
+    match carry_over(&store, &folder, name) {
+        Ok(true) => info!(name, "HTTPS: the certificate of the version before is kept"),
+        Ok(false) => {}
+        Err(why) => warn!("HTTPS: the certificate of the version before is not used: {why}"),
+    }
     let site = Site {
         name: name.to_string(),
         address: address(api),
@@ -118,33 +122,25 @@ pub fn start(api: &ApiConfig, config_dir: &Path, app: Router, state: &Arc<HttpsS
 }
 
 /// Puts the certificate of 0.29 into `store`, once, so that the update asks
-/// for no new one. What it cannot use stays where it is, and a new one is
-/// asked for.
-fn carry_over(store: &Store, folder: &Path, name: &str) {
-    if !matches!(store.certificate(name), Ok(None)) {
-        return;
-    }
+/// for no new one; whether it did. What it cannot use stays where it is, and a
+/// new one is asked for.
+fn carry_over(store: &Store, folder: &Path, name: &str) -> Result<bool, String> {
     let (chain, key) = (folder.join(OLD_CHAIN), folder.join(OLD_KEY));
-    if !chain.exists() && !key.exists() {
-        return;
+    let is_new = !chain.exists() && !key.exists();
+    if is_new || !matches!(store.certificate(name), Ok(None)) {
+        return Ok(false);
     }
     let read =
         |file: &Path| std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()));
-    let carried = read(&chain)
-        .and_then(|chain| Ok(format!("{chain}\n{}", read(&key)?)))
-        .and_then(|pem| Certificate::read(pem, name))
-        .and_then(|certificate| store.keep_certificate(&certificate));
-    if let Err(why) = carried {
-        warn!("HTTPS: the certificate of the version before is not used: {why}");
-        return;
-    }
-    info!(name, "HTTPS: the certificate of the version before is kept");
+    let pem = format!("{}\n{}", read(&chain)?, read(&key)?);
+    store.keep_certificate(&Certificate::read(pem, name)?)?;
     // The key is in the store now and must not lie beside it.
     for file in [chain, key, folder.join(OLD_ACCOUNT)] {
         if let Err(e) = std::fs::remove_file(&file) {
             warn!(file = %file.display(), "HTTPS: an old file is not removed: {e}");
         }
     }
+    Ok(true)
 }
 
 #[cfg(test)]

@@ -266,24 +266,25 @@ fn only_a_usable_certificate_is_carried_over_and_only_once() {
     let (first, second) = (issued(60), issued(80));
     let old = ["acme_account.json", "cert.pem", "key.pem"];
     let store = |dir: &tempfile::TempDir| Store::new(&dir.path().join("acme"));
-    let carry = |dir: &tempfile::TempDir| {
-        carry_over(&store(dir), &dir.path().join("acme"), NAME);
-        store(dir).certificate(NAME).unwrap()
-    };
+    let carry = |dir: &tempfile::TempDir| carry_over(&store(dir), &dir.path().join("acme"), NAME);
 
     // The key of another certificate.
     let dir = before_the_update(&first);
     std::fs::write(dir.path().join("acme/key.pem"), &second.key).unwrap();
-    assert!(carry(&dir).is_none());
+    let error = carry(&dir).unwrap_err();
+    assert!(error.contains("do not belong together"), "{error}");
     assert_eq!(files(&dir), old);
     // One of the two is missing.
-    let dir = before_the_update(&first);
-    std::fs::remove_file(dir.path().join("acme/key.pem")).unwrap();
-    assert!(carry(&dir).is_none());
-    assert_eq!(files(&dir), old[..2]);
-    // A new installation.
+    for (missing, left) in [("key.pem", old[1]), ("cert.pem", old[2])] {
+        let dir = before_the_update(&first);
+        std::fs::remove_file(dir.path().join("acme").join(missing)).unwrap();
+        let error = carry(&dir).unwrap_err();
+        assert!(error.contains(missing), "{error}");
+        assert_eq!(files(&dir), [old[0], left]);
+    }
+    // A new installation: nothing to say.
     let dir = tempfile::tempdir().unwrap();
-    assert!(carry(&dir).is_none());
+    assert_eq!(carry(&dir), Ok(false));
     assert!(!dir.path().join("acme").exists());
 
     // There is a newer one already.
@@ -291,9 +292,13 @@ fn only_a_usable_certificate_is_carried_over_and_only_once() {
     let pem = format!("{}{}", second.chain, second.key);
     let newer = Certificate::read(pem, NAME).unwrap();
     store(&dir).keep_certificate(&newer).unwrap();
-    let kept = carry(&dir).unwrap();
+    assert_eq!(carry(&dir), Ok(false));
+    let kept = store(&dir).certificate(NAME).unwrap().unwrap();
     assert_eq!(format!("{kept:?}"), format!("{newer:?}"));
     assert_eq!(files(&dir).len(), 4, "nothing was touched");
+    std::fs::remove_file(dir.path().join("acme/certificate.sealed")).unwrap();
+    assert_eq!(carry(&dir), Ok(true));
+    assert_eq!(files(&dir), ["certificate.sealed"]);
 }
 
 #[test]
