@@ -118,27 +118,11 @@ baseline-relative, so none of them saw it.
   both tracks (`PusherState::wire_ts`, used in `map_media_tag`). The origin is
   per MAPPING, never per chunk; a per-chunk rebase is the #103 click.
   - A new mapping (connect / re-anchor / a chunk-id gap, #437) sets base =
-    max(last outputs) + 1. Exception (#467): a pusher with a twin ingest
-    (`PusherConfig::keep_mapping_on_reconnect`, both pushers of a YouTube
-    endpoint with a backup) keeps its mapping across a RECONNECT, so the
-    primary and the backup keep putting each chunk at the same wire ts. See
-    `youtube-backup-ingest.md`. The consumer (`TeePusher`, and the backup mirror
-    for its own pusher) calls `RtmpPusher::begin_new_mapping` before a live
-    chunk whose id is not the previous live id + 1 (`ChunkContinuity`): a
-    skipped 2 s chunk is a +2 s source step below the 30 s re-anchor bound,
-    so without it `pace_tag` slept 2 s and YouTube froze (PP 25.11.2026).
-    Only the CONSUMER's gaps are gaps (#467): two twin pushers stay in step
-    only while they map the same tags in the same order, so a chunk one of
-    them does not send is still mapped (`skip_flv_bytes` with its
-    `timeline_skeleton`, `skip_unsent` for the rest of a cut-off push;
-    same `map_media_tag`, same outlier clamp and re-anchor, same per-track
-    bookkeeping `note_output`, but no send, no pacing, no wire span). Every
-    dropped chunk maps, even ahead of the pacing clock (a look-ahead chunk):
-    the next push waits for real time on the twin's timeline. The twins
-    pace on ONE clock (`SharedPacingClock`, the first to anchor fixes it),
-    so a wire ts falls due at the same instant on both. What keeps
-    the mapping on real time is the offers: a loop that re-pushes after a
-    failed push waits for `RtmpPusher::timeline_end_at`.
+    max(last outputs) + 1. The consumer calls `RtmpPusher::begin_new_mapping`
+    before a live chunk whose id is not the previous live id + 1
+    (`ChunkContinuity`): a skipped 2 s chunk is a +2 s source step below the
+    30 s re-anchor bound, so without it `pace_tag` slept 2 s and YouTube froze
+    (PP 25.11.2026).
     Outputs advance PER TAG (#124), so a mid-chunk re-anchor never goes
     backward.
   - It re-pins the origin with `robust_pin`: the min remaining media ts
