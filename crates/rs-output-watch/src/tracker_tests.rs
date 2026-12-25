@@ -81,6 +81,30 @@ fn a_passage_played_again_is_a_repeat() {
     assert_eq!(t.place(), Some(200));
 }
 
+/// The history starts empty when Restreamer restarts during an event, and the
+/// output is minutes behind: its sound is not in there yet. A later verse of
+/// the same song is, and matches. Seen on the archive of 20.12.2026.
+#[test]
+fn a_verse_heard_before_the_history_began_is_no_repeat() {
+    let verse = sound(5, 700);
+    let mut p = sound(1, 4000);
+    p[1000..1700].copy_from_slice(&verse);
+    let (j, t) = jumps(&p, &[&verse, &p[..900]]);
+    assert_eq!(j, []);
+    assert_eq!(t.place(), Some(-700));
+}
+
+/// Over a minute at one place is no verse: that was the program.
+#[test]
+fn a_repeat_after_a_long_match_is_told_even_from_the_start_of_the_history() {
+    let long = sound(5, 3500);
+    let mut p = sound(1, 6000);
+    p[1000..4500].copy_from_slice(&long);
+    let (j, _) = jumps(&p, &[&long, &p[..900]]);
+    assert_eq!(j.len(), 1, "{j:?}");
+    assert_eq!(j[0].kind, Kind::Repeat);
+}
+
 /// The rescue graphic, or a picture that froze; nothing of the program is
 /// lost.
 #[test]
