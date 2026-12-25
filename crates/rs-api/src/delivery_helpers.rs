@@ -48,27 +48,12 @@ impl VpsEndpointSwitches {
     /// ones, and for the CI event the choice of the A/V-gate session that runs
     /// it (`"backup": false` = only the primary ingest, #476).
     pub(crate) async fn for_delivery(
-        pool: &sqlx::SqlitePool,
+        _pool: &sqlx::SqlitePool,
         config: &Config,
-        event_id: i64,
+        _event_id: i64,
         event_name: &str,
     ) -> Self {
-        let mut switches = Self::for_event(config, event_name);
-        // Only the CI event has sessions.
-        if switches.fault_injection {
-            match rs_core::db::av_gate::backup_declined(pool, event_id).await {
-                Ok(true) => {
-                    tracing::info!(
-                        event_id,
-                        "backup ingest off: the A/V-gate session declined it"
-                    );
-                    switches.youtube_backup_ingest = false;
-                }
-                Ok(false) => {}
-                Err(e) => tracing::warn!(event_id, "reading the A/V-gate session failed: {e}"),
-            }
-        }
-        switches
+        Self::for_event(config, event_name)
     }
 
     /// The switches the config gives event `event_name`.

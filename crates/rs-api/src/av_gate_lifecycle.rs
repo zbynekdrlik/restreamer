@@ -172,8 +172,8 @@ pub(crate) async fn create_session(
         ctx.registry.release(&session_id);
         return outcome;
     }
-    let mut row = AvGateSessionRow::new_starting(&session_id, &requester, &title, &now_ts());
-    row.backup = backup;
+    let _ = backup;
+    let row = AvGateSessionRow::new_starting(&session_id, &requester, &title, &now_ts());
     if let Err(e) = store::save(&ctx.pool, &row).await {
         ctx.registry.release(&session_id);
         return CreateOutcome::Internal(format!("saving the session failed: {e}"));

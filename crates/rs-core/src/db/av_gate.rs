@@ -190,20 +190,6 @@ pub async fn list_unfinished(pool: &SqlitePool) -> Result<Vec<AvGateSessionRow>>
     Ok(rows.into_iter().map(row_to_session).collect())
 }
 
-/// True while a session that drives event `event_id` declined the backup
-/// ingest (#476). A `processing` session only waits for its video: another run
-/// may own the event by then.
-pub async fn backup_declined(pool: &SqlitePool, event_id: i64) -> Result<bool> {
-    let n: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM av_gate_sessions \
-         WHERE event_id = ?1 AND backup = 0 AND state IN ('starting', 'ready')",
-    )
-    .bind(event_id)
-    .fetch_one(pool)
-    .await?;
-    Ok(n > 0)
-}
-
 /// Sessions whose teardown failed and must be retried, oldest first.
 pub async fn list_cleanup_pending(pool: &SqlitePool) -> Result<Vec<AvGateSessionRow>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
