@@ -1,8 +1,9 @@
 //! #476: is the resolution of an endpoint's YouTube key variable or fixed?
 //!
 //! On a key fixed to a resolution (2160p) YouTube breaks the finished video
-//! when a dropped ingest returns next to its twin; on a variable key it does
-//! not (measured 24.12.2026). So the dashboard names every such endpoint, and
+//! whenever a dropped ingest returns next to its twin (5 of 5 test broadcasts,
+//! 24.12.2026); a variable key is better, not loss-free (see the rule file
+//! `youtube-backup-ingest.md`). So the dashboard names every such endpoint, and
 //! the backup ingest is not switched on for it.
 //!
 //! A key's setting never changes, so one probe of the connected channels is

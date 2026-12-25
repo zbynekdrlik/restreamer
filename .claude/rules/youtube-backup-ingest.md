@@ -123,16 +123,22 @@ a ~2 s content hole. Three layers fix it; keep all three.
   it rests, chunks only move its mapping, and the primary's calls still take
   their real time, because the consumer runs at their pace. The rest ends at
   once when the twin stops delivering.
-- **The backup ingest needs a YouTube key with VARIABLE resolution** (#476,
-  24.12.2026). On keys fixed to 2160p a returning session broke the video in 5
-  of 5 test broadcasts (one 5 s segment taken from it, about 0.7 s off), on
-  variable keys in 0 of 9, with the same bytes and timing. Staying away until
-  the twin dies is no way out: that takeover loses 3 to 7 s. The church's 4K
-  keys are fixed; the condition for switching the backup on is on #470. A key's
-  resolution cannot be changed, only a new key made. A test of ingest deaths
-  must use the same kind of key as the endpoint it speaks for. About 30 new
-  broadcasts a day exhaust the channel's limit (`userRequestsExceedRateLimit`)
-  and block camera-box's test and ours.
+- **No way of sending tried so far makes a change-over between the ingests
+  loss-free on YouTube** (#476, 25.12.2026, variable keys). Cut 12 to 14 minutes
+  into the broadcast, 5 of 6 videos lost 16 to 124 pictures at one of the two
+  cuts, up to a key frame of the other ingest; cut in the first minutes, 0 of
+  6. The same happens with a bare pusher and stored chunks, so it is not
+  rs-delivery. An ingest that RETURNS can also repeat pictures: two broadcasts
+  got the same bytes and timestamps, one video had 420 repeated, the other
+  none.
+  - So a test of ingest deaths needs a broadcast that has run for 12+ minutes
+    and several broadcasts per variant. The tests behind the 60 s rest cut
+    young broadcasts only.
+  - A key fixed to 2160p is worse still: a returning session broke the video in
+    5 of 5 young broadcasts, on variable keys in 0 of 9 (24.12.2026). A key's
+    resolution cannot be changed, only a new key made.
+  - About 30 new broadcasts a day exhaust the channel's limit
+    (`userRequestsExceedRateLimit`) and block camera-box's test and ours.
   - The app judges the keys itself (`rs-api/src/youtube_key_setting.rs`,
     `GET /youtube/key-settings`): a banner names every fixed key, the endpoint
     list shows each key's verdict, and the backup does not start for a fixed
