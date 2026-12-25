@@ -52,39 +52,6 @@ test("a fixed key shows the banner with the endpoint, the setting and the step t
   await expect(banner).toContainText("YouTube Studi");
   await expect(banner).not.toContainText("YT dobrý");
   await expect(banner).not.toContainText("YT cudzí");
-  await page.screenshot({ path: "test-results/youtube-key-banner.png" });
-  expect(badConsole()).toEqual([]);
-});
-
-test("the endpoint list tells a good, a fixed and an unreadable key apart", async ({
-  page,
-  request,
-}) => {
-  const badConsole = watchConsole(page);
-  const ids: number[] = [];
-  for (const alias of ["YT pevný", "YT dobrý", "YT cudzí"]) {
-    const made = await request.post("http://127.0.0.1:8910/api/v1/endpoints", {
-      data: { alias, service_type: "YT_RTMP", stream_key: `key-${ids.length}` },
-    });
-    ids.push((await made.json()).id);
-  }
-  await request.post("http://127.0.0.1:8910/api/v1/_test/youtube-key-settings", {
-    data: [
-      { endpoint_id: ids[0], alias: "YT pevný", verdict: "fixed", setting: "2160p 30fps" },
-      { endpoint_id: ids[1], alias: "YT dobrý", verdict: "variable", setting: null },
-      { endpoint_id: ids[2], alias: "YT cudzí", verdict: "unknown", setting: null },
-    ],
-  });
-  await page.goto("/settings");
-  await page.locator(".settings-tabs button:has-text('Config')").click();
-  const note = (alias: string) =>
-    page
-      .locator(".endpoints-tab .endpoint-card")
-      .filter({ hasText: alias })
-      .locator('[data-testid="youtube-key-setting"]');
-  await expect(note("YT pevný")).toHaveText("kľúč s pevným rozlíšením 2160p 30fps");
-  await expect(note("YT dobrý")).toHaveText("kľúč v poriadku");
-  await expect(note("YT cudzí")).toHaveText("kľúč sa nedá overiť: kanál nie je pripojený alebo YouTube neodpovedal");
   expect(badConsole()).toEqual([]);
 });
 

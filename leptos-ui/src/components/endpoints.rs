@@ -35,8 +35,6 @@ pub fn EndpointsView() -> impl IntoView {
     let (edit_oauth_id, set_edit_oauth_id) = signal::<Option<i64>>(None);
     let (edit_orig_oauth_id, set_edit_orig_oauth_id) = signal::<Option<i64>>(None);
     let (edit_suggest_none, set_edit_suggest_none) = signal(false);
-    // #476: the resolution setting of each YouTube endpoint's key.
-    let (key_settings, set_key_settings) = signal::<Vec<api::YoutubeKeySetting>>(Vec::new());
     // Set once the operator changes the OAuth dropdown, so a late-arriving
     // auto-suggest probe never overrides an explicit choice.
     let (edit_oauth_touched, set_edit_oauth_touched) = signal(false);
@@ -51,9 +49,6 @@ pub fn EndpointsView() -> impl IntoView {
             // just leaves the dropdown with only the "(unlink)" option.
             if let Ok(g) = api::list_oauth_grants().await {
                 set_grants.set(g);
-            }
-            if let Ok(k) = api::youtube_key_settings().await {
-                set_key_settings.set(k);
             }
         });
     });
@@ -424,11 +419,6 @@ pub fn EndpointsView() -> impl IntoView {
                                             <div class="endpoint-header">
                                                 <strong>{alias.clone()}</strong>
                                                 <span class="service-type">{service_type.clone()}</span>
-                                                {move || key_settings.get().into_iter().find(|k| k.endpoint_id == id).map(|k| view! {
-                                                    <span class="youtube-key-setting" data-testid="youtube-key-setting" data-verdict=k.verdict.clone()>
-                                                        {k.label()}
-                                                    </span>
-                                                })}
                                                 <span class=move || if enabled { "badge active" } else { "badge" }>
                                                     {if enabled { "Enabled" } else { "Disabled" }}
                                                 </span>

@@ -591,8 +591,6 @@ button.danger:hover { background: rgba(220,53,69,0.15); }
 .endpoint-edit-form { display: flex; flex-direction: column; gap: var(--spacing-sm); }
 .endpoint-card { background: var(--bg-card); border: var(--border-w) solid var(--border); border-radius: var(--radius); padding: var(--spacing-md); }
 .endpoint-actions, .event-actions { display: flex; gap: var(--spacing-sm); margin-top: var(--spacing-sm); }
-.youtube-key-setting { font-size: 12px; opacity: 0.8; }
-.youtube-key-setting[data-verdict="fixed"] { color: #f0b429; opacity: 1; font-weight: 700; }
 .service-type { color: var(--border-active); font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 1px; }
 
 /* Tabs (Events / Endpoints) */

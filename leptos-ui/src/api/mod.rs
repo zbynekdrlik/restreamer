@@ -65,9 +65,7 @@ mod fast_delay;
 pub use fast_delay::*;
 pub use control_rooms::*;
 mod oauth;
-pub use oauth::{
-    YoutubeKeySetting, link_endpoint_oauth, list_oauth_grants, oauth_suggest, youtube_key_settings,
-};
+pub use oauth::{link_endpoint_oauth, list_oauth_grants, oauth_suggest};
 mod endpoints;
 pub use endpoints::*;
 
