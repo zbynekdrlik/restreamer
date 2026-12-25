@@ -655,14 +655,6 @@ pub struct DeliveryConfig {
     /// (a plain duration), so it is classified `readable` in CONFIG_INVENTORY.
     #[serde(default = "default_long_stream_warn_secs")]
     pub long_stream_warn_secs: u64,
-    /// #368: also stream every YouTube (YT_RTMP) endpoint to YouTube's BACKUP
-    /// ingest (`b.rtmp.youtube.com/live2?backup=1`, same key), which YouTube
-    /// rolls viewers over to when the primary ingest session drops. On by
-    /// default; `false` is the kill switch (primary only). Carried to the VPS
-    /// per endpoint. Not a credential (a flag): `readable` in
-    /// CONFIG_INVENTORY.
-    #[serde(default = "default_youtube_backup_ingest")]
-    pub youtube_backup_ingest: bool,
     /// #446 (owner decision 6.12.2026): after a deliberate OBS stop (#408,
     /// `source_stopped_deliberately`), when no publisher comes back within
     /// this many seconds, restreamer stops the delivery itself (normal stop
@@ -693,10 +685,6 @@ fn default_long_stream_warn_secs() -> u64 {
     9000
 }
 
-fn default_youtube_backup_ingest() -> bool {
-    true
-}
-
 fn default_source_end_auto_stop_secs() -> u64 {
     1800
 }
@@ -709,7 +697,6 @@ impl Default for DeliveryConfig {
             orphan_detect_grace_secs: default_orphan_detect_grace_secs(),
             orphan_delete_grace_secs: default_orphan_delete_grace_secs(),
             long_stream_warn_secs: default_long_stream_warn_secs(),
-            youtube_backup_ingest: default_youtube_backup_ingest(),
             source_end_auto_stop_secs: default_source_end_auto_stop_secs(),
         }
     }

@@ -520,3 +520,39 @@ fn group_audit_rows_25_in_5min_collapses_to_one() {
     assert_eq!(groups.len(), 1, "all 25 must collapse to one");
     assert_eq!(groups[0].count, 25);
 }
+
+/// #470: the audit log of a real box holds rows whose action no longer exists
+/// (a backup ingest death, a stall of the CI gate). They still load, by id, in
+/// the list and through the action filter, with their text as it was written.
+#[tokio::test]
+async fn rows_of_a_removed_action_still_load() {
+    let pool = create_memory_pool().await.unwrap();
+    run_migrations(&pool).await.unwrap();
+    let old = "endpoint_backup_push_died";
+    assert!(
+        serde_json::from_value::<Action>(serde_json::json!(old)).is_err(),
+        "'{old}' is no action any more"
+    );
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO audit_log (ts, severity, source, endpoint, action, detail) \
+         VALUES ('2026-12-17T10:00:00Z', 'warn', 'vps', 'YT', ?1, '{\"error\":\"Broken pipe\"}') \
+         RETURNING id",
+    )
+    .bind(old)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let by_action = audit::Filter {
+        action: Some(old.to_string()),
+        ..Default::default()
+    };
+    for filter in [audit::Filter::default(), by_action] {
+        let rows = audit::query(&pool, filter).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, old);
+        assert_eq!(rows[0].detail["error"], "Broken pipe");
+    }
+    let row = audit::get_by_id(&pool, id).await.unwrap().expect("by id");
+    assert_eq!(row.action, old);
+}

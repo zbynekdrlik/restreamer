@@ -437,15 +437,15 @@ fn av_gate_defaults_point_into_the_av_gate_dir_beside_the_config() {
     );
 }
 
-/// #368: the YouTube backup ingest is ON unless the config switches it off,
-/// including for a config.json written before the field existed.
+/// #470: a config.json that still has the removed backup-ingest switch (both
+/// boxes) loads, and the other delivery values in it hold.
 #[test]
-fn youtube_backup_ingest_is_on_by_default_and_can_be_switched_off() {
-    assert!(DeliveryConfig::default().youtube_backup_ingest);
-    let old: DeliveryConfig = serde_json::from_str("{}").unwrap();
-    assert!(old.youtube_backup_ingest, "a config without the field");
-    let off: DeliveryConfig = serde_json::from_str(r#"{"youtube_backup_ingest": false}"#).unwrap();
-    assert!(!off.youtube_backup_ingest);
+fn a_config_with_the_removed_backup_ingest_switch_still_loads() {
+    let mut json = serde_json::to_value(Config::for_testing()).unwrap();
+    json["delivery"]["youtube_backup_ingest"] = serde_json::json!(false);
+    json["delivery"]["delivery_delay_secs"] = serde_json::json!(77);
+    let config: Config = serde_json::from_value(json).unwrap();
+    assert_eq!(config.delivery.delivery_delay_secs, 77);
 }
 
 /// #441: the Hetzner capacity fallback order is nbg1, fsn1, hel1, both for a

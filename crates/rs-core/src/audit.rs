@@ -144,29 +144,15 @@ pub enum Action {
     /// looking at the activity feed should immediately see "rust pusher
     /// reconnected" rather than the misleading "ffmpeg died" (#103).
     EndpointRtmpPushDied,
-    /// #368: the YouTube BACKUP ingest mirror of an endpoint lost its session
-    /// and is reconnecting on its own; the primary push is unaffected.
-    /// Deliberately NOT `EndpointRtmpPushDied`: the outage notifier and the CI
-    /// push-death gates count only the primary. Severity::Warn. Detail JSON:
-    /// {ingest: "youtube_backup", error, backoff_ms, reconnect_count}.
-    EndpointBackupPushDied,
-    /// VPS-side (#469): the CI fault hook severed one ingest's live push
+    /// VPS-side (#469): the CI fault hook severed an endpoint's live push
     /// session (`POST /api/fault/sever_ingest`, the CI event only). The death
     /// that follows is injected: the CI death gate excuses one
-    /// `endpoint_rtmp_push_died` row per primary sever. Severity::Warn. Detail
+    /// `endpoint_rtmp_push_died` row per sever. Severity::Warn. Detail
     /// JSON: {alias, ingest, last_pushed_chunk_id, unix_ms}.
     FaultInjected,
-    /// VPS-side (#469): the CI fault hook stalled one ingest's live push
-    /// session for `stall_ms` (`POST /api/fault/stall_ingest`, the CI event
-    /// only): its sends wait, nothing is cut, so no death follows. The gate
-    /// uses it to put the YouTube backup past its queue bound (the #467
-    /// backup-only gap). Severity::Warn. Detail JSON: {alias, ingest,
-    /// stall_ms, last_pushed_chunk_id, unix_ms}.
-    FaultStalled,
     /// Host-side (#469): a fault-injection request was relayed to the event's
-    /// VPS (`/api/v1/delivery/fault/sever-ingest`, `.../stall-ingest` or the
-    /// av-gate session's `/fault`). Detail JSON: {event_id, alias, ingest,
-    /// requester, status, fault ("sever" | "stall"), stall_ms}.
+    /// VPS (`/api/v1/delivery/fault/sever-ingest` or the av-gate session's
+    /// `/fault`). Detail JSON: {event_id, alias, ingest, requester, status}.
     FaultInjectionRequested,
     /// A mutating request arrived from the internet and was allowed because it
     /// carried a valid Cloudflare Access assertion. Detail JSON:
@@ -692,12 +678,6 @@ mod tests {
             serde_json::to_string(&Action::RescueActivated).unwrap(),
             r#""rescue_activated""#
         );
-        // #368: the backup-ingest death has its OWN string, so the gates that
-        // query `endpoint_rtmp_push_died` never count it.
-        assert_eq!(
-            serde_json::to_string(&Action::EndpointBackupPushDied).unwrap(),
-            r#""endpoint_backup_push_died""#
-        );
         // #260: the audit panel renders the raw action string (audit_panel.rs),
         // so lock the serialization for the no-rescue-video warning too.
         assert_eq!(
@@ -722,7 +702,6 @@ mod tests {
             (Action::AvGateSessionReaped, "av_gate_session_reaped"),
             // #469: the CI death gate reads `fault_injected` rows.
             (Action::FaultInjected, "fault_injected"),
-            (Action::FaultStalled, "fault_stalled"),
             (Action::FaultInjectionRequested, "fault_injection_requested"),
         ] {
             assert_eq!(

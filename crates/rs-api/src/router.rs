@@ -189,14 +189,10 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
             "/delivery/endpoints/fast-delay",
             post(crate::delivery_fast_delay::delivery_set_fast_delay),
         )
-        // #469: the CI gate severs one ingest of its own event (LAN-only).
+        // #469: the CI gate severs the ingest of its own event (LAN-only).
         .route(
             "/delivery/fault/sever-ingest",
             post(crate::delivery_fault::delivery_sever_ingest),
-        )
-        .route(
-            "/delivery/fault/stall-ingest",
-            post(crate::delivery_fault::delivery_stall_ingest),
         )
         .route("/delivery/metrics", get(crate::metrics_handlers::list))
         // OBS WebSocket
