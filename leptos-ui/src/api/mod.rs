@@ -775,9 +775,6 @@ pub struct CachedDeliveryEndpoint {
     /// #437: live-edge skips ahead of the VPS producer.
     #[serde(default)]
     pub skips_ahead: u64,
-    /// #437: YouTube backup ingest state, absent without a backup.
-    #[serde(default)]
-    pub backup_ingest: Option<crate::store::BackupIngest>,
     #[serde(default)]
     pub last_error: Option<String>,
     #[serde(default)]

@@ -62,7 +62,7 @@ let oauthSuggestByEndpoint = {}; // #199: { endpointId: {oauth_id, owners, probe
 //   - "outage-silent"   — the same outage on an endpoint that sends nothing instead of the clip (#455)
 //   - "outage-attention" — 1 endpoint lifecycle="attention" (auth-reject, red, no calm banner)
 //   - "source-ended"    — 1 endpoint lifecycle="ended" (#408: OBS stopped on purpose, grey, no banner)
-//   - "fast-endpoint"   — a fast YT endpoint with skips + a lagging backup, and a clean normal one (#437)
+//   - "fast-endpoint"   — a fast YT endpoint with skips, and a clean normal one (#437)
 //   - "disk-warn"       — status.disk_pressure="warn" (amber DiskPressureBanner)
 //   - "disk-critical"   — status.disk_pressure="critical" (red DiskPressureBanner)
 //   - "s3-region-nonstandard" — status.s3_region_standard=false (red S3RegionBanner, #278)
@@ -1076,8 +1076,7 @@ function buildOutageDelivery(which) {
 }
 
 // #437: the PP live 25.11.2026 shape: the fast endpoint KS-PP-TEST skipped
-// ahead 25 times and its backup ingest trails the primary (dropped 75
-// stale chunks); the normal YT_PP_4K_RTMP is clean (backup one ahead).
+// ahead 25 times; the normal YT_PP_4K_RTMP is clean.
 let fastDelayRequests = [];
 function buildFastEndpointDelivery(targetSecs) {
   const base = {
@@ -1106,12 +1105,6 @@ function buildFastEndpointDelivery(targetSecs) {
         is_fast: true,
         fast_delay_target_secs: targetSecs,
         skips_ahead: 25,
-        backup_ingest: {
-          connected: true,
-          chunks_pushed: 372,
-          dropped_chunks: 75,
-          last_chunk_id: 1804,
-        },
       },
       {
         ...base,
@@ -1120,12 +1113,6 @@ function buildFastEndpointDelivery(targetSecs) {
         chunk_delay_secs: 118.0,
         is_fast: false,
         skips_ahead: 0,
-        backup_ingest: {
-          connected: true,
-          chunks_pushed: 2500,
-          dropped_chunks: 0,
-          last_chunk_id: 1811,
-        },
       },
     ],
   };
