@@ -311,6 +311,10 @@ jobs:
       # Every shard finishes and reports its own MISSED list, so one CI cycle
       # shows all of them. The Rust CI Gate still requires every shard.
       fail-fast: false
+      # All projects of the account share 40 GitHub machines; without a limit
+      # one PR took them all (zbynekdrlik/airuleset#1576). 47 shards take about
+      # 36 min on ten, and the push run's E2E is longer than that anyway.
+      max-parallel: 10
       matrix:
         shard: ${{ fromJSON(needs.mutation-plan.outputs.shards) }}
     steps:
@@ -1487,6 +1491,8 @@ jobs:
           strat = mt.get("strategy") or {}
           if strat.get("fail-fast") is not False:
               errors.append("mutation-testing must set strategy.fail-fast: false")
+          if strat.get("max-parallel") not in range(1, 11):
+              errors.append("mutation-testing must set strategy.max-parallel to at most 10: the projects share the machines")
           if (strat.get("matrix") or {}).get("shard") != "$" "{{ fromJSON(needs.mutation-plan.outputs.shards) }}":
               errors.append("mutation-testing matrix.shard must come from mutation-plan's shards output")
           runs = [c for c in commands(mt) if "--list" not in c[1]]
