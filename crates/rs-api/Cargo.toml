@@ -38,7 +38,7 @@ regex = "1"
 tempfile = "3"
 jsonwebtoken.workspace = true
 # The dashboard's own HTTPS on :443 (#448), shared by our applications (#480).
-wstack-https = { git = "https://github.com/zbynekdrlik/wstack", tag = "v0.2.0", features = ["serve"] }
+wstack-https = { git = "https://github.com/zbynekdrlik/wstack", tag = "v0.5.0", features = ["serve"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
