@@ -60,6 +60,7 @@ impl EndpointHandle {
         let buffer_state = Arc::new(BufferState {
             start_kind,
             outage_clip: ep_cfg.outage_clip.into(),
+            refill_secs: crate::rescue::refill_secs(ep_cfg.is_fast),
             ..BufferState::with_source_end(disk_cache.source_end.clone())
         });
         // Fast endpoints skip the delay entirely.
@@ -336,6 +337,35 @@ mod tests {
                 crate::warmup_gate::StartKind::EventStart,
             );
             assert_eq!(h.stats().await.fault_hook.is_some(), armed, "armed={armed}");
+            h.stop().await;
+        }
+    }
+
+    /// #467: a control output (`is_fast`) has no two-minute buffer to fill, so
+    /// it does not wait two minutes for one after an outage.
+    #[tokio::test]
+    async fn spawn_gives_only_a_fast_output_the_short_return() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            crate::disk_cache::DiskCache::new(
+                crate::disk_cache::DiskCacheConfig {
+                    cache_dir: tmp.path().to_path_buf(),
+                    eviction_interval_secs: 3600,
+                    ..Default::default()
+                },
+                Arc::new(NoS3),
+                "evt".to_string(),
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        for (is_fast, secs) in [(true, 10), (false, 120)] {
+            let mut cfg = EndpointHandle::stub_for_test(1).cfg;
+            cfg.is_fast = is_fast;
+            let kind = crate::warmup_gate::StartKind::EventStart;
+            let h = EndpointHandle::spawn(cfg, 1, 120_000, None, None, Arc::clone(&cache), kind);
+            assert_eq!(h.buffer_state.refill_secs, secs, "is_fast={is_fast}");
             h.stop().await;
         }
     }

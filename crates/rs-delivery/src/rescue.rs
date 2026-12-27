@@ -6,6 +6,11 @@
 /// Fixed buffer refill target before resuming normal delivery (seconds).
 pub const RESCUE_REFILL_TARGET_SECS: u64 = 120;
 
+/// How long the source must be back before an output leaves the outage.
+pub(crate) fn refill_secs(_is_fast: bool) -> u64 {
+    RESCUE_REFILL_TARGET_SECS
+}
+
 /// Seconds of channel starvation before entering rescue mode. The consumer
 /// pulls chunks from a 10-slot channel; when starved for this long AND
 /// the producer has signalled stalled (no chunks on S3), rescue activates.
