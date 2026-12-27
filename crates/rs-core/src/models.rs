@@ -189,6 +189,7 @@ pub struct DeliveryEndpointStatus {
 }
 
 /// YouTube OAuth tokens, keyed by a unique `label`.
+/// What opens the channel is never serialized: the API answers with this struct.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YouTubeOAuth {
     pub id: i64,
@@ -196,10 +197,14 @@ pub struct YouTubeOAuth {
     /// (e.g. `default`, `bb`). Used by endpoint linkage and OAuth flow `?label=`.
     #[serde(default = "default_oauth_label")]
     pub label: String,
+    #[serde(skip_serializing)]
     pub access_token: String,
+    #[serde(skip_serializing)]
     pub refresh_token: String,
     pub token_uri: String,
+    #[serde(skip_serializing)]
     pub client_id: String,
+    #[serde(skip_serializing)]
     pub client_secret: String,
     pub scopes: String,
     pub expires_at: Option<String>,
