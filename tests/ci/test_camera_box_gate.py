@@ -258,17 +258,20 @@ def measure_cases(tmp: Path) -> None:
     check("measure: output pass", o.get("verdict") == "pass", o)
     check("measure: output run id", o.get("run_id") == "6", o)
     dispatch = next(a for a in argv if a[:2] == ["workflow", "run"])
-    for want in ("measure=true", "caller=restreamer@1.2.3", "main", "full-path-e2e.yml"):
+    for want in ("measure=true", "caller=restreamer@1.2.3", "dev", "full-path-e2e.yml"):
         check(f"measure: dispatch carries {want}", want in dispatch, dispatch)
-    check("measure: default ref is main", dispatch[dispatch.index("--ref") + 1] == "main", dispatch)
+    check("measure: default ref is dev", dispatch[dispatch.index("--ref") + 1] == "dev", dispatch)
 
-    # camera-box may ask for its measurement from another ref (11.12.: dev pins
-    # the intercom the rig runs, main does not, and main cannot be released
-    # the night before an event).
-    p, o, argv = measure(tmp, "ref-dev", extra_env={"CAMERA_BOX_REF": "dev"})
+    # An unset repo variable reaches the script as an empty string.
+    p, o, argv = measure(tmp, "ref-empty", extra_env={"CAMERA_BOX_REF": ""})
     dispatch = next(a for a in argv if a[:2] == ["workflow", "run"])
-    check("measure: CAMERA_BOX_REF picks the ref", dispatch[dispatch.index("--ref") + 1] == "dev", dispatch)
-    check("measure: the ref is logged", "@dev" in p.stdout, p.stdout)
+    check("measure: an empty ref is the default", dispatch[dispatch.index("--ref") + 1] == "dev", dispatch)
+
+    # camera-box may ask for its measurement from another ref.
+    p, o, argv = measure(tmp, "ref-main", extra_env={"CAMERA_BOX_REF": "main"})
+    dispatch = next(a for a in argv if a[:2] == ["workflow", "run"])
+    check("measure: CAMERA_BOX_REF picks the ref", dispatch[dispatch.index("--ref") + 1] == "main", dispatch)
+    check("measure: the ref is logged", "@main" in p.stdout, p.stdout)
     p, o, argv = measure(tmp, "ref-bad", extra_env={"CAMERA_BOX_REF": "dev; rm -rf /"})
     check("measure: a malformed ref is refused", p.returncode != 0 and o.get("verdict") == "unknown", (p.returncode, o, p.stdout))
 
