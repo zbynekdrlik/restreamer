@@ -88,3 +88,44 @@ async fn youtube_status_returns_per_channel_array() {
     assert!(v.iter().any(|s| s.label == "default" && s.authenticated));
     assert!(v.iter().any(|s| s.label == "bb" && s.authenticated));
 }
+
+/// The list of the channels says which channels there are, never what opens
+/// them: the LAN reads it without a sign-in (#477).
+#[tokio::test]
+async fn the_list_of_channels_carries_no_credential() {
+    use tower::ServiceExt;
+    let (state, pool) = state_with_pool().await;
+    rs_core::db::youtube_oauth::upsert_oauth_by_label(
+        &pool,
+        "nlch",
+        "ACCESS-1",
+        "REFRESH-2",
+        "https://oauth2.googleapis.com/token",
+        "CLIENT-3",
+        "SECRET-4",
+        "scope",
+        None,
+    )
+    .await
+    .unwrap();
+    let response = crate::router::build_router(state)
+        .oneshot(
+            axum::http::Request::get("/api/v1/youtube/oauths")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1, "{body}");
+    assert_eq!(list[0]["label"], "nlch");
+    assert!(list[0]["id"].is_i64());
+    for credential in ["ACCESS-1", "REFRESH-2", "CLIENT-3", "SECRET-4"] {
+        assert!(!body.contains(credential), "{credential} is in {body}");
+    }
+}
