@@ -6,9 +6,18 @@
 /// Fixed buffer refill target before resuming normal delivery (seconds).
 pub const RESCUE_REFILL_TARGET_SECS: u64 = 120;
 
+/// The same for a fast output (#467): it plays near live and has no such
+/// buffer, so waiting for one only costs it picture. 10 s is about the content
+/// of the chunks the exit asks for anyway (`RESCUE_EXIT_MIN_FRESH_CHUNKS`).
+const FAST_RESCUE_REFILL_SECS: u64 = 10;
+
 /// How long the source must be back before an output leaves the outage.
-pub(crate) fn refill_secs(_is_fast: bool) -> u64 {
-    RESCUE_REFILL_TARGET_SECS
+pub(crate) fn refill_secs(is_fast: bool) -> u64 {
+    if is_fast {
+        FAST_RESCUE_REFILL_SECS
+    } else {
+        RESCUE_REFILL_TARGET_SECS
+    }
 }
 
 /// Seconds of channel starvation before entering rescue mode. The consumer
@@ -120,7 +129,7 @@ pub async fn run_rescue_loop(
         alias,
         status = %format_countdown_text(
             &DeliveryMode::Rescue { reason: RescueReason::BufferEmpty },
-            RESCUE_REFILL_TARGET_SECS,
+            buffer_state.refill_secs,
         ),
         "Rescue: entering outage rescue"
     );
@@ -188,7 +197,7 @@ async fn push_outage(
     {
         let mut s = stats.lock().await;
         s.delivery_mode = crate::rust_rescue_push::outage_mode(clip).to_string();
-        s.rescue_eta_secs = Some(RESCUE_REFILL_TARGET_SECS);
+        s.rescue_eta_secs = Some(buffer_state.refill_secs);
     }
     if clip {
         return run_rescue_loop(
