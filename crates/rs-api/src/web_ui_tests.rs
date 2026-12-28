@@ -85,3 +85,24 @@ async fn a_missing_script_or_style_is_not_found() {
         assert_eq!(body, "", "{path}");
     }
 }
+
+#[test]
+fn only_a_hash_in_the_file_name_counts() {
+    assert!(has_content_hash(HASHED_JS));
+    assert!(has_content_hash(HASHED_WASM));
+    assert!(!has_content_hash(SNIPPET));
+    assert!(!has_content_hash("/sw.js"));
+    // Too short, too long, not hexadecimal.
+    assert!(!has_content_hash("/app-56a79e7fdffc599.js"));
+    assert!(!has_content_hash("/app-56a79e7fdffc59981.js"));
+    assert!(!has_content_hash("/app-services-fallback.js"));
+    assert!(!has_content_hash("/app-56a79e7fdffc599z.js"));
+}
+
+/// A page of the app whose name looks like a hash is still a page.
+#[tokio::test]
+async fn a_page_is_never_kept_for_good() {
+    let (status, cache, _) = get("/event-56a79e7fdffc5998").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache, "no-cache");
+}
