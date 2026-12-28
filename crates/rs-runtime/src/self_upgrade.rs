@@ -42,9 +42,9 @@ use serde_json::Value;
 mod host;
 pub use host::{SystemHost, restart_app_cli, run_cli, verify_files_cli};
 
-/// The updater public key, base64 of the minisign public key file. It must
-/// equal `plugins.updater.pubkey` in `src-tauri/tauri.conf.json` (a test
-/// pins it); the release signs with the matching private key.
+/// The updater public key, base64 of the minisign public key file. The release
+/// signs with the matching private key (`TAURI_SIGNING_PRIVATE_KEY`) and CI
+/// checks each signed `.deb` against this one (`--verify-update`).
 pub const UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDhEMTI3M0YyQzg4OTRCOEQKUldTTlM0bkk4bk1TamJxT3lzbjNGL1hMQ25xbW9ieUJ0bG1Yck5IMG4vT09qSUM4RXp2Rzl2eE4K";
 
 /// The latest published release of this repo.

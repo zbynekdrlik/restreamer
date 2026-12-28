@@ -69,10 +69,9 @@ paths:
     (the app is down; the release may fix it); a timeout, an HTTP error, or a refusal
     while the GUI runs (another `api.port`/`api.bind`) is an error. The status
     request has its own 10 s bound;
-  - it installs only a `.deb` whose `.deb.sig` verifies with `UPDATER_PUBKEY` (pinned to
-    `tauri.conf.json`'s updater pubkey by a test) AND whose signed comment names that
-    exact file (`file:Restreamer_<v>_amd64.deb`): a renamed old package cannot pose as
-    a newer release;
+  - it installs only a `.deb` whose `.deb.sig` verifies with `UPDATER_PUBKEY` AND whose signed
+    comment names that exact file (`file:Restreamer_<v>_amd64.deb`): a renamed old
+    package cannot pose as a newer release;
   - it installs with `apt-get install -y -f --no-remove` (a new Depends gets
     installed; `-f` repairs a hand `dpkg -i` that left the package unpacked, which
     otherwise blocks every later apt install; `--no-remove` never removes another

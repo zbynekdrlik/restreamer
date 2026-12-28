@@ -16,6 +16,7 @@
 # a periodic human re-check instead of an ignore living forever unreviewed.
 # Entries were last re-checked 2026-11-19 (cargo audit with an empty ignore list
 # against the current Cargo.lock); the next re-check is due 2027-01-31.
+# The list applies to all three lock files (root, src-tauri, leptos-ui).
 
 [advisories]
 ignore = [
@@ -29,4 +30,6 @@ ignore = [
     "RUSTSEC-2026-0195",
     # RUSTSEC-2026-0258: h2 unbounded empty DATA frames (DoS), patched >=0.4.16 | dep: h2 0.3.27 <- hyper 0.14 <- reqwest 0.11 <- streamhub <- rtmp (vendored xiu RTMP stack, #354); h2 has NO patched 0.3.x release, and reqwest here is an outbound HTTP CLIENT (not an inbound HTTP/2 server), so the attack needs us to connect to a malicious HTTP/2 peer, not an inbound RTMP publisher | expires: 2027-01-31
     "RUSTSEC-2026-0258",
+    # RUSTSEC-2026-0724: zbus stops reading a D-Bus connection after a message with an unknown header field (local DoS), patched >=6.9.0 | dep: zbus 5 <- tauri-plugin-opener + tauri-plugin-single-instance (src-tauri lock, Linux only), whose newest 2.x releases still ask for zbus 5; only a program of the same user on its own session bus can send it, and at worst a second start of the app no longer brings up the window | expires: 2027-01-31
+    "RUSTSEC-2026-0724",
 ]

@@ -594,8 +594,6 @@ jobs:
           SQLX_OFFLINE: true
           BUILD_VERSION: ${{ env.BUILD_VERSION }}
           BUILD_TIMESTAMP: ${{ env.BUILD_TIMESTAMP }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       - name: Upload Tauri installer
         uses: actions/upload-artifact@v4
         with:
@@ -667,8 +665,6 @@ jobs:
         run: cd src-tauri && cargo tauri build --bundles deb
         env:
           SQLX_OFFLINE: true
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       # src-tauri is outside the workspace, so the workspace test jobs never
       # ran its unit tests; a tray-icon overflow sat red unnoticed (#393).
       - name: "src-tauri unit tests (#393)"
@@ -711,7 +707,7 @@ jobs:
       # #323: stream-pp's upgrade timer installs only a .deb whose minisign
       # signature verifies with the updater key compiled into the app. Sign it
       # like the release does, and verify it with that very binary, so a
-      # secret that does not match tauri.conf.json fails here, not on the box.
+      # secret that does not match UPDATER_PUBKEY fails here, not on the box.
       - name: "Sign the .deb and verify it with the app's own key (#323)"
         run: |
           deb=$(ls src-tauri/target/release/bundle/deb/*.deb | head -1)

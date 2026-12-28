@@ -7,8 +7,7 @@
 //!
 //! - The process runs at Normal. `install.ps1` and the CI deploy register the
 //!   task with `-Priority 4`; [`apply_process_priority`] raises a process
-//!   that still starts below Normal (a task registered before #368, which
-//!   the in-app updater never re-registers): its CPU class, its memory
+//!   that still starts below Normal (a task registered before #368): its CPU class, its memory
 //!   priority and its I/O priority, each only from a known value below
 //!   Normal and only to Normal.
 //! - The process is opted out of EcoQoS power throttling.
