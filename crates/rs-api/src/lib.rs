@@ -93,6 +93,8 @@ pub mod state;
 pub mod status_summary;
 pub mod stream_handlers;
 pub mod template_handlers;
+pub mod text_check;
+mod text_check_ai;
 pub mod throughput_endpoints;
 #[cfg(test)]
 mod ui_usage_control_ids_tests;

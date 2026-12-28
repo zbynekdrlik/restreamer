@@ -751,6 +751,23 @@ button.danger:hover { background: rgba(220,53,69,0.15); }
 .btn-endpoint-history { padding: 2px 6px; font-size: 11px; margin-left: 4px; background: transparent; border: 1px solid var(--border, #444); color: var(--text-secondary, #aaa); border-radius: var(--radius, 3px); cursor: pointer; }
 .btn-endpoint-history:hover { background: rgba(255,255,255,0.05); }
 
+/* --- TextCheckPanel (#83) --- */
+.text-check { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-card); padding: 8px 12px; font-size: 13px; margin-bottom: 1rem; }
+.text-check h3 { margin: 0 0 6px 0; font-size: 14px; }
+.text-check p { margin: 0; }
+.text-check ul { margin: 6px 0; padding: 0; list-style: none; }
+.text-check li { padding: 4px 0; overflow-wrap: anywhere; }
+.text-check del { color: var(--status-error); }
+.text-check ins { color: var(--status-ok); text-decoration: none; font-weight: 600; }
+.text-check a { color: #60a5fa; }
+.text-check button { margin-left: 8px; padding: 2px 8px; font-size: 12px; background: transparent; border: 1px solid var(--border); color: var(--text-secondary); border-radius: var(--radius); cursor: pointer; }
+.text-check button:hover { background: rgba(255,255,255,0.05); }
+.text-check__text { padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--border); }
+.text-check__where, .text-check__field, .text-check__summary { color: var(--text-secondary); font-size: 12px; }
+.text-check__field { margin-right: 6px; }
+.text-check__title { font-weight: 600; }
+.text-check .text-check__problem { color: var(--status-warn); margin-bottom: 6px; }
+
 /* --- PacingPanel --- */
 .pacing-panel { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-secondary, #1a1a1a); padding: 8px; font-size: 11px; margin-top: 1rem; }
 .pacing-panel h3 { margin: 0 0 4px 0; font-size: 13px; }

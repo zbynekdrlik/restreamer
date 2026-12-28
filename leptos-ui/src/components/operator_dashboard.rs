@@ -18,6 +18,7 @@ use super::outage_banner::OutageBanner;
 use super::pacing_panel::PacingPanel;
 use super::rtmp_bind_error_banner::RtmpBindErrorBanner;
 use super::s3_region_banner::S3RegionBanner;
+use super::text_check_panel::TextCheckPanel;
 use super::upload_strip::UploadStrip;
 use super::vps_orphan_banner::VpsOrphanBanner;
 use super::zero_endpoint_banner::ZeroEndpointBanner;
@@ -59,6 +60,7 @@ pub fn OperatorDashboard() -> impl IntoView {
                     <Pipeline />
                 </div>
                 <aside class="operator-dashboard__sidebar">
+                    <TextCheckPanel />
                     <AuditPanel />
                     <PacingPanel />
                     <OAuthAuthorize />

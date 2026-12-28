@@ -7,6 +7,7 @@ mod app;
 mod components;
 mod outage;
 mod store;
+mod text_check;
 mod usage;
 mod utils;
 mod ws;

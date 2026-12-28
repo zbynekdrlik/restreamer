@@ -31,6 +31,9 @@ pub struct Config {
     /// `/etc/mediabox/machine.json`.
     #[serde(default)]
     pub rig: crate::rig::RigConfig,
+    /// The grammar check of the texts on YouTube (#83).
+    #[serde(default)]
+    pub text_check: crate::text_check::TextCheckConfig,
 }
 
 /// YouTube A/V-gate session API (#357, `/api/v1/av-gate/session`).
@@ -883,6 +886,7 @@ impl Config {
             stall_detector: StallDetectorSettings::default(),
             av_gate: AvGateConfig::default(),
             rig: crate::rig::RigConfig::default(),
+            text_check: crate::text_check::TextCheckConfig::default(),
         }
     }
 }
@@ -909,6 +913,7 @@ impl Default for Config {
             stall_detector: StallDetectorSettings::default(),
             av_gate: AvGateConfig::default(),
             rig: crate::rig::RigConfig::default(),
+            text_check: crate::text_check::TextCheckConfig::default(),
         }
     }
 }

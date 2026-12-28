@@ -172,3 +172,17 @@ async fn list_cleanup_pending_returns_only_flagged_rows_oldest_first() {
         .collect();
     assert_eq!(ids, vec!["early", "late"]);
 }
+
+#[tokio::test]
+async fn test_broadcast_ids_names_every_broadcast_made_and_no_empty_one() {
+    let p = pool().await;
+    save(&p, &full_row("s1", "2026-10-06T10:00:00.000Z", "done", 1))
+        .await
+        .unwrap();
+    let unmade = AvGateSessionRow::new_starting("s2", "ci", "t", "2026-10-06T10:00:00Z");
+    save(&p, &unmade).await.unwrap();
+    assert_eq!(
+        test_broadcast_ids(&p).await.unwrap(),
+        HashSet::from(["bc-1".to_string()])
+    );
+}

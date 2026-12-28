@@ -68,6 +68,8 @@ mod oauth;
 pub use oauth::{link_endpoint_oauth, list_oauth_grants, oauth_suggest};
 mod endpoints;
 pub use endpoints::*;
+mod text_check;
+pub use text_check::*;
 
 /// Log entry from the backend.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,7 +205,7 @@ pub(crate) fn api_base() -> String {
     compute_api_base()
 }
 
-fn is_tauri() -> bool {
+pub(crate) fn is_tauri() -> bool {
     js_is_tauri()
 }
 

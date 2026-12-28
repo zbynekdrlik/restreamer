@@ -17,4 +17,5 @@ pub mod notify;
 pub mod paths;
 pub mod rig;
 pub mod stable_since;
+pub mod text_check;
 pub mod ui_usage;

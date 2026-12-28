@@ -104,6 +104,8 @@ pub struct AppState {
     pub control_rooms: Arc<crate::control_room::ControlRooms>,
     /// The watch of what YouTube gives to a viewer (#467).
     pub output_watch: Arc<crate::output_watch::OutputWatch>,
+    /// The grammar check of the texts on YouTube (#83).
+    pub text_check: Arc<crate::text_check::TextCheck>,
     /// The dashboard's own HTTPS certificate state (#448): written by the
     /// ACME renewal task, read by `get_status`.
     pub tls: Arc<crate::https::HttpsState>,
@@ -199,6 +201,7 @@ impl AppState {
                 &rs_core::paths::data_dir(),
             )),
             output_watch: Arc::default(),
+            text_check: Arc::default(),
             tls: Arc::new(crate::https::HttpsState::default()),
             rig,
             arrival: Arc::default(),

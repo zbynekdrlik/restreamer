@@ -51,6 +51,16 @@ app.use(express.static(distDir));
 let oauthGrants = {};
 let oauthRows = []; // persisted rows returned by GET /api/v1/youtube/oauths
 let oauthSuggestByEndpoint = {}; // #199: { endpointId: {oauth_id, owners, probed_ok} }
+// #83: what GET /api/v1/text-check answers; a box without the key checks nothing.
+const textCheckOff = {
+  enabled: false,
+  checked_at: null,
+  problem: null,
+  unread: [],
+  checked: 0,
+  broadcasts: [],
+};
+let textCheck = textCheckOff;
 
 // Scenario selection — set by `POST /api/v1/_test/scenario` before page.goto.
 // Supported values:
@@ -1301,6 +1311,22 @@ app.post("/api/v1/_test/oauth-device-grant", (req, res) => {
   res.json({ ok: true });
 });
 
+// #83: the grammar check. A spec sets the answer with _test/text-check; a word
+// put aside disappears from it, as on the server.
+app.get("/api/v1/text-check", (_req, res) => res.json(textCheck));
+app.post("/api/v1/text-check/ignored", (req, res) => {
+  const wrong = req.body.wrong.toLowerCase();
+  const broadcasts = textCheck.broadcasts
+    .map((b) => ({ ...b, mistakes: b.mistakes.filter((m) => m.wrong.toLowerCase() !== wrong) }))
+    .filter((b) => b.mistakes.length > 0);
+  textCheck = { ...textCheck, broadcasts };
+  res.status(204).end();
+});
+app.post("/api/v1/_test/text-check", (req, res) => {
+  textCheck = { ...textCheckOff, enabled: true, ...req.body };
+  res.json({ ok: true });
+});
+
 // Diagnostics: pacing time-series (empty series for all E2E tests — no real
 // chunks exist in the mock, but the endpoint must return a valid response so
 // the panel renders without errors).
@@ -1412,6 +1438,7 @@ app.post("/api/v1/__reset", (_req, res) => {
   oauthGrants = {};
   oauthRows = [];
   oauthSuggestByEndpoint = {};
+  textCheck = textCheckOff;
   lastDestroyByEvent = {};
   changeKeyOps = [];
   controlRooms = { event: null, destinations: [] };

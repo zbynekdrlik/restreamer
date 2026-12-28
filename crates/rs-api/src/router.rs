@@ -278,6 +278,9 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
             "/ui-usage/summary",
             get(crate::ui_usage_handlers::get_ui_usage_summary),
         )
+        // Grammar mistakes in the texts of our broadcasts (#83).
+        .route("/text-check", get(crate::text_check::get_text_check))
+        .route("/text-check/ignored", post(crate::text_check::ignore))
         // Test hooks for CI E2E testing
         .route("/_test/s3-block", post(handlers::test_s3_block))
         .route("/_test/s3-unblock", post(handlers::test_s3_unblock))

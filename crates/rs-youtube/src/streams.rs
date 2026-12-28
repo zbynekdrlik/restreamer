@@ -139,7 +139,7 @@ const MINE: &[(&str, &str)] = &[("mine", "true")];
 /// Shared pagination loop for `liveStreams` and `liveBroadcasts`. Sends the
 /// `filter`, `maxResults=50` plus `pageToken=<prev>` and accumulates `items`
 /// until the response omits `nextPageToken` or the hard cap fires.
-async fn paginate<T: for<'de> Deserialize<'de>>(
+pub(crate) async fn paginate<T: for<'de> Deserialize<'de>>(
     access_token: &str,
     endpoint: &str,
     part: &str,
@@ -277,7 +277,10 @@ pub async fn live_auto_stop(
 }
 
 /// The access token of the grant `label`, refreshed first when it expired.
-async fn access_token_for_label(pool: &sqlx::SqlitePool, label: &str) -> crate::Result<String> {
+pub(crate) async fn access_token_for_label(
+    pool: &sqlx::SqlitePool,
+    label: &str,
+) -> crate::Result<String> {
     use rs_core::db::youtube_oauth as yo;
 
     let mut oauth = yo::get_oauth_by_label(pool, label)

@@ -391,6 +391,7 @@ impl ServiceCore {
         let boot_av_gate_state = api_state.clone();
         let output_watch_state = api_state.clone();
         let outage_clip_pool = api_state.pool.clone();
+        let text_check_state = api_state.clone();
         let (actual_addr, api_handle) = rs_api::serve(api_state, api_addr).await?;
         info!("API server running on {actual_addr}");
 
@@ -480,6 +481,12 @@ impl ServiceCore {
         // #455: tell the VPS which YouTube broadcasts need the outage clip.
         tokio::spawn(rs_api::outage_clip::run_outage_clip(
             outage_clip_pool,
+            shutdown.subscribe(),
+        ));
+
+        // #83: grammar mistakes in the texts of our broadcasts.
+        tokio::spawn(rs_api::text_check::run_text_check(
+            text_check_state,
             shutdown.subscribe(),
         ));
 
