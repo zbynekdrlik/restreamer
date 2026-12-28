@@ -31,7 +31,8 @@ paths:
     `<data_dir>/browser-profiles/{chrome,xvfb}.stderr.log` (truncated per start;
     read them first when a room never comes up).
   - Chrome and Xvfb run at `--nice=10` (#465), so OBS and the program ingest win a short
-    CPU. Chrome moves its browser process into its own `app-com.google.Chrome-<pid>.scope`
+    CPU. The renderers put themselves back to 0 (stream-pp, 28.12.2026), the gpu-process and
+    the browser process, which do the capture, stay at 10. Chrome moves its browser process into its own `app-com.google.Chrome-<pid>.scope`
     (renderers and gpu-process stay in ours): a scope property such as `CPUWeight` or
     `MemoryMax` does not cover that one process. A new launch option applies only at the
     next Chrome start.
