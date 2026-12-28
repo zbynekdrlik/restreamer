@@ -344,6 +344,46 @@ fn install_script_never_references_the_deleted_nbg1_bucket() {
     }
 }
 
+/// #482: CI uploads the server program and copies the chunks of a red run. Both
+/// must use the bucket the boxes use. A workflow left behind by a move would
+/// upload into a bucket nobody reads, and nothing would turn red.
+#[test]
+fn ci_uses_the_bucket_of_the_binary_defaults() {
+    let want = Config::default().s3.bucket;
+    let ci = ci_workflow();
+
+    let named: Vec<&str> = ci
+        .lines()
+        .filter_map(|l| l.strip_prefix("  S3_BUCKET: "))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        named,
+        [want.as_str()],
+        "ci.yml must set S3_BUCKET once, at the top, to the bucket of Config::default()"
+    );
+
+    let mut addresses = 0;
+    for (i, line) in ci.lines().enumerate() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        for (at, scheme) in line.match_indices("s3://") {
+            addresses += 1;
+            assert!(
+                line[at + scheme.len()..].starts_with("${S3_BUCKET}/"),
+                "ci.yml:{} names a bucket by hand instead of ${{S3_BUCKET}}: {}",
+                i + 1,
+                line.trim()
+            );
+        }
+    }
+    assert!(
+        addresses > 0,
+        "ci.yml has no s3:// address, so the check above checks nothing"
+    );
+}
+
 /// True if a `-LocalPort <port>` flag on this line names EXACTLY `port`. Reads
 /// the `skeleton` (string interiors blanked), so a port inside a string literal
 /// cannot count; matches the flag case-insensitively and its value after either
@@ -545,10 +585,7 @@ fn install_script_registers_the_task_at_normal_priority() {
 #[test]
 fn ci_deploy_runs_the_packaged_unit_at_normal_priority() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml"))
-        .expect(".github/workflows/ci.yml must be readable")
-        // A Windows checkout has CRLF line ends.
-        .replace("\r\n", "\n");
+    let ci = ci_workflow();
     let start = ci
         .find("\n  deploy-stream-lan:\n")
         .expect("ci.yml must have the deploy-stream-lan job");
@@ -595,4 +632,13 @@ fn install_script() -> String {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/install.ps1");
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("scripts/install.ps1 must be readable at {path:?}: {e}"))
+}
+
+fn ci_workflow() -> String {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("ci.yml must be readable at {path:?}: {e}"))
+        // A Windows checkout has CRLF line ends.
+        .replace("\r\n", "\n")
 }
