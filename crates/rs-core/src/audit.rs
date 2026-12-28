@@ -88,6 +88,16 @@ pub enum Action {
     /// Info severity. Detail carries `{stage, delta_ms}`. Outage-alert
     /// recovery, pairs with `AvInvariantViolated`.
     AvInvariantRestored,
+    /// VPS-side (#369): an endpoint's pusher saw the content's own A/V skew
+    /// stay over its limit (a drift of the source). The session goes on.
+    /// Warn severity. Detail carries `{skew_ms, limit_ms}`. No outage alert:
+    /// the ingest measures the same timestamps with half the limit and alerts
+    /// first (`IngestSkewDetected`).
+    EndpointAvSkewExceeded,
+    /// VPS-side (#369): that skew was measured back in bounds. Info severity.
+    /// Same detail. A new session or mapping measures from the start and
+    /// writes no row.
+    EndpointAvSkewCleared,
     VpsCreating,
     VpsReady,
     VpsDeleted,
@@ -914,6 +924,14 @@ mod tests {
         for (a, s) in [
             (Action::AvInvariantViolated, "\"av_invariant_violated\""),
             (Action::AvInvariantRestored, "\"av_invariant_restored\""),
+            (
+                Action::EndpointAvSkewExceeded,
+                "\"endpoint_av_skew_exceeded\"",
+            ),
+            (
+                Action::EndpointAvSkewCleared,
+                "\"endpoint_av_skew_cleared\"",
+            ),
         ] {
             assert_eq!(serde_json::to_string(&a).unwrap(), s);
             assert_eq!(serde_json::from_str::<Action>(s).unwrap(), a);

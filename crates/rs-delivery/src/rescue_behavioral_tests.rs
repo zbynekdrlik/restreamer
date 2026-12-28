@@ -92,7 +92,7 @@ impl Pushable for RecordingPusher {
         self.close().await
     }
 
-    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+    fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
         // This mock does not model the #367 invariant guard.
         Vec::new()
     }
@@ -187,7 +187,7 @@ async fn rescue_push_errors_do_not_stamp_last_push_ok() {
             self.close().await
         }
 
-        fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+        fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
             // This mock does not model the #367 invariant guard.
             Vec::new()
         }

@@ -527,7 +527,7 @@ impl Pushable for Recording {
         0
     }
     async fn finish(&mut self) {}
-    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+    fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
         Vec::new()
     }
 }

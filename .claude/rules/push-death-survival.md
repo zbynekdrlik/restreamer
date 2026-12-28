@@ -57,7 +57,7 @@ key's resolution cannot be changed, only a new key made.
   (`may_lose_chunk`, and the write timeout) is pushed AGAIN on the fresh
   session: once, or twice when the first re-send ran on a 0 ms reconnect
   (`resend_budget`: YouTube may still hold the old session and reject it). Never
-  after `AvSkewExceeded` (the whole chunk went out), `MalformedInput` or a stop.
+  after `MalformedInput` or a stop.
 - **New mapping.** A reconnect and a chunk-id gap (`ChunkContinuity`, #437) each
   start one at the last output + 1, so the wire never goes back or pauses. A
   re-send, a clip segment and a freeze are no live chunks and never a gap.

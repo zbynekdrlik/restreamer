@@ -75,7 +75,7 @@ impl Pushable for ResendMock {
         self.close().await
     }
 
-    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+    fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
         Vec::new()
     }
 
@@ -232,32 +232,25 @@ async fn a_write_timeout_resends_the_chunk() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_fully_sent_or_bad_chunk_is_not_resent() {
+async fn a_bad_chunk_is_not_resent() {
     let _wd = watchdog();
-    // AvSkewExceeded is raised after the WHOLE chunk went out; a malformed
-    // chunk would only fail again.
-    for err in [
-        PushError::AvSkewExceeded { skew_ms: 4_500 },
-        PushError::MalformedInput {
-            offset: 0,
-            reason: "x".into(),
-        },
-    ] {
-        let label = format!("{err:?}");
-        let mut pusher = ResendMock::with_results(vec![Err(err), Ok(())]);
-        let mut c = Consumer::new();
-        c.push(&mut pusher, b"chunk-1", 1).await;
-        c.push(&mut pusher, b"chunk-2", 2).await;
-        assert_eq!(
-            pusher.calls,
-            vec![
-                Call::Push(b"chunk-1".to_vec()),
-                Call::Close,
-                Call::Push(b"chunk-2".to_vec()),
-            ],
-            "{label}: no re-send"
-        );
-    }
+    // A malformed chunk would only fail again.
+    let bad = PushError::MalformedInput {
+        offset: 0,
+        reason: "x".into(),
+    };
+    let mut pusher = ResendMock::with_results(vec![Err(bad), Ok(())]);
+    let mut c = Consumer::new();
+    c.push(&mut pusher, b"chunk-1", 1).await;
+    c.push(&mut pusher, b"chunk-2", 2).await;
+    assert_eq!(
+        pusher.calls,
+        vec![
+            Call::Push(b"chunk-1".to_vec()),
+            Call::Close,
+            Call::Push(b"chunk-2".to_vec()),
+        ]
+    );
 }
 
 #[tokio::test(start_paused = true)]

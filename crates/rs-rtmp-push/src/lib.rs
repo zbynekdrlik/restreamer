@@ -8,6 +8,7 @@
 // `session_finish.rs` (#424), which has no safe wrapper in our dependencies.
 #![deny(unsafe_code)]
 
+mod av_event;
 mod av_invariant;
 mod error;
 mod fault;
@@ -20,6 +21,7 @@ pub mod tls;
 mod url;
 mod wire_span;
 
+pub use av_event::AvEvent;
 pub use av_invariant::{
     AV_INVARIANT_TOLERANCE_MS, AvInvariantEvent, AvInvariantGuard, AvInvariantViolation,
 };
@@ -30,6 +32,6 @@ pub use error::{
 pub use fault::{FaultHook, FaultRegistration, SeverError};
 pub use pusher::RtmpPusher;
 pub use session::{DrainOutcome, FINISH_MAX_WAIT, FinishReport};
-pub use skew::{GuardMode, MAX_AV_SKEW_MS, SKEW_DEBOUNCE_CHUNKS, SkewDecision, SkewTracker};
+pub use skew::{MAX_AV_SKEW_MS, SKEW_DEBOUNCE_CHUNKS, SkewEvent, SkewTracker};
 pub use state::{PusherConfig, PusherState, Track};
 pub use wire_span::WireSpan;

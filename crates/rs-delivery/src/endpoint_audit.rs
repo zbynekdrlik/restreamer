@@ -468,30 +468,48 @@ pub fn emit_endpoint_dead_target(
     );
 }
 
-/// #367: audit one edge of the pusher's absolute A/V invariant guard
-/// (`RtmpPusher::take_av_invariant_events`). A violation means this
-/// endpoint's WIRE A/V relation differs from the chunk's content relation:
-/// Warn row `AvInvariantViolated` with `{stage: "push", a_rel_ms, v_rel_ms,
-/// delta_ms, tolerance_ms}`. The host mirror copies it into `audit_log`,
-/// where the outage notifier alerts the operator. The edge-triggered guard
-/// bounds it to one row per episode. A restore is an Info
-/// `AvInvariantRestored` row that closes the episode.
-pub fn emit_av_invariant_event(
+/// Audit one edge of the pusher's two A/V guards (`RtmpPusher::take_av_events`).
+/// Both are edge-triggered, so an episode is one row and its end one more; the
+/// host mirror copies them into `audit_log`.
+///
+/// - #367 `AvInvariantViolated` / `AvInvariantRestored` (`stage: "push"`): this
+///   endpoint's WIRE relation of sound and picture differs from the chunk's
+///   content relation. The outage notifier alerts the operator.
+/// - #369 `EndpointAvSkewExceeded` / `EndpointAvSkewCleared`: the content
+///   itself drifted apart. The ingest guard has already alerted.
+pub fn emit_av_event(
     audit_ring: &Option<Arc<AuditRing>>,
     alias: &str,
-    event: &rs_rtmp_push::AvInvariantEvent,
+    event: &rs_rtmp_push::AvEvent,
 ) {
+    use rs_rtmp_push::{AvEvent, AvInvariantEvent};
     let Some(ring) = audit_ring else { return };
-    let (severity, action, detail) = match event {
-        rs_rtmp_push::AvInvariantEvent::Violated(v) => rs_core::audit::av_invariant_violated_row(
-            rs_core::audit::AV_STAGE_PUSH,
-            v.a_rel_ms,
-            v.v_rel_ms,
-            v.delta_ms,
-            rs_rtmp_push::AV_INVARIANT_TOLERANCE_MS,
+    let skew = |skew_ms: i64| {
+        serde_json::json!({
+            "skew_ms": skew_ms,
+            "limit_ms": rs_rtmp_push::MAX_AV_SKEW_MS,
+        })
+    };
+    let (severity, action, detail) = match *event {
+        AvEvent::Invariant(AvInvariantEvent::Violated(v)) => {
+            rs_core::audit::av_invariant_violated_row(
+                rs_core::audit::AV_STAGE_PUSH,
+                v.a_rel_ms,
+                v.v_rel_ms,
+                v.delta_ms,
+                rs_rtmp_push::AV_INVARIANT_TOLERANCE_MS,
+            )
+        }
+        AvEvent::Invariant(AvInvariantEvent::Restored { delta_ms }) => {
+            rs_core::audit::av_invariant_restored_row(rs_core::audit::AV_STAGE_PUSH, delta_ms)
+        }
+        AvEvent::SkewExceeded { skew_ms } => (
+            Severity::Warn,
+            Action::EndpointAvSkewExceeded,
+            skew(skew_ms),
         ),
-        rs_rtmp_push::AvInvariantEvent::Restored { delta_ms } => {
-            rs_core::audit::av_invariant_restored_row(rs_core::audit::AV_STAGE_PUSH, *delta_ms)
+        AvEvent::SkewCleared { skew_ms } => {
+            (Severity::Info, Action::EndpointAvSkewCleared, skew(skew_ms))
         }
     };
     ring.push(
@@ -681,20 +699,22 @@ mod tests {
         // If we get here without panic the test passes.
     }
 
-    // --- emit_av_invariant_event (#367 push-side absolute A/V guard) ---
+    // --- emit_av_event (#367, #369: the pusher's two A/V guards) ---
 
     #[test]
     fn emit_av_invariant_violation_appends_warn_row_with_relation_detail() {
-        use rs_rtmp_push::{AV_INVARIANT_TOLERANCE_MS, AvInvariantEvent, AvInvariantViolation};
+        use rs_rtmp_push::{
+            AV_INVARIANT_TOLERANCE_MS, AvEvent, AvInvariantEvent, AvInvariantViolation,
+        };
         let ring = AuditRing::new(64);
-        emit_av_invariant_event(
+        emit_av_event(
             &Some(Arc::clone(&ring)),
             "YT NLW 4k",
-            &AvInvariantEvent::Violated(AvInvariantViolation {
+            &AvEvent::Invariant(AvInvariantEvent::Violated(AvInvariantViolation {
                 a_rel_ms: 3_300,
                 v_rel_ms: 4_000,
                 delta_ms: -700,
-            }),
+            })),
         );
         let (rows, _) = ring.since(0i64);
         assert_eq!(rows.len(), 1);
@@ -712,12 +732,12 @@ mod tests {
 
     #[test]
     fn emit_av_invariant_restored_appends_info_row() {
-        use rs_rtmp_push::AvInvariantEvent;
+        use rs_rtmp_push::{AvEvent, AvInvariantEvent};
         let ring = AuditRing::new(64);
-        emit_av_invariant_event(
+        emit_av_event(
             &Some(Arc::clone(&ring)),
             "YT NLW 4k",
-            &AvInvariantEvent::Restored { delta_ms: 3 },
+            &AvEvent::Invariant(AvInvariantEvent::Restored { delta_ms: 3 }),
         );
         let (rows, _) = ring.since(0i64);
         assert_eq!(rows.len(), 1);
@@ -725,5 +745,42 @@ mod tests {
         assert_eq!(rows[0].action, Action::AvInvariantRestored);
         assert_eq!(rows[0].detail["stage"], "push");
         assert_eq!(rows[0].detail["delta_ms"], 3);
+    }
+
+    /// #369: a skew that came with the content is a row, on both its edges.
+    #[test]
+    fn a_skew_of_the_content_is_audited_when_it_starts_and_when_it_ends() {
+        use rs_rtmp_push::AvEvent;
+        let ring = AuditRing::new(64);
+        for event in [
+            AvEvent::SkewExceeded { skew_ms: 4_500 },
+            AvEvent::SkewCleared { skew_ms: -20 },
+        ] {
+            emit_av_event(&Some(Arc::clone(&ring)), "YT NLW 4k", &event);
+        }
+        let (rows, _) = ring.since(0i64);
+        let seen: Vec<_> = rows
+            .iter()
+            .map(|r| (r.severity, r.action, r.detail.clone()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (
+                    Severity::Warn,
+                    Action::EndpointAvSkewExceeded,
+                    serde_json::json!({ "skew_ms": 4_500, "limit_ms": 4_000 }),
+                ),
+                (
+                    Severity::Info,
+                    Action::EndpointAvSkewCleared,
+                    serde_json::json!({ "skew_ms": -20, "limit_ms": 4_000 }),
+                ),
+            ]
+        );
+        assert!(
+            rows.iter()
+                .all(|r| r.endpoint.as_deref() == Some("YT NLW 4k"))
+        );
     }
 }

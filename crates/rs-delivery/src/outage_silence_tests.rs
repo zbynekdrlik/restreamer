@@ -68,8 +68,8 @@ impl Pushable for Live {
     fn av_skew_ms(&self) -> i64 {
         -3
     }
-    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
-        vec![rs_rtmp_push::AvInvariantEvent::Restored { delta_ms: 5 }]
+    fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
+        vec![rs_rtmp_push::AvEvent::SkewCleared { skew_ms: 5 }]
     }
     fn last_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
         Some(SPAN)
@@ -176,12 +176,12 @@ async fn the_live_sessions_measurements_pass_through() {
     let mut p = Silence::new("ep", live, vec![seg(1)]);
     assert_eq!(p.last_wire_span(), Some(SPAN));
     assert!(matches!(
-        p.take_av_invariant_events()[..],
-        [rs_rtmp_push::AvInvariantEvent::Restored { delta_ms: 5 }]
+        p.take_av_events()[..],
+        [rs_rtmp_push::AvEvent::SkewCleared { skew_ms: 5 }]
     ));
     p.finish().await;
     assert_eq!(p.last_wire_span(), None);
-    assert!(p.take_av_invariant_events().is_empty());
+    assert!(p.take_av_events().is_empty());
 }
 
 /// The rescue loop force-closes a pusher by `close`: it must reach the live

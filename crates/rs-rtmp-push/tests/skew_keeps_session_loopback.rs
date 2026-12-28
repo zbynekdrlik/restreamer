@@ -9,7 +9,7 @@ use common::*;
 mod av_flv;
 use av_flv::*;
 
-use rs_rtmp_push::{PusherConfig, RtmpPusher};
+use rs_rtmp_push::{AvEvent, PusherConfig, RtmpPusher};
 use std::time::Duration;
 
 /// How far the picture ends up ahead of the sound: over the 4 s limit. It gets
@@ -43,6 +43,11 @@ async fn a_lasting_skew_in_the_content_keeps_the_session() {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     assert_eq!(pusher.reconnect_count(), 0, "one connection for all of it");
+    assert_eq!(
+        pusher.take_av_events(),
+        [AvEvent::SkewExceeded { skew_ms: 4_500 }],
+        "reported once"
+    );
     assert_eq!(pusher.av_skew_ms(), 4_500);
     let rec = recorded.lock().await;
     let first = wire_ts(&rec, FLV_AUDIO, 0x0A, 0);

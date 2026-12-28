@@ -38,11 +38,11 @@ pub(crate) trait Pushable {
     /// Current signed content-PTS A/V skew in ms (positive = audio behind
     /// video). Surfaced to per-endpoint telemetry (issue #257).
     fn av_skew_ms(&self) -> i64;
-    /// Drain the absolute A/V invariant guard edges (#367) recorded by the
-    /// pushes since the last call; the consumer audits each one. Required
-    /// (no default): a pusher that silently returned nothing would make
-    /// its violations invisible.
-    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent>;
+    /// Drain the edges both A/V guards (#367, #369) recorded in the pushes
+    /// since the last call; the consumer audits each one. Required (no
+    /// default): a pusher that silently returned nothing would make its
+    /// violations invisible.
+    fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent>;
     /// #368: when the upstream last acknowledged our bytes on the current
     /// session (RTMP Acknowledgement), so the death row's
     /// `time_since_last_upstream_ack_ms` is measured. `None` = no ack seen.
@@ -108,8 +108,8 @@ impl Pushable for RtmpPusher {
         RtmpPusher::av_skew_ms(self)
     }
 
-    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
-        RtmpPusher::take_av_invariant_events(self)
+    fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
+        RtmpPusher::take_av_events(self)
     }
 
     fn last_upstream_ack_at(&self) -> Option<std::time::Instant> {
