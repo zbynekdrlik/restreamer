@@ -296,14 +296,16 @@ async fn a_ready_session_with_no_stop_is_reaped_at_the_idle_timeout() {
     let mut h = Harness::with(
         FakeRig::default(),
         AvGateTimings {
-            idle_timeout: Duration::from_millis(250),
+            // The start counts too: with 250 ms a loaded machine was reaped
+            // before it was ready.
+            idle_timeout: Duration::from_secs(3),
             ..timings()
         },
     )
     .await;
     h.ready_session("s1").await;
     let row = h.wait_state("s1", SessionState::Failed).await;
-    assert_eq!(reason(&row), "idle timeout: no stop within 0 s");
+    assert_eq!(reason(&row), "idle timeout: no stop within 3 s");
     assert_eq!(h.yt_state.transitions(), vec!["live", "complete"]);
     assert!(h.rig.called(&format!("stop:{EVENT}")));
     assert!(h.rig.called(&format!("servers:{EVENT}")));
