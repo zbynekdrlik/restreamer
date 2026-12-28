@@ -292,6 +292,8 @@ pub fn EndpointTree() -> impl IntoView {
                                             "silent" => {
                                                 ("endpoint-mode-rescue", "VÝPADOK, NEPOSIELA SA NIČ")
                                             }
+                                            // #263: the next chunk is late.
+                                            "waiting" => ("endpoint-mode-rescue", "ČAKÁ NA DÁTA"),
                                             "recovering" => {
                                                 ("endpoint-mode-recovering", "RECOVERING")
                                             }

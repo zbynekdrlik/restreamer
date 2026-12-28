@@ -20,13 +20,17 @@ enum Sends {
     Returning,
     /// The connection to the platform broke and is being made again.
     Reconnecting,
+    /// The next chunk is late. The output still plays its buffer, or repeats
+    /// the last picture for the few seconds until the outage begins.
+    Waiting,
 }
 
-const WORST_FIRST: [Sends; 4] = [
+const WORST_FIRST: [Sends; 5] = [
     Sends::Nothing,
     Sends::Clip,
     Sends::Returning,
     Sends::Reconnecting,
+    Sends::Waiting,
 ];
 
 /// The content of the banner.
@@ -56,6 +60,8 @@ fn sends(ep: &DeliveryEndpointState) -> Option<Sends> {
         Some("silent") => Some(Sends::Nothing),
         Some("rescue") => Some(Sends::Clip),
         Some("recovering") => Some(Sends::Returning),
+        Some("waiting") => Some(Sends::Waiting),
+        _ if ep.stall_reason.as_deref() == Some("chunk_gap") => Some(Sends::Waiting),
         _ => Some(Sends::Reconnecting),
     }
 }
@@ -85,6 +91,7 @@ fn line(what: Sends, aliases: &str, eta_secs: Option<u64>) -> String {
             None => format!("{aliases}: vysielanie sa vracia"),
         },
         Sends::Reconnecting => format!("{aliases}: spojenie sa obnovuje"),
+        Sends::Waiting => format!("{aliases}: ďalšia časť vysielania mešká"),
     }
 }
 
@@ -110,6 +117,17 @@ pub fn notice(delivery: &DeliveryState, server_silent_secs: u64) -> Notice {
     if affected.is_empty() {
         return Notice::None;
     }
+    let out = affected
+        .iter()
+        .filter(|(w, _)| *w != Sends::Waiting)
+        .count();
+    if out == 0 {
+        let aliases: Vec<_> = affected.iter().map(|(_, ep)| ep.alias.as_str()).collect();
+        return Notice::Waiting(format!(
+            "Ďalšia časť vysielania mešká ({}). Zvyčajne dobehne sama, netreba nič robiť.",
+            aliases.join(", ")
+        ));
+    }
     let lines = WORST_FIRST
         .into_iter()
         .filter_map(|what| {
@@ -129,7 +147,7 @@ pub fn notice(delivery: &DeliveryState, server_silent_secs: u64) -> Notice {
     Notice::Outage {
         headline: format!(
             "Výpadok na {} z {} výstupov. Obnoví sa sám, netreba nič robiť.",
-            affected.len(),
+            out,
             delivery.endpoints.len()
         ),
         lines,
@@ -146,9 +164,14 @@ pub fn all_sending(delivery: &DeliveryState) -> bool {
             .all(|ep| ep.lifecycle == EndpointLifecycle::Live)
 }
 
-/// Whether an outage is on, so that its end can be announced.
-pub fn in_outage(now: &Notice, _before: bool) -> bool {
-    *now != Notice::None
+/// Whether an outage is on, so that its end can be announced. A late chunk
+/// starts none, and does not end one that is on.
+pub fn in_outage(now: &Notice, before: bool) -> bool {
+    match now {
+        Notice::None => false,
+        Notice::Waiting(_) => before,
+        Notice::Outage { .. } | Notice::ServerSilent(_) => true,
+    }
 }
 
 /// For how long the delivery server has not answered. The host sends a

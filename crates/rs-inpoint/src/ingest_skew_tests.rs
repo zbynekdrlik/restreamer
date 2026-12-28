@@ -7,7 +7,7 @@ use super::*;
 use rs_rtmp_push::SKEW_DEBOUNCE_CHUNKS;
 
 /// The operator alert threshold used across these tests (the production
-/// default; below the pusher's 4000 ms recovery kill).
+/// default; below the pusher's 4000 ms report limit).
 const THRESHOLD_MS: i64 = 2_000;
 
 /// Build one chunk's per-track input-PTS sequences given each track's start ts

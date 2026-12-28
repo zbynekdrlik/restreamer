@@ -108,7 +108,7 @@ pub async fn delivery_start(
 
     // Ingest A/V-skew gate (#354): refuse to spin up a paid VPS while the
     // SOURCE (OBS) is feeding video/audio desynced past the operator
-    // threshold — every endpoint would just skew-kill in a loop. The banner
+    // threshold — viewers would hear the sound beside the picture. The banner
     // already tells the operator to restart OBS; `force: true` is the
     // deliberate emergency override (audited below).
     let skew_active = state.inpoint_state.ingest_skew_active();

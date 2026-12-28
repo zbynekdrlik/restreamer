@@ -51,8 +51,10 @@ fn has_content_hash(path: &str) -> bool {
 }
 
 fn with_cache_rule(path: &str, mut resp: Response) -> Response {
-    let found = resp.status() != StatusCode::NOT_FOUND;
-    let rule = if found && is_code(path) && has_content_hash(path) {
+    // Never an error: a browser would keep it in place of the file.
+    let status = resp.status();
+    let served = status.is_success() || status == StatusCode::NOT_MODIFIED;
+    let rule = if served && is_code(path) && has_content_hash(path) {
         KEEP
     } else {
         ASK

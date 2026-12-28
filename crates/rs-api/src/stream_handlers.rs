@@ -136,7 +136,7 @@ pub async fn start_stream(
 
     // Ingest A/V-skew gate (#354): refuse to spin up a paid VPS while the
     // SOURCE (OBS) is feeding video/audio desynced past the operator
-    // threshold -- every endpoint would just skew-kill in a loop. This is
+    // threshold -- viewers would hear the sound beside the picture. This is
     // the REAL production "Start Delivering" path (the operator dashboard's
     // ControlBar button calls THIS endpoint, not `POST /delivery/start` --
     // that HTTP handler is unreachable from the current UI and only tested

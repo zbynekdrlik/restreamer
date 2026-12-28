@@ -88,11 +88,11 @@ const FREEZE_PUSH_TIMEOUT: std::time::Duration =
 /// Only a genuine producer stall (the producer signalled `false` after >=3
 /// 404s or >=3 fetch errors) escalates.
 ///
-/// Sets `stats.delivery_mode = "rescue"` on entry and resets it to
-/// `"normal"` on the chunk/stop exit paths so the dashboard correctly
-/// reflects the keepalive gap instead of showing stale `"normal"` state.
-/// On `EscalateToRescue` it leaves `delivery_mode = "rescue"` because
-/// `run_outage_rescue` owns it from there.
+/// Sets `stats.delivery_mode = "waiting"` on entry (not "rescue": no clip runs
+/// yet, #263) and resets it to `"normal"` on the chunk/stop exit paths so the
+/// dashboard correctly reflects the keepalive gap instead of showing stale
+/// `"normal"` state. On `EscalateToRescue` it leaves the mode, because
+/// `run_outage_rescue` sets its own from there.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
     pusher: &mut P,
@@ -131,12 +131,12 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
         alias,
         if freeze.is_some() { "freeze" } else { "wait" },
     );
-    // Surface keepalive gap on the dashboard: set delivery_mode to "rescue"
-    // so the UI doesn't falsely show "normal" during the starvation window.
+    // Surface keepalive gap on the dashboard, so the UI doesn't falsely show
+    // "normal" during the starvation window.
     // Lock is released immediately (not held across any .await).
     {
         let mut s = stats.lock().await;
-        s.delivery_mode = "rescue".to_string();
+        s.delivery_mode = rs_core::endpoint_lifecycle::WAITING_DELIVERY_MODE.to_string();
     }
     // C1 (#251): is this gap now a SUSTAINED outage that must escalate to a
     // fresh-session rescue? Gated on `producer_active==false` so trickle
@@ -168,7 +168,7 @@ pub(crate) async fn keepalive_until_chunk<P: consumer_helpers::Pushable>(
     // Shared exit bookkeeping. `resume` => record the TRUE gap for the
     // producer's adaptive controller and return the chunk; otherwise (stop) =>
     // return Stop. Both emit keepalive-ended and reset delivery_mode.
-    // `escalate` => leave delivery_mode "rescue" (run_outage_rescue owns it).
+    // `escalate` => leave delivery_mode (run_outage_rescue sets its own).
     macro_rules! finish {
         (resume $maybe:expr) => {{
             match $maybe {

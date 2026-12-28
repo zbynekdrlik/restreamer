@@ -4,8 +4,8 @@
 //!
 //! Every [`TICK`] the announced and the live broadcasts of every sign-in are
 //! read. A text not seen before goes to [`crate::text_check_ai`]; its result
-//! is stored under the text's hash, so the same text is never paid twice. The
-//! box without an OpenRouter key does none of it.
+//! is stored under the text's hash, so a text with a result is not paid again.
+//! The box without an OpenRouter key does none of it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -30,6 +30,10 @@ use crate::text_check_ai::{API_URL, Checker, MODEL, Problem};
 /// 2 API units per sign-in each time: with the 9 of stream-snv about 1 700 a
 /// day of 10,000.
 const TICK: Duration = Duration::from_mins(15);
+
+/// Units of the day this check leaves alone: the health of a running broadcast
+/// is read from the same budget and comes first.
+const RESERVE: u32 = 3_000;
 
 /// An announced broadcast whose start passed this long ago never came.
 const ABANDONED_AFTER: TimeDelta = TimeDelta::days(1);
@@ -98,12 +102,20 @@ fn is_current(text: &BroadcastText, now: DateTime<Utc>) -> bool {
     text.live || text.starts_at.is_some_and(|t| t > now - ABANDONED_AFTER)
 }
 
+fn take(quota: &QuotaTracker, units: u32) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        quota.remaining() >= RESERVE + units,
+        "the rest of YouTube's daily limit is left to the running broadcasts"
+    );
+    Ok(quota.acquire(units)?)
+}
+
 async fn read_texts(
     pool: &SqlitePool,
     quota: &QuotaTracker,
     label: &str,
 ) -> anyhow::Result<Vec<BroadcastText>> {
-    quota.acquire(texts::TEXTS_UNITS)?;
+    take(quota, texts::TEXTS_UNITS)?;
     Ok(texts::broadcast_texts(pool, label).await?)
 }
 
@@ -112,7 +124,7 @@ async fn read_name(
     quota: &QuotaTracker,
     label: &str,
 ) -> anyhow::Result<Option<String>> {
-    quota.acquire(texts::TITLE_UNITS)?;
+    take(quota, texts::TITLE_UNITS)?;
     Ok(texts::channel_title(pool, label).await?)
 }
 

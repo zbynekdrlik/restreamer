@@ -1,7 +1,7 @@
 //! Ingest A/V-skew gate tests for POST /delivery/start (#354).
 // #354 — the ingest A/V-skew gate on POST /delivery/start: while the source
 // (OBS) is desynced past the operator threshold, refuse to spin up a paid VPS
-// (every endpoint would skew-kill in a loop) — UNLESS the operator explicitly
+// (viewers would hear the sound beside the picture) — UNLESS the operator explicitly
 // forces it. The gate sits AFTER the rtmp-stable gate, so these tests make
 // the ingest LOOK stable (rtmp_stable_since well past the threshold) and then
 // toggle the ingest-skew latch.

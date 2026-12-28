@@ -22,9 +22,9 @@ pub(crate) fn normal_output_position(endpoints: &[DeliveryEndpointMetrics]) -> O
         .filter(|id| *id > 0)
 }
 
-/// Uploaded chunks ahead of `position`.
+/// Uploaded chunks ahead of `position`, 0 without one.
 pub(crate) fn chunks_ahead(sent: i64, position: Option<i64>) -> i64 {
-    (sent - position.unwrap_or(0)).max(0)
+    position.map_or(0, |p| (sent - p).max(0))
 }
 
 /// Seconds of uploaded content ahead of `position`, 0 without one. At most

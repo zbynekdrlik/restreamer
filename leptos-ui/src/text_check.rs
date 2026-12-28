@@ -42,18 +42,14 @@ pub fn summary(check: &TextCheck, at: Option<&str>) -> String {
     let Some(at) = at else {
         return "Prvá kontrola ešte neprebehla.".into();
     };
-    let checked = match check.checked {
-        0 => "nič ohlásené ani naživo".into(),
-        n => texts(n),
-    };
-    let clean = check.checked > 0
-        && check.broadcasts.is_empty()
-        && check.problem.is_none()
-        && check.unread.is_empty();
-    if clean {
-        format!("Bez chýb ({checked}, kontrola {at})")
-    } else {
-        format!("Kontrola {at}: {checked}")
+    let complete = check.problem.is_none() && check.unread.is_empty();
+    match check.checked {
+        0 if complete => format!("Kontrola {at}: nič ohlásené ani naživo"),
+        0 => format!("Posledná kontrola {at}"),
+        n if complete && check.broadcasts.is_empty() => {
+            format!("Bez chýb ({}, kontrola {at})", texts(n))
+        }
+        n => format!("Kontrola {at}: {}", texts(n)),
     }
 }
 

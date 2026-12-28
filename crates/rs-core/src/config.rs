@@ -414,8 +414,8 @@ pub struct InpointConfig {
     /// Ingest A/V-skew operator-alert threshold (ms). When the source (OBS)
     /// feeds video/audio desynced past this for the debounce window, the
     /// dashboard raises a red "restart OBS" banner and `Start Delivering` is
-    /// gated (#354). Deliberately BELOW the pusher's 4000 ms recovery kill so
-    /// the operator is warned BEFORE endpoints start skew-killing.
+    /// gated (#354). Deliberately BELOW the pusher's 4000 ms report limit, so
+    /// the operator hears of it here first.
     #[serde(default = "default_skew_threshold_ms")]
     pub skew_threshold_ms: i64,
 }

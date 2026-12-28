@@ -46,10 +46,11 @@ pub(crate) enum Problem {
 }
 
 impl Problem {
-    fn of_status(status: u16) -> Self {
+    fn of_refusal(status: u16, body: &str) -> Self {
         match status {
             401 => Self::Key,
-            402 | 403 => Self::Credit,
+            402 => Self::Credit,
+            403 if names_a_limit(body) => Self::Credit,
             _ => Self::Service,
         }
     }
@@ -58,6 +59,12 @@ impl Problem {
     pub(crate) fn is_final(self) -> bool {
         self != Self::Service
     }
+}
+
+/// OpenRouter answers 403 to a used-up limit, but also to one flagged text.
+fn names_a_limit(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|b| b["error"]["metadata"]["limit_source"].is_string())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -191,8 +198,8 @@ impl Checker {
             .await
             .map_err(|e| failed(Problem::Service, e))?;
         if !status.is_success() {
-            let why = format!("{status} {body}");
-            return Err(failed(Problem::of_status(status.as_u16()), why));
+            let problem = Problem::of_refusal(status.as_u16(), &body);
+            return Err(failed(problem, format!("{status} {body}")));
         }
         let answer: Answer =
             serde_json::from_str(&body).map_err(|e| failed(Problem::Service, e))?;

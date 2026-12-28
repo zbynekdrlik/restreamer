@@ -6110,8 +6110,7 @@ jobs:
           })
           Write-Host "expected to send nothing: [$($silent -join ', ')]; auto-stop lines in the host log: $($autoStop.Count)"
           if ($silent.Count -eq 0 -and $autoStop.Count -eq 0) { throw "FAILED (#455): no YouTube endpoint attached, the silent outage would not be tested" }
-          # Phase 1 ends as soon as the last endpoint shows "rescue", which its
-          # keepalive freeze already does 6 s before the outage starts. Wait for
+          # Phase 1 also ends on an endpoint that is only "recovering". Wait for
           # "silent", then let the 12 s tail end and 15 s of silence pass.
           $silentDeadline = (Get-Date).AddSeconds(60)
           do {

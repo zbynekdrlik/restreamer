@@ -110,7 +110,9 @@ impl EndpointLifecycle {
             Some(REFUSED_DELIVERY_MODE) => return EndpointLifecycle::Attention,
             // #408: the source stopped on purpose, nothing to recover.
             Some(ENDED_DELIVERY_MODE) => return EndpointLifecycle::Ended,
-            Some("rescue" | SILENT_DELIVERY_MODE) => return EndpointLifecycle::Rescue,
+            Some("rescue" | SILENT_DELIVERY_MODE | WAITING_DELIVERY_MODE) => {
+                return EndpointLifecycle::Rescue;
+            }
             Some("recovering") | Some("warmup") => return EndpointLifecycle::Recovering,
             _ => {}
         }

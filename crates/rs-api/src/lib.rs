@@ -603,7 +603,7 @@ async fn delivery_broadcast_loop(
                         target_delay_secs: fallback_target_delay,
                         session_start: session_start_time.clone(),
                         local_buffer_chunks: pending,
-                        s3_queue_chunks: sent,
+                        s3_queue_chunks: buffer_figure::chunks_ahead(sent, last_position),
                         cache_duration_secs: cache_duration,
                     });
                 }
