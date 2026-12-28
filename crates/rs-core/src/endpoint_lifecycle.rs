@@ -34,6 +34,11 @@ pub const ENDED_DELIVERY_MODE: &str = "ended";
 /// alike.
 pub const SILENT_DELIVERY_MODE: &str = "silent";
 
+/// `delivery_mode` of an endpoint whose next chunk is late: it repeats the last
+/// one (or waits for the first) until the chunk comes or the outage begins.
+/// Neither the clip nor silence yet; `compute` paints it like them (#263).
+pub const WAITING_DELIVERY_MODE: &str = "waiting";
+
 /// Stable, machine-matchable prefix on `LifecycleInput::stall_reason`
 /// identifying the #236 dead-target class: N consecutive Rust-pusher
 /// reconnects each sent zero bytes before the peer closed the connection
@@ -165,8 +170,9 @@ mod lifecycle_tests {
 
     #[test]
     fn rescue_mode_is_blue_rescue() {
-        // #455: with the clip or without it, the same survivable state.
-        for mode in ["rescue", SILENT_DELIVERY_MODE] {
+        // #455: with the clip or without it, the same survivable state. #263:
+        // so is the gap before either.
+        for mode in ["rescue", SILENT_DELIVERY_MODE, WAITING_DELIVERY_MODE] {
             let i = input(true, Some(mode), None, None);
             assert_eq!(EndpointLifecycle::compute(&i), EndpointLifecycle::Rescue);
         }

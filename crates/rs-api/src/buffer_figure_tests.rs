@@ -89,3 +89,11 @@ async fn the_buffer_is_capped() {
     let (pool, event_id) = event_with_sent_chunks(16).await;
     assert_eq!(buffer_secs(&pool, event_id, Some(1), 10).await, 15.0);
 }
+
+/// The count beside the seconds follows the same rule (#380).
+#[test]
+fn chunks_are_counted_from_the_position_and_not_without_one() {
+    assert_eq!(chunks_ahead(16, None), 0);
+    assert_eq!(chunks_ahead(16, Some(10)), 6);
+    assert_eq!(chunks_ahead(16, Some(17)), 0);
+}

@@ -104,7 +104,7 @@ async fn asked(server: &MockServer) -> usize {
 
 /// Run a round against `server` as YouTube and as OpenRouter.
 async fn a_round(state: &AppState, server: &MockServer) {
-    a_round_with(state, server, &QuotaTracker::new(1000)).await;
+    a_round_with(state, server, &QuotaTracker::new(10_000)).await;
 }
 
 async fn a_round_with(state: &AppState, server: &MockServer, quota: &QuotaTracker) {
@@ -173,8 +173,9 @@ async fn without_a_budget_youtube_is_not_asked() {
     }
     model(&server).await;
 
-    // `a` with its name, the texts of `b`, nothing of `c`.
-    let quota = QuotaTracker::new(2 * texts::TEXTS_UNITS + texts::TITLE_UNITS);
+    // `a` with its name, the texts of `b`, nothing of `c`: the last 3 000 of
+    // the day are left to the check of a running broadcast.
+    let quota = QuotaTracker::new(3_000 + 2 * texts::TEXTS_UNITS + texts::TITLE_UNITS);
     a_round_with(&state, &server, &quota).await;
     assert_eq!(view(&state).await["unread"], json!(["c"]));
     assert_eq!(calls(&server, "/liveBroadcasts").await, 4);

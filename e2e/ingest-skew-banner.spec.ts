@@ -48,6 +48,8 @@ test("desynced OBS source raises the red ingest-skew banner, clean console", asy
   await expect(banner).toContainText("OBS");
   await expect(banner).toContainText("rozídené");
   await expect(banner).toContainText("reštartuj");
+  // #369: a skew no longer cuts an output, it is what viewers hear.
+  await expect(banner).toContainText("diváci by mali zvuk mimo obrazu");
 
   const real = consoleMessages.filter(
     (m) => !ALLOWED_CONSOLE.some((r) => r.test(m)),

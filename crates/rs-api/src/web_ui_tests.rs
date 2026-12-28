@@ -106,3 +106,16 @@ async fn a_page_is_never_kept_for_good() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(cache, "no-cache");
 }
+
+/// Only the file itself is kept, never an error in its place.
+#[test]
+fn an_error_is_never_kept_for_good() {
+    let rule = |status: StatusCode| {
+        let resp = with_cache_rule(HASHED_JS, status.into_response());
+        resp.headers()[header::CACHE_CONTROL].clone()
+    };
+    assert_eq!(rule(StatusCode::OK), KEEP);
+    assert_eq!(rule(StatusCode::NOT_MODIFIED), KEEP);
+    assert_eq!(rule(StatusCode::NOT_FOUND), ASK);
+    assert_eq!(rule(StatusCode::INTERNAL_SERVER_ERROR), ASK);
+}

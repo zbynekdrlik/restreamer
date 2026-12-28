@@ -33,6 +33,8 @@ const WORST_FIRST: [Sends; 4] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
     None,
+    /// The next part of the broadcast is late, nothing more yet.
+    Waiting(String),
     Outage {
         headline: String,
         lines: Vec<String>,
@@ -144,6 +146,11 @@ pub fn all_sending(delivery: &DeliveryState) -> bool {
             .all(|ep| ep.lifecycle == EndpointLifecycle::Live)
 }
 
+/// Whether an outage is on, so that its end can be announced.
+pub fn in_outage(now: &Notice, _before: bool) -> bool {
+    *now != Notice::None
+}
+
 /// For how long the delivery server has not answered. The host sends a
 /// `PipelineState` every 2 s, but a `DeliveryStatus` only when the server
 /// answered; `answered_ms` is when the last one came.
@@ -244,6 +251,50 @@ mod tests {
                 ],
             }
         );
+    }
+
+    /// Missing chunks are no broken connection and no replacement clip.
+    #[test]
+    fn a_late_part_of_the_broadcast_is_no_outage_yet() {
+        let bridge = ep("Kiko", Rescue, "waiting", None);
+        let mut gap = ep("YT", Buffering, "normal", None);
+        gap.stall_reason = Some("chunk_gap".into());
+        let live = ep("OK", Live, "normal", None);
+        assert_eq!(
+            notice(&delivery(vec![bridge.clone(), gap.clone(), live]), 0),
+            Notice::Waiting(
+                "Ďalšia časť vysielania mešká (Kiko, YT). Zvyčajne dobehne sama, netreba nič robiť."
+                    .to_string()
+            )
+        );
+
+        // Beside a real outage it is one of the lines, not one of the count.
+        let silent = ep("FB", Rescue, "silent", None);
+        assert_eq!(
+            notice(&delivery(vec![bridge, gap, silent]), 0),
+            Notice::Outage {
+                headline: "Výpadok na 1 z 3 výstupov. Obnoví sa sám, netreba nič robiť."
+                    .to_string(),
+                lines: vec![
+                    "FB: neposiela sa nič, vysielanie sa vráti po obnovení signálu".to_string(),
+                    "Kiko, YT: ďalšia časť vysielania mešká".to_string(),
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn only_a_real_outage_has_an_end_to_announce() {
+        let waiting = Notice::Waiting(String::new());
+        assert!(!in_outage(&waiting, false));
+        assert!(in_outage(&waiting, true));
+        assert!(!in_outage(&Notice::None, true));
+        assert!(in_outage(&Notice::ServerSilent(String::new()), false));
+        let outage = Notice::Outage {
+            headline: String::new(),
+            lines: vec![],
+        };
+        assert!(in_outage(&outage, false));
     }
 
     #[test]

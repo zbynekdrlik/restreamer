@@ -609,6 +609,9 @@ mod fast_upload_gap_regression {
             );
         }
 
+        // #263: no clip runs yet, so the dashboard must not say it does.
+        assert_eq!(stats.lock().await.delivery_mode, "waiting");
+
         // Phase 2 — keep the gap open WELL past the old 10s rescue threshold.
         // The keepalive must STILL push only the freeze chunk: a long gap is a
         // frozen picture, never the codec-foreign rescue clip.

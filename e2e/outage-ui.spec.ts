@@ -222,6 +222,23 @@ test("the outage banner says per output what viewers get, and when it is over", 
   await expect(page.locator(".endpoint-mode-warmup")).toHaveCount(0);
   await expect(restored).toHaveCount(0);
 
+  // A late chunk is said as that: no clip, no broken connection, and no
+  // "outage over" when it comes.
+  await broadcast(
+    request,
+    deliveryStatus([
+      endpoint("YT A", { delivery_mode: "waiting", lifecycle: "rescue" }),
+      endpoint("FB", { stall_reason: "chunk_gap", lifecycle: "buffering" }),
+    ]),
+  );
+  await expect(banner).toHaveText(
+    "Ďalšia časť vysielania mešká (YT A, FB). Zvyčajne dobehne sama, netreba nič robiť.",
+  );
+  await expect(page.locator(".endpoint-mode-rescue")).toHaveText("ČAKÁ NA DÁTA");
+  await broadcast(request, deliveryStatus([endpoint("YT A"), endpoint("FB")]));
+  await expect(banner).toHaveCount(0);
+  await expect(restored).toHaveCount(0);
+
   const real = consoleMessages.filter((m) => !ALLOWED_CONSOLE.some((r) => r.test(m)));
   expect(real).toEqual([]);
 });

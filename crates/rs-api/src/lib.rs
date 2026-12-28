@@ -496,7 +496,7 @@ async fn delivery_broadcast_loop(
                     .unwrap_or(0);
                 let position = buffer_figure::normal_output_position(&final_endpoints);
                 last_position = position;
-                let s3_queue = (sent_chunks - position.unwrap_or(0)).max(0);
+                let s3_queue = buffer_figure::chunks_ahead(sent_chunks, position);
 
                 let cache_duration =
                     buffer_figure::buffer_secs(&pool, event.id, position, target_delay).await;

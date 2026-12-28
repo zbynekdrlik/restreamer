@@ -22,6 +22,11 @@ pub(crate) fn normal_output_position(endpoints: &[DeliveryEndpointMetrics]) -> O
         .filter(|id| *id > 0)
 }
 
+/// Uploaded chunks ahead of `position`.
+pub(crate) fn chunks_ahead(sent: i64, position: Option<i64>) -> i64 {
+    (sent - position.unwrap_or(0)).max(0)
+}
+
 /// Seconds of uploaded content ahead of `position`, 0 without one. At most
 /// 1.5x the target: a genuine surplus stays visible, a sum of old sessions
 /// does not (#187).

@@ -108,6 +108,22 @@ mod tests {
         }
     }
 
+    /// Nothing checked is not nothing announced.
+    #[test]
+    fn a_check_that_read_nothing_does_not_say_that_nothing_is_announced() {
+        let stopped = TextCheck {
+            problem: Some("key".into()),
+            ..checked(0)
+        };
+        let unread = TextCheck {
+            unread: vec!["A".into()],
+            ..checked(0)
+        };
+        for check in [stopped, unread] {
+            assert_eq!(summary(&check, Some("09:15")), "Posledná kontrola 09:15");
+        }
+    }
+
     #[test]
     fn each_problem_has_its_reason() {
         let of = |problem: &str| {

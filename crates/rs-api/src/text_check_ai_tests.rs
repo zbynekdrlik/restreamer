@@ -95,13 +95,27 @@ async fn a_refused_question_says_why() {
     let refused = |status| ResponseTemplate::new(status).set_body_string("no");
     assert_eq!(problem_of(refused(401)).await, Problem::Key);
     assert_eq!(problem_of(refused(402)).await, Problem::Credit);
-    assert_eq!(problem_of(refused(403)).await, Problem::Credit);
     assert_eq!(problem_of(refused(429)).await, Problem::Service);
     assert_eq!(problem_of(refused(503)).await, Problem::Service);
 
     assert!(Problem::Key.is_final());
     assert!(Problem::Credit.is_final());
     assert!(!Problem::Service.is_final());
+}
+
+/// 403 is the key's limit, but also a refusal of this one text.
+#[tokio::test]
+async fn a_403_is_the_limit_only_when_it_names_one() {
+    let refused = |metadata: Value| {
+        let error = json!({ "error": { "code": 403, "message": "no", "metadata": metadata } });
+        ResponseTemplate::new(403).set_body_json(error)
+    };
+    let limit = json!({ "limit_source": "openrouter_key_limit" });
+    assert_eq!(problem_of(refused(limit)).await, Problem::Credit);
+    let flagged = json!({ "reasons": ["violence"], "flagged_input": "..." });
+    assert_eq!(problem_of(refused(flagged)).await, Problem::Service);
+    let page = ResponseTemplate::new(403).set_body_string("<html>");
+    assert_eq!(problem_of(page).await, Problem::Service);
 }
 
 #[tokio::test]

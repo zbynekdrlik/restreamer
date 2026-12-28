@@ -4,7 +4,7 @@
 //! itself, red stays for what needs the operator. The wording is in
 //! [`crate::outage`].
 
-use crate::outage::{Notice, all_sending, notice};
+use crate::outage::{Notice, all_sending, in_outage, notice};
 use crate::store::DashboardStore;
 use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
@@ -24,10 +24,11 @@ pub fn OutageBanner() -> impl IntoView {
     // Parked in the owner's arena, so it is cancelled with the component (#343).
     let timer = StoredValue::new_local(None::<Timeout>);
     Effect::new(move |was_out: Option<bool>| {
-        let out = shown.with(|n| *n != Notice::None);
-        if out {
+        let was_out = was_out == Some(true);
+        let out = shown.with(|n| in_outage(n, was_out));
+        if shown.with(|n| *n != Notice::None) {
             restored.set(false);
-        } else if was_out == Some(true) && store.delivery.with_untracked(all_sending) {
+        } else if was_out && store.delivery.with_untracked(all_sending) {
             restored.set(true);
             timer.set_value(Some(Timeout::new(RESTORED_SHOWN_MS, move || {
                 restored.try_set(false);
@@ -39,6 +40,14 @@ pub fn OutageBanner() -> impl IntoView {
     view! {
         {move || match shown.get() {
             Notice::None => None,
+            Notice::Waiting(text) => Some(
+                view! {
+                    <div class="banner banner--recovering" role="status">
+                        {text}
+                    </div>
+                }
+                .into_any(),
+            ),
             Notice::Outage { headline, lines } => Some(
                 view! {
                     <div class="banner banner--recovering" role="status">
