@@ -98,6 +98,7 @@ pub mod throughput_endpoints;
 mod ui_usage_control_ids_tests;
 pub mod ui_usage_handlers;
 pub mod uploads_endpoints;
+pub(crate) mod web_ui;
 pub mod websocket;
 pub mod youtube;
 #[cfg(test)]

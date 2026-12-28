@@ -330,10 +330,7 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
     // Serve the WASM frontend from the www_dir if configured,
     // so LAN browsers can access the dashboard at http://<host>:8910/
     if let Some(www_dir) = &state.www_dir {
-        use tower_http::services::{ServeDir, ServeFile};
-        let index = www_dir.join("index.html");
-        let serve = ServeDir::new(www_dir).fallback(ServeFile::new(index));
-        router = router.fallback_service(serve);
+        router = router.fallback_service(crate::web_ui::service(www_dir));
     }
 
     // Origin-aware access control (#70/#273/#337/#339) goes on LAST, AFTER
