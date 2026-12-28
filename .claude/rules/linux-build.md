@@ -85,6 +85,12 @@ paths:
     transient `systemd-run --on-calendar` re-enable; the box rebooted, the transient unit
     was gone, and stream-pp sat on 0.29.57 with the timer off until 27.10 (#323).
 
+  - **After every release read this on stream-pp.** An event the crew did not Stop holds the
+    update for good: the auto-stop after the program (#446) ends only the delivery and leaves
+    `receiving_activated` on. Seen 8.12. and 28.12.2026. The owner keeps the idle rule (#452):
+    with no publisher connected, `POST /api/v1/events/<id>/deactivate`, and the next check
+    installs it.
+
   Read it with `journalctl -u restreamer-upgrade` (one line per check) and
   `systemctl list-timers restreamer-upgrade.timer`. The release signs the `.deb` with
   `TAURI_SIGNING_PRIVATE_KEY` (tauri-cli reads the password from the env; never pass
