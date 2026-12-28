@@ -39,6 +39,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "job-owner.ps1")
+. (Join-Path $PSScriptRoot "rig-lease-scope.ps1")
 
 $Base = if ($env:RIG_LEASE_API) { $env:RIG_LEASE_API.TrimEnd("/") } else { "http://dev1.local:8890" }
 $Token = $env:RIG_LEASE_TOKEN
@@ -115,7 +116,7 @@ function Invoke-Acquire {
     job = "$($env:GITHUB_JOB)"
     max_hold_s = $hold
     reason = Get-LeaseReason
-    resources = @("strih-snv", "stream-snv")
+    resources = $RigLeaseResources
   }
   $deadline = $env:RIG_LEASE_DEADLINE_EPOCH -as [double]
   $poll = if ($env:RIG_LEASE_POLL_S) { [int]$env:RIG_LEASE_POLL_S } else { 30 }

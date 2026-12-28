@@ -67,7 +67,9 @@ may only START and STOP OBS streaming. CI never kills, relaunches, schedules, re
     - **camera-box manages the rig (camera-box issue 1580, #458).** The acquire declares
       `max_hold_s` (the job's `RIG_LEASE_HOLD_S`, 60..4500 = our standing ceiling; longer
       needs a camera-box booking), a one-line `reason` (`RIG_LEASE_REASON` + job + run) and
-      `resources` [strih-snv, stream-snv]. The release time is acquire + hold and a heartbeat
+      `resources` [strih-snv, stream-snv]. Both readers ask only about these two
+      (`?resources=`, list and address in `rig-lease-scope.ps1`): the overall `held` is any
+      project's hold on any machine. The release time is acquire + hold and a heartbeat
       never moves it: the heartbeat asks `/rig-lease/extend` (+1800 s) 300 s before the hold
       ends. A 403 (`booking_required` at acquire, `extend_not_granted`) is final, never
       retried; a refused extend means the server reclaims the lease 180 s after the hold.
