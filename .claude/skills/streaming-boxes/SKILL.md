@@ -88,7 +88,7 @@ plus the live mixer audio (likely music, a YouTube ban risk), and PP has no YT-s
 
 Hetzner buckets are region-bound, so the region lives in the bucket NAME. The
 bucket is `restreamer-live-fsn1` (endpoint `https://fsn1.your-objectstorage.com`,
-region `fsn1`), in Restreamer's own Hetzner project since version 1.0.1 (#482). A bucket
+region `fsn1`), in Restreamer's own Hetzner project since version 1.1.0 (#482). A bucket
 cannot be moved between projects, so `restreamer-chunks-fsn1` in the old shared project was
 replaced by it. The old nbg1 bucket `restreamer-chunks` was **deleted 2026-07-27**
 — it had sat unused but BILLED since the 2026-06-24 fsn1 migration (#278), 94 640
