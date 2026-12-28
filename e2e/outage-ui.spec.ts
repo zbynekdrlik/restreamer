@@ -236,6 +236,20 @@ test("a delivery server that stopped answering is said, not hidden behind old da
       consoleMessages.push(`[${msg.type()}] ${msg.text()}`);
     }
   });
+  // The page's own connection can be cut, and the server's status held back:
+  // the mock sends one to every new socket, the real host does not.
+  let cutPage = () => {};
+  let holdStatus = false;
+  await page.routeWebSocket(/\/api\/v1\/ws$/, (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((m) => {
+      if (!(holdStatus && String(m).includes('"DeliveryStatus"'))) ws.send(m);
+    });
+    cutPage = () => {
+      void server.close();
+      void ws.close();
+    };
+  });
   await page.clock.install();
   await page.addInitScript(tauriMockScript);
   await request.post("http://127.0.0.1:8910/api/v1/__reset");
@@ -258,6 +272,16 @@ test("a delivery server that stopped answering is said, not hidden behind old da
   await expect(silent).toHaveText(
     "Server, ktorý posiela vysielanie ďalej, neodpovedá už 2 min. Zvyčajne vypadol internet v budove, skontrolujte pripojenie. Stav výstupov nižšie je spred výpadku.",
   );
+
+  // The page reconnects while the server is still silent: no false end.
+  holdStatus = true;
+  cutPage();
+  await page.clock.fastForward(2_000);
+  await waitForWsClient(page, request);
+  await broadcast(request, pipelineTick);
+  await expect(silent).toBeVisible();
+  await expect(page.locator(".banner--restored")).toHaveCount(0);
+  holdStatus = false;
 
   // It answers again and every output sends.
   await broadcast(request, deliveryStatus([endpoint("YT A")]));

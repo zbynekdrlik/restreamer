@@ -5,6 +5,7 @@
 mod api;
 mod app;
 mod components;
+mod outage;
 mod store;
 mod usage;
 mod utils;

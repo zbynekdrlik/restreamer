@@ -319,6 +319,8 @@ fn dispatch_event(store: DashboardStore, event: WsEvent) {
             endpoint_count,
             endpoints,
         } => {
+            store.server_answered_ms.set(js_sys::Date::now());
+            store.server_silent_secs.set(0);
             store.delivery.update(|d| {
                 // Compute bandwidth from bytes_processed_total delta (poll interval ~2s)
                 let new_endpoints: Vec<DeliveryEndpointState> = endpoints
@@ -466,6 +468,11 @@ fn dispatch_event(store: DashboardStore, event: WsEvent) {
             s3_queue_chunks,
             cache_duration_secs,
         } => {
+            store.server_silent_secs.set(crate::outage::server_silent_secs(
+                &state,
+                store.server_answered_ms.get_untracked(),
+                js_sys::Date::now(),
+            ));
             store.pipeline_state.set(crate::store::PipelineState {
                 state,
                 event_id,
@@ -524,6 +531,13 @@ fn connect_with_backoff(store: DashboardStore, delay_ms: u32) {
     let ws = match WebSocket::open(&url) {
         Ok(ws) => {
             store.ws_connected.set(true);
+            store.server_answered_ms.update(|ms| {
+                *ms = crate::outage::answered_ms_on_connect(
+                    *ms,
+                    store.server_silent_secs.get_untracked(),
+                    js_sys::Date::now(),
+                );
+            });
             ws
         }
         Err(_) => {

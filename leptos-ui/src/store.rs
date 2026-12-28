@@ -215,6 +215,10 @@ pub struct DashboardStore {
 
     // Pipeline state
     pub pipeline_state: RwSignal<PipelineState>,
+    /// When the delivery server's status last arrived (`Date.now()`), and for
+    /// how many seconds it has been missing (#263, `outage::server_silent_secs`).
+    pub server_answered_ms: RwSignal<f64>,
+    pub server_silent_secs: RwSignal<u64>,
     pub selected_event_id: RwSignal<Option<i64>>,
 
     // YouTube health (polled every 30s)
@@ -277,6 +281,8 @@ impl DashboardStore {
             log_component: RwSignal::new("rs_inpoint".to_string()),
             delivery: RwSignal::new(DeliveryState::default()),
             pipeline_state: RwSignal::new(PipelineState::default()),
+            server_answered_ms: RwSignal::new(0.0),
+            server_silent_secs: RwSignal::new(0),
             selected_event_id: RwSignal::new(None),
             youtube_health: RwSignal::new(None),
             obs_status: RwSignal::new(ObsStatus::default()),
