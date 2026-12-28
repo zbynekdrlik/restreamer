@@ -343,6 +343,9 @@ async fn delivery_broadcast_loop(
     let mut last_event_id: Option<i64> = None;
     let mut last_event_name: Option<String> = None;
     let mut last_state_str = String::from("idle");
+    // Where the outputs stood at the last answer: a server that does not answer
+    // for a moment must not make the buffer figure jump (#380).
+    let mut last_position: Option<i64> = None;
 
     // Track session start time for display in dashboard
     let mut session_start_time: Option<String> = None;
@@ -389,6 +392,7 @@ async fn delivery_broadcast_loop(
                 });
                 prev_alive.clear();
                 session_start_time = None;
+                last_position = None;
                 continue;
             }
         };
@@ -488,6 +492,7 @@ async fn delivery_broadcast_loop(
                     .await
                     .unwrap_or(0);
                 let position = buffer_figure::normal_output_position(&final_endpoints);
+                last_position = position;
                 let s3_queue = (sent_chunks - position.unwrap_or(0)).max(0);
 
                 let cache_duration =
@@ -581,9 +586,13 @@ async fn delivery_broadcast_loop(
                         .flatten()
                         .and_then(|ev| ev.cache_delay_secs.map(|s| s as u64))
                         .unwrap_or(config.delivery.delivery_delay_secs);
-                    let cache_duration =
-                        buffer_figure::buffer_secs(&pool, eid, Some(0), fallback_target_delay)
-                            .await;
+                    let cache_duration = buffer_figure::buffer_secs(
+                        &pool,
+                        eid,
+                        last_position,
+                        fallback_target_delay,
+                    )
+                    .await;
                     let _ = ws_tx.send(WsEvent::PipelineState {
                         state: last_state_str.clone(),
                         event_id: Some(eid),
