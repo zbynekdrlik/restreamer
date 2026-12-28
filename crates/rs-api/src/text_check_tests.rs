@@ -91,15 +91,25 @@ async fn model(server: &MockServer) {
         .await;
 }
 
-async fn asked(server: &MockServer) -> usize {
+/// How often `endpoint` was called.
+async fn calls(server: &MockServer, endpoint: &str) -> usize {
     let all = server.received_requests().await.unwrap();
-    all.iter().filter(|r| r.method.as_str() == "POST").count()
+    all.iter().filter(|r| r.url.path() == endpoint).count()
+}
+
+/// How many texts the model was asked about.
+async fn asked(server: &MockServer) -> usize {
+    calls(server, "/chat/completions").await
 }
 
 /// Run a round against `server` as YouTube and as OpenRouter.
 async fn a_round(state: &AppState, server: &MockServer) {
+    a_round_with(state, server, &QuotaTracker::new(1000)).await;
+}
+
+async fn a_round_with(state: &AppState, server: &MockServer, quota: &QuotaTracker) {
     unsafe { std::env::set_var("YOUTUBE_API_BASE", server.uri()) };
-    let done = round(state, &Checker::new(server.uri()), now()).await;
+    let done = round(state, &Checker::new(server.uri()), quota, now()).await;
     unsafe { std::env::remove_var("YOUTUBE_API_BASE") };
     done.unwrap();
 }
@@ -145,6 +155,53 @@ async fn a_mistake_is_shown_with_its_channel_and_a_text_is_checked_once() {
     a_round(&state, &server).await;
     assert_eq!(view(&state).await, shown);
     assert_eq!(asked(&server).await, 2, "an unchanged text costs nothing");
+    assert_eq!(
+        calls(&server, "/channels").await,
+        2,
+        "nor does a known name"
+    );
+}
+
+#[tokio::test]
+async fn without_a_budget_youtube_is_not_asked() {
+    let _env = env_guard().lock().await;
+    let server = MockServer::start().await;
+    let state = a_box("K", &["a", "b", "c"], RigState::On).await;
+    let live = |title| json!([{ "id": title, "snippet": { "title": title } }]);
+    for label in ["a", "b", "c"] {
+        channel(&server, label, live(label), json!([])).await;
+    }
+    model(&server).await;
+
+    // `a` with its name, the texts of `b`, nothing of `c`.
+    let quota = QuotaTracker::new(2 * texts::TEXTS_UNITS + texts::TITLE_UNITS);
+    a_round_with(&state, &server, &quota).await;
+    assert_eq!(view(&state).await["unread"], json!(["c"]));
+    assert_eq!(calls(&server, "/liveBroadcasts").await, 4);
+    assert_eq!(calls(&server, "/channels").await, 1);
+
+    // A channel that says nothing needs no name.
+    let state = a_box("K", &["a"], RigState::On).await;
+    let silent = MockServer::start().await;
+    channel(&silent, "a", json!([]), json!([])).await;
+    a_round(&state, &silent).await;
+    assert_eq!(calls(&silent, "/channels").await, 0);
+}
+
+#[tokio::test]
+async fn the_loop_checks_at_the_start_and_ends_with_the_service() {
+    let state = a_box("K", &[], RigState::On).await;
+    let (shutdown, ending) = broadcast::channel(1);
+    let task = tokio::spawn(run_text_check(state.clone(), ending));
+    let checked = async {
+        while state.text_check.seen().checked_at.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let limit = Duration::from_secs(10);
+    tokio::time::timeout(limit, checked).await.unwrap();
+    shutdown.send(()).unwrap();
+    tokio::time::timeout(limit, task).await.unwrap().unwrap();
 }
 
 #[tokio::test]

@@ -17,6 +17,7 @@ use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
 use rs_core::db;
 use rs_core::text_check::Mistake;
+use rs_youtube::quota::QuotaTracker;
 use rs_youtube::texts::{self, BroadcastText};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,7 +29,7 @@ use crate::text_check_ai::{API_URL, Checker, MODEL, Problem};
 
 /// 2 API units per sign-in each time: with the 9 of stream-snv about 1 700 a
 /// day of 10,000.
-const TICK: Duration = Duration::from_secs(15 * 60);
+const TICK: Duration = Duration::from_mins(15);
 
 /// An announced broadcast whose start passed this long ago never came.
 const ABANDONED_AFTER: TimeDelta = TimeDelta::days(1);
@@ -97,26 +98,28 @@ fn is_current(text: &BroadcastText, now: DateTime<Utc>) -> bool {
     text.live || text.starts_at.is_some_and(|t| t > now - ABANDONED_AFTER)
 }
 
-/// Take `units` of the shared YouTube budget.
-fn budget(units: u32) -> anyhow::Result<()> {
-    crate::delivery_status::youtube_quota_tracker()
-        .acquire(units)
-        .map_err(|_| anyhow::anyhow!("the YouTube budget is used up"))
-}
-
-async fn read_texts(pool: &SqlitePool, label: &str) -> anyhow::Result<Vec<BroadcastText>> {
-    budget(texts::TEXTS_UNITS)?;
+async fn read_texts(
+    pool: &SqlitePool,
+    quota: &QuotaTracker,
+    label: &str,
+) -> anyhow::Result<Vec<BroadcastText>> {
+    quota.acquire(texts::TEXTS_UNITS)?;
     Ok(texts::broadcast_texts(pool, label).await?)
 }
 
-async fn read_name(pool: &SqlitePool, label: &str) -> anyhow::Result<Option<String>> {
-    budget(texts::TITLE_UNITS)?;
+async fn read_name(
+    pool: &SqlitePool,
+    quota: &QuotaTracker,
+    label: &str,
+) -> anyhow::Result<Option<String>> {
+    quota.acquire(texts::TITLE_UNITS)?;
     Ok(texts::channel_title(pool, label).await?)
 }
 
 /// The channels as they are now, `before` where YouTube does not answer.
 async fn read_channels(
     pool: &SqlitePool,
+    quota: &QuotaTracker,
     before: &BTreeMap<String, Channel>,
     now: DateTime<Utc>,
 ) -> anyhow::Result<BTreeMap<String, Channel>> {
@@ -128,23 +131,23 @@ async fn read_channels(
             continue;
         }
         let mut channel = before.get(&grant.label).cloned().unwrap_or_default();
-        match read_texts(pool, &grant.label).await {
+        match read_texts(pool, quota, &grant.label).await {
             Ok(mut texts) => {
                 texts.retain(|t| is_current(t, now) && !ours.contains(&t.id));
+                if channel.name.is_none() && !texts.is_empty() {
+                    channel.name = read_name(pool, quota, &grant.label)
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(label = %grant.label, "text check: no channel name: {e:#} (#83)");
+                            None
+                        });
+                }
                 channel.texts = texts;
                 channel.unread = false;
             }
             Err(e) => {
                 tracing::warn!(label = %grant.label, "text check: cannot read the channel: {e:#} (#83)");
                 channel.unread = true;
-            }
-        }
-        if channel.name.is_none() && !channel.unread && !channel.texts.is_empty() {
-            match read_name(pool, &grant.label).await {
-                Ok(name) => channel.name = name,
-                Err(e) => {
-                    tracing::warn!(label = %grant.label, "text check: no channel name: {e:#} (#83)");
-                }
             }
         }
         channels.insert(grant.label, channel);
@@ -182,13 +185,18 @@ async fn check_new(
 }
 
 /// One round. Off without a key; idle while the rig is off.
-async fn round(state: &AppState, checker: &Checker, now: DateTime<Utc>) -> anyhow::Result<()> {
+async fn round(
+    state: &AppState,
+    checker: &Checker,
+    quota: &QuotaTracker,
+    now: DateTime<Utc>,
+) -> anyhow::Result<()> {
     let key = key(state);
     if key.is_empty() || !state.rig.is_on() {
         return Ok(());
     }
     let mut seen = state.text_check.seen();
-    seen.channels = read_channels(&state.pool, &seen.channels, now).await?;
+    seen.channels = read_channels(&state.pool, quota, &seen.channels, now).await?;
     seen.problem = check_new(&state.pool, checker, &key, &seen).await?;
     seen.checked_at = Some(now);
     state.text_check.put(seen);
@@ -207,12 +215,13 @@ fn key(state: &AppState) -> String {
 /// Checks the texts for as long as the service runs.
 pub async fn run_text_check(state: AppState, mut shutdown: broadcast::Receiver<()>) {
     let checker = Checker::new(API_URL);
+    let quota = crate::delivery_status::youtube_quota_tracker();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                if let Err(e) = round(&state, &checker, Utc::now()).await {
+                if let Err(e) = round(&state, &checker, quota, Utc::now()).await {
                     tracing::warn!("text check: {e:#} (#83)");
                 }
             }
