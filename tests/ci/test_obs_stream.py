@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -248,14 +249,19 @@ class MockObs:
 
 
 class MockLease:
-    """Serves `body`; FREE once `free_after_s` seconds have passed (never, when None)."""
+    """Serves `body`; FREE once `free_after_s` seconds have passed (never, when None).
 
-    def __init__(self, body: dict, free_after_s: float | None = None) -> None:
+    `elsewhere`: the holder has only machines our jobs do not use, so a read scoped to ours
+    (`?resources=`, dcontroller's rig-lease-server.py) is free and the overall one is held."""
+
+    def __init__(self, body: dict, free_after_s: float | None = None, elsewhere: bool = False) -> None:
         start = time.monotonic()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 (http.server API)
-                freed = free_after_s is not None and time.monotonic() - start >= free_after_s
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                freed = (free_after_s is not None and time.monotonic() - start >= free_after_s
+                         or elsewhere and query.get("resources") == ["strih-snv,stream-snv"])
                 payload = json.dumps(FREE if freed else body).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -366,6 +372,7 @@ class Case:
     audio: dict | None = field(default_factory=lambda: dict(AUDIO_OK))  # #379 sampler; None = down
     audio_breach: bool = False        # #379: the watchdog already recorded a breach in this job
     lease_free_after_s: float | None = None  # #349: camera-box releases the rig after this long
+    lease_elsewhere: bool = False     # #477: another project holds only a machine we do not use
     deadline_in_s: float | None = None  # #349: the job's lease deadline an earlier check recorded
 
     def foreign_kept(self) -> bool:
@@ -413,6 +420,8 @@ CASES = [
          lease=FREE),
     Case("start: rig lease held -> no start, no marker", OS_, START, ObsState(), 1, "holds the rig lease", [],
          lease=HELD, forbid_requests={"StartStream", "GetVersion"}),
+    Case("start: another project holds only a machine we do not use -> starts", OS_, START, ObsState(), 0, "kbps",
+         ["true"], lease=HELD, lease_elsewhere=True, require_requests={"StartStream"}, may_change_state=True),
     Case("start: the lease is this job's own -> starts", OS_, START, ObsState(), 0, "kbps", ["true"],
          lease=HELD_BY_US, require_requests={"StartStream"}, may_change_state=True),
     Case("start: the lease is another job's of the same run -> no start", OS_, START, ObsState(), 1,
@@ -492,6 +501,9 @@ CASES = [
     Case("republish: rig lease held with job budget left -> refuses at once", OS_, REPUBLISH, ObsState(streaming=True), 1,
          "holds the rig lease", ["false"], lease=HELD, deadline_in_s=600, forbid_requests={"StartStream"}, may_stop=True,
          may_change_state=True),
+    Case("republish: another project holds only a machine we do not use -> restarts", OS_, REPUBLISH,
+         ObsState(streaming=True), 0, "Measured dead air", ["false", "true"], lease=HELD, lease_elsewhere=True,
+         may_stop=True, may_change_state=True, require_requests={"StopStream", "StartStream"}),
     Case("republish: under this job's own lease -> restarts", OS_, REPUBLISH, ObsState(streaming=True), 0,
          "Measured dead air", ["false", "true"], lease=HELD_BY_US, may_stop=True, may_change_state=True,
          require_requests={"StartStream"}),
@@ -547,7 +559,7 @@ def run_case(case: Case) -> list[str]:
     with tempfile.TemporaryDirectory() as tmp_s:
         tmp = Path(tmp_s)
         obs = None if case.obs_down else MockObs(case.state)
-        lease = MockLease(case.lease, case.lease_free_after_s) if case.lease else None
+        lease = MockLease(case.lease, case.lease_free_after_s, case.lease_elsewhere) if case.lease else None
         audio = MockLease(case.audio) if case.audio is not None else None
         api = MockRestreamerApi()
         if case.audio_breach:
