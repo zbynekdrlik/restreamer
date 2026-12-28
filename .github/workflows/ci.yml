@@ -20,6 +20,11 @@ concurrency:
   group: rust-ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The bucket of Config::default(): the boxes read it, CI writes into it.
+  # crates/rs-core/tests/install_script_defaults.rs holds both together (#482).
+  S3_BUCKET: restreamer-live-fsn1
+
 jobs:
   version-check:
     name: Version check
@@ -814,24 +819,15 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
         run: |
-          # Migrated from nbg1 -> fsn1 on 2026-05-30. nbg1 was returning
-          # sustained 504s under Restreamer's concurrent PUT/DELETE/LIST
-          # load (aws-cli sequential 800 PUTs at 3.7/s hit 0 5xx; rust-s3
-          # under our actual load hit 30+ 504s per 14 min window). The
-          # bucket name change (restreamer-chunks -> restreamer-chunks-fsn1)
-          # is forced because Hetzner Object Storage buckets are
-          # region-bound -- creating restreamer-chunks in fsn1 collides
-          # with nothing in the project namespace and gives us a clean
-          # workload that has not been throttled by Hetzner's "we will be
-          # reducing the available write limitations for some existing
-          # buckets on NBG1" announcement.
+          # fsn1, not nbg1: nbg1 returned sustained 504s under Restreamer's
+          # concurrent PUT/DELETE/LIST load (30+ per 14 min, 2026-05-30).
           pip install awscli
           VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
           # Versioned immutable key — the ONLY source the client of this
           # build will request. Key name pins the version: concurrent runs
           # of different versions can never race (2026-06-11 incident).
           aws s3 cp target/release/rs-delivery \
-            "s3://restreamer-chunks-fsn1/rs-delivery-${VERSION}" \
+            "s3://${S3_BUCKET}/rs-delivery-${VERSION}" \
             --endpoint-url https://fsn1.your-objectstorage.com \
             --region fsn1 \
             --acl public-read
@@ -7720,8 +7716,6 @@ jobs:
     timeout-minutes: 235
     outputs:
       verdict: ${{ steps.measure.outputs.verdict }}
-    env:
-      CHUNKS: s3://restreamer-chunks-fsn1/95da874e-6b06-41e5-99db-6f47a459c48b/E2E-Test/
     steps:
       - uses: actions/checkout@v4
       - name: Measure this version on YouTube
@@ -7744,6 +7738,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
+          CHUNKS="s3://${S3_BUCKET}/95da874e-6b06-41e5-99db-6f47a459c48b/E2E-Test/"
           pip install awscli
           mkdir -p "$RUNNER_TEMP/evidence/chunks"
           cp "$RUNNER_TEMP"/measurement/verdict-*.json "$RUNNER_TEMP/evidence/"

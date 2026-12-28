@@ -1,8 +1,8 @@
 //! `scripts/install.ps1` writes the `config.json` a FRESH box boots with. Its
 //! hardcoded S3 defaults are invisible to the Rust type system, so they rotted:
 //! until 2026-07-27 the script defaulted to bucket `restreamer-chunks` with
-//! region `eu-central-1` while the project had migrated to the fsn1 bucket
-//! `restreamer-chunks-fsn1` (#278). Hetzner buckets are region-bound, so that
+//! region `eu-central-1` while the project had migrated to a bucket in fsn1
+//! (#278). Hetzner buckets are region-bound, so that
 //! combination pointed at nothing — and once the old nbg1 bucket was deleted
 //! (it had been billed unused since the migration) a fresh install could not
 //! upload a single chunk.

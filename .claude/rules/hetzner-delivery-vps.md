@@ -113,7 +113,7 @@ immutable key `rs-delivery-{version}` in the CLIENT's OWN S3 bucket. **Present �
    file is unusable (unreadable/empty/sha-mismatch → falls back instead of aborting).
 
 **CI never exercises the bundled/absent path:** `ci.yml build-delivery` `aws s3 cp`s the versioned
-key into stream.lan's shared `restreamer-chunks-fsn1` bucket on every push, so stream.lan always
+key into stream.lan's shared bucket (`S3_BUCKET` in ci.yml) on every push, so stream.lan always
 takes the "key present" branch. The GitHub dependency only ever bit a REAL client (own bucket, not
 pre-primed) on its first post-upgrade event — that is exactly what #246 removed.
 

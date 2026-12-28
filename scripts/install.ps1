@@ -128,7 +128,7 @@ if (-not (Test-Path $ConfigFile)) {
         # upload a chunk. Buckets are region-bound on Hetzner, so the name
         # carries the region suffix.
         s3           = @{
-            bucket            = "restreamer-chunks-fsn1"
+            bucket            = "restreamer-live-fsn1"
             region            = "fsn1"
             endpoint          = "https://fsn1.your-objectstorage.com"
             access_key_id     = ""

@@ -5,7 +5,7 @@
 //! criterion of issue #118.
 //!
 //! Usage:
-//!   S3_BUCKET=restreamer-chunks-fsn1 S3_ENDPOINT=https://fsn1.your-objectstorage.com \
+//!   S3_BUCKET=restreamer-live-fsn1 S3_ENDPOINT=https://fsn1.your-objectstorage.com \
 //!   S3_REGION=fsn1 S3_ACCESS_KEY=... S3_SECRET=... \
 //!   cargo run --release -p rs-endpoint --bin bench_s3_upload -- --concurrency 16 --count 200
 

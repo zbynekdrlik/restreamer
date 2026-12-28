@@ -35,7 +35,7 @@ Two Windows streaming boxes (separate from dev1/dev2). Both run the single unifi
 | User | `newlevel` |
 | MCP | `win-stream-snv` (stream.lan:8090) |
 | OBS MCP | `obs-stream-snv` (stream.lan:8091) |
-| S3 bucket | `restreamer-chunks-fsn1` @ `fsn1.your-objectstorage.com` (the ONLY bucket — see Object storage below) |
+| S3 bucket | `restreamer-live-fsn1` @ `fsn1.your-objectstorage.com` (the ONLY bucket — see Object storage below) |
 | Disk | ~63% full (low upload jitter, max ~2s) |
 | CI role | Self-hosted runner + E2E box — CI auto-deploys here every dev/main push |
 | OBS ingest | `rtmp://127.0.0.1:1234/live/obs-e2e-test` |
@@ -84,15 +84,18 @@ plus the live mixer audio (likely music, a YouTube ban risk), and PP has no YT-s
 - Gotcha: `pkill -f pp-fullpath-test` run through a remote shell kills that shell too (exit
   255), because the pattern is in its own command line. Use `pkill -f '[p]p-fullpath-test'`.
 
-## Object storage — ONE bucket exists: `restreamer-chunks-fsn1`
+## Object storage — ONE bucket is in use: `restreamer-live-fsn1`
 
 Hetzner buckets are region-bound, so the region lives in the bucket NAME. The
-only bucket is `restreamer-chunks-fsn1` (endpoint `https://fsn1.your-objectstorage.com`,
-region `fsn1`). The old nbg1 bucket `restreamer-chunks` was **deleted 2026-07-27**
+bucket is `restreamer-live-fsn1` (endpoint `https://fsn1.your-objectstorage.com`,
+region `fsn1`), in Restreamer's own Hetzner project since version 1.0.1 (#482). A bucket
+cannot be moved between projects, so `restreamer-chunks-fsn1` in the old shared project was
+replaced by it. The old nbg1 bucket `restreamer-chunks` was **deleted 2026-07-27**
 — it had sat unused but BILLED since the 2026-06-24 fsn1 migration (#278), 94 640
 objects / 332 GB. Anything that still names it is a bug (see #347, #348).
 
-Credentials are account-wide: the same key pair in a box's `config.json` signs
+Credentials are project-wide: a key of the old project gets 403 on the new bucket and the
+other way round. Within the project the same key pair in a box's `config.json` signs
 against every region's endpoint, so you can list/delete in a region no box uses.
 `aws.exe` is installed on stream.lan (`C:\Program Files\Amazon\AWSCLIV2\aws.exe`)
 — run S3 admin work THERE so the credentials never leave the box.

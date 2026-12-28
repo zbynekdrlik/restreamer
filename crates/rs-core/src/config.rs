@@ -892,7 +892,7 @@ impl Default for Config {
         Self {
             client_uuid: String::new(),
             s3: S3Config {
-                bucket: "restreamer-chunks-fsn1".to_string(),
+                bucket: "restreamer-live-fsn1".to_string(),
                 region: "fsn1".to_string(),
                 endpoint: "https://fsn1.your-objectstorage.com".to_string(),
                 access_key_id: String::new(),
