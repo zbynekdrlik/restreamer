@@ -472,12 +472,27 @@ jobs:
           # Ignore list is read automatically from the committed .cargo/audit.toml
           # (validated by the "Validate audit.toml" step above) -- see that file
           # for the reason + dependency + expiry behind each ignored RUSTSEC ID.
-          for i in 1 2 3; do
-            cargo audit && exit 0
-            echo "Attempt $i failed, retrying in 10s..."
-            sleep 10
+          # Every lock in the repo: the app is built from src-tauri/Cargo.lock
+          # and the page from leptos-ui/Cargo.lock, not from the root one (#371).
+          mapfile -t locks < <(git ls-files '*Cargo.lock')
+          [ "${#locks[@]}" -ge 3 ] || { echo "ERROR: expected the 3 lock files, found: ${locks[*]}"; exit 1; }
+          failed=()
+          for lock in "${locks[@]}"; do
+            echo "::group::cargo audit $lock"
+            ok=
+            for i in 1 2 3; do
+              if cargo audit --file "$lock"; then ok=1; break; fi
+              echo "Attempt $i failed, retrying in 10s..."
+              sleep 10
+            done
+            echo "::endgroup::"
+            [ -n "$ok" ] || failed+=("$lock")
           done
-          exit 1
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "ERROR: cargo audit failed for: ${failed[*]}"
+            exit 1
+          fi
+          echo "OK: audited ${locks[*]}"
 
   build-tauri:
     name: Build Tauri app
