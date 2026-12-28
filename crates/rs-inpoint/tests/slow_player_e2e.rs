@@ -4,7 +4,7 @@
 //! On stream.lan the operator's VLC, playing `rtmp://127.0.0.1:1234/live`,
 //! read slower than real time. xiu's unbounded per-subscriber queue grew to
 //! 8 GB, and freeing it stalled the ingest for 7 s, so OBS dropped frames.
-//! Here a real ffmpeg publishes at a constant bitrate. An in-process player
+//! Here a real ffmpeg publishes a prepared clip at a constant bitrate. An in-process player
 //! runs handshake, connect, createStream and play, and then either reads
 //! far slower than the stream or not at all.
 //!
@@ -98,52 +98,40 @@ impl Drop for Publisher {
     }
 }
 
-/// A constant ~16 Mbit/s 720p30 stream (x264 CBR with filler) with a
-/// keyframe every `gop` frames, so a player that does not keep up falls
-/// behind within seconds.
-fn spawn_cbr_publisher(port: u16, duration_secs: u32, stream: &str, gop: u32) -> Publisher {
+/// Encode the 10 s clip the publisher sends: constant ~16 Mbit/s 720p30 (x264
+/// CBR with filler) with a keyframe every `gop` frames, so a player that does
+/// not keep up falls behind within seconds.
+///
+/// It is encoded BEFORE the test's clock runs. An encoder working while the
+/// test measures falls behind real time on a loaded machine: at 0.85 MB/s it
+/// made less than the slow player reads, and nobody fell behind (28.12.2026).
+fn encode_clip(clip: &std::path::Path, gop: u32) {
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("testsrc=size=1280x720:rate=30:duration=10")
+        .args(["-f", "lavfi", "-i"])
+        .arg("sine=frequency=1000:sample_rate=44100:duration=10")
+        .args(["-c:v", "libx264", "-preset", "ultrafast"])
+        .args(["-tune", "zerolatency", "-bf", "0", "-g", &gop.to_string()])
+        .args(["-b:v", "16M", "-minrate", "16M", "-maxrate", "16M"])
+        .args(["-bufsize", "4M", "-x264-params", "nal-hrd=cbr"])
+        .args(["-c:a", "aac", "-b:a", "64k", "-f", "flv"])
+        .arg(clip)
+        .stdin(std::process::Stdio::null())
+        .status()
+        .expect("ffmpeg is required for this test but could not be spawned");
+    assert!(status.success(), "ffmpeg could not encode the clip");
+}
+
+/// Send `clip` over and over in real time, without encoding anything.
+fn spawn_publisher(clip: &std::path::Path, port: u16, secs: u32, stream: &str) -> Publisher {
     let child = std::process::Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-re",
-            "-f",
-            "lavfi",
-            "-i",
-            &format!("testsrc=size=1280x720:rate=30:duration={duration_secs}"),
-            "-f",
-            "lavfi",
-            "-i",
-            &format!("sine=frequency=1000:sample_rate=44100:duration={duration_secs}"),
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-tune",
-            "zerolatency",
-            "-g",
-            &gop.to_string(),
-            "-bf",
-            "0",
-            "-b:v",
-            "16M",
-            "-minrate",
-            "16M",
-            "-maxrate",
-            "16M",
-            "-bufsize",
-            "4M",
-            "-x264-params",
-            "nal-hrd=cbr",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "64k",
-            "-f",
-            "flv",
-            &format!("rtmp://127.0.0.1:{port}/live/{stream}"),
-        ])
+        .args(["-hide_banner", "-loglevel", "error"])
+        .args(["-re", "-stream_loop", "-1", "-i"])
+        .arg(clip)
+        .args(["-t", &secs.to_string(), "-c", "copy", "-f", "flv"])
+        .arg(format!("rtmp://127.0.0.1:{port}/live/{stream}"))
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -157,6 +145,8 @@ struct Rig {
     shutdown: tokio::sync::broadcast::Sender<()>,
     server: tokio::task::JoinHandle<Result<(), rs_inpoint::InpointError>>,
     publisher: Publisher,
+    /// Holds the clip for as long as the publisher reads it.
+    _clip: tempfile::TempDir,
 }
 
 impl Rig {
@@ -169,6 +159,9 @@ impl Rig {
         gop: u32,
     ) -> Self {
         server_log();
+        let clip_dir = tempfile::tempdir().unwrap();
+        let clip = clip_dir.path().join("clip.flv");
+        encode_clip(&clip, gop);
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = std_listener.local_addr().unwrap().port();
         std_listener.set_nonblocking(true).unwrap();
@@ -185,7 +178,7 @@ impl Rig {
                 .run_on_listener(listener, Arc::new(FlvChunkSink::new_null()), server_state)
                 .await
         });
-        let publisher = spawn_cbr_publisher(port, publish_secs, stream, gop);
+        let publisher = spawn_publisher(&clip, port, publish_secs, stream);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while !state.is_connected() {
             assert!(
@@ -200,6 +193,7 @@ impl Rig {
             shutdown,
             server,
             publisher,
+            _clip: clip_dir,
         }
     }
 
