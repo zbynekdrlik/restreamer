@@ -98,6 +98,8 @@ fn dead_target_message(service_type: &str, raw_error: &str) -> String {
 /// inside `endpoint_task_rust_push_tests::close_on_error`.
 pub(crate) use crate::pushable::Pushable;
 
+use crate::pushable::ChunkContinuity;
+
 /// Handle one Rust RTMP pusher write call (success or error path).
 /// Extracted from `consumer_task` to keep that function under 1000 lines.
 #[allow(clippy::too_many_arguments)]
@@ -132,19 +134,14 @@ pub(super) async fn handle_rust_push(
         bytes = data.len(),
         "rtmp_push: ENTER push_flv_bytes"
     );
-    // #368: the first push on the connect after a failure re-sends that
-    // failed chunk (`push_chunk`); a mirroring pusher sends it to the
-    // primary only, because its mirror already has it.
-    let resend = telemetry.take_resend_pending();
-    let push_result =
-        tokio::time::timeout(std::time::Duration::from_secs(WRITE_TIMEOUT_SECS), async {
-            if resend {
-                pusher.repush_flv_bytes(data).await
-            } else {
-                pusher.push_flv_bytes(data).await
-            }
-        })
-        .await;
+    // #368: this push is the pending re-send, if there was one
+    // (`push_chunk`); a failure below decides again.
+    telemetry.clear_resend_pending();
+    let push_result = tokio::time::timeout(
+        std::time::Duration::from_secs(WRITE_TIMEOUT_SECS),
+        pusher.push_flv_bytes(data),
+    )
+    .await;
     let push_elapsed_ms = push_start.elapsed().as_millis() as u64;
     if push_elapsed_ms >= 2500 {
         tracing::warn!(
@@ -174,11 +171,9 @@ pub(super) async fn handle_rust_push(
         peer_addr: pusher.peer_addr(),
     };
     // #449: one line per new session, with the ingest address it dialled.
-    if let Some(line) = crate::chunk_push_log::session_connected_line(
-        alias,
-        crate::chunk_push_log::Ingest::Primary,
-        pusher.take_connected_peer(),
-    ) {
+    if let Some(line) =
+        crate::chunk_push_log::session_connected_line(alias, pusher.take_connected_peer())
+    {
         tracing::info!(target: "chunk_push", "{line}");
     }
 
@@ -490,12 +485,8 @@ pub(super) fn resend_budget(first_resend_on_fast_reconnect: bool) -> u32 {
 /// on a fast reconnect): then it moves on, so a dead target still
 /// progresses through its queue.
 ///
-/// #467: no re-send when the pusher's mirror (the YouTube backup ingest)
-/// carries the chunk at the same wire timestamps: the primary keeps its
-/// mapping, maps the unsent rest of the chunk without sending it
-/// (`skip_unsent`) and resumes with the next chunk, in step with the backup.
-/// A re-send would need a new mapping past the part already sent, which
-/// shifts the primary against the backup for the rest of the event.
+/// #437: `continuity` belongs to `pusher`; a chunk that does not continue the
+/// previous one starts a new wire mapping first.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn push_chunk(
     pusher: &mut impl Pushable,
@@ -512,10 +503,11 @@ pub(super) async fn push_chunk(
     telemetry: &mut crate::rtmp_push_telemetry::RtmpPushTelemetry,
     stop_rx: &mut watch::Receiver<bool>,
     flv_normalizer: &mut FlvStreamNormalizer,
+    continuity: &mut ChunkContinuity,
 ) -> RustPushAction {
-    // #424: the backup mirror logs which chunk it pushed; the primary's
-    // line is below.
-    pusher.label_chunk(chunk_id);
+    // #437: once per chunk, before its first push; a re-send of the same
+    // chunk is no gap (the reconnect starts its mapping).
+    continuity.begin_chunk(pusher, chunk_id);
     let start_unix_ms = crate::endpoint_stats::unix_ms_now();
     let mut action = handle_rust_push(
         pusher,
@@ -536,19 +528,6 @@ pub(super) async fn push_chunk(
     .await;
     for resend in 1..=resend_budget(telemetry.follows_fast_retry()) {
         if !(matches!(action, RustPushAction::Continue) && telemetry.resend_pending()) {
-            break;
-        }
-        if pusher.mirror_carries(chunk_id) {
-            // The backup sent the whole chunk: the primary's mapping takes
-            // the part its dead push did not get out, so a later new mapping
-            // (a chunk-id gap) starts from the backup's base.
-            pusher.skip_unsent(data);
-            tracing::info!(
-                alias = %alias,
-                chunk_id,
-                "{}",
-                crate::chunk_push_log::backup_carries_line(alias, chunk_id)
-            );
             break;
         }
         tracing::info!(
@@ -580,11 +559,10 @@ pub(super) async fn push_chunk(
     // The re-sends are used up: if the last one failed too, the next chunk
     // is an ordinary first push.
     telemetry.clear_resend_pending();
-    // #424: which chunk the primary pushed when, at which wire ts (nothing
+    // #424: which chunk was pushed when, at which wire ts (nothing
     // when the last attempt failed).
     if let Some(line) = crate::chunk_push_log::chunk_push_line(
         alias,
-        crate::chunk_push_log::Ingest::Primary,
         Some(chunk_id),
         pusher.last_wire_span(),
         start_unix_ms,

@@ -6,7 +6,7 @@
 //! produced by `rescue_default`, or a custom S3-fetched FLV — through
 //! `rs_rtmp_push::RtmpPusher::push_flv_bytes` until either the buffer
 //! genuinely refills (producer-active AND fresh chunks queued for
-//! `RESCUE_REFILL_TARGET_SECS` continuous seconds — #289) or a stop signal
+//! `BufferState::refill_secs` continuous seconds — #289) or a stop signal
 //! arrives.
 //!
 //! ## Pacing
@@ -32,7 +32,7 @@
 //!
 //! Returns `true` when a stop signal arrives (caller should exit the
 //! whole endpoint task), or `false` when `producer_active` has stayed
-//! `true` for `RESCUE_REFILL_TARGET_SECS` continuous wall-seconds AND at least
+//! `true` for `BufferState::refill_secs` continuous wall-seconds AND at least
 //! `RESCUE_EXIT_MIN_FRESH_CHUNKS` chunks were queued since rescue began
 //! (`BufferState::chunks_sent_total`) — proving
 //! OBS is back and the cache window is really refilling, not merely that the
@@ -47,19 +47,12 @@ use std::time::Duration;
 // `tokio::time::advance()` under `#[tokio::test(start_paused = true)]`. With
 // `std::time::Instant` the paused-time test `rescue_push_resumes_normal_when_
 // producer_recovers` reads the real wall clock (advances only microseconds),
-// so `continuous_active_ms` never reaches `RESCUE_REFILL_TARGET_SECS` (120)
+// so `continuous_active_ms` never reaches the refill time (120 s)
 // and the loop never exits. Production behaviour is unchanged.
 use tokio::time::Instant;
 
 use crate::buffer_state::BufferState;
 use crate::endpoint_stats::Stats;
-// Canonical home for the refill-target constant is `rescue.rs` — that's
-// the legacy public name referenced across the crate. Task 6 (the
-// run_rescue_loop GREEN commit) folded the legacy ffmpeg rescue loop's
-// body to delegate here, but the constant stays in `rescue` so existing
-// `crate::rescue::RESCUE_REFILL_TARGET_SECS` call sites keep working
-// without churn.
-use crate::rescue::RESCUE_REFILL_TARGET_SECS;
 
 /// Backoff applied after a `push_flv_bytes` error before the next attempt.
 /// Avoids tight error loops when the upstream RTMP endpoint is unreachable.
@@ -133,7 +126,7 @@ pub enum RescuePushMode {
 /// Loop a pre-encoded FLV blob through `RtmpPusher` until stop or refill.
 ///
 /// Returns `true` if stop signal received, `false` once the producer has been
-/// active AND queuing genuinely fresh chunks for `RESCUE_REFILL_TARGET_SECS`
+/// active AND queuing genuinely fresh chunks for `BufferState::refill_secs`
 /// continuous wall-seconds (#289).
 ///
 /// When `mode == RescuePushMode::Outage`, `stats.delivery_mode` is updated
@@ -150,7 +143,7 @@ pub enum RescuePushMode {
 /// the warmup probe loop owns those fields.
 #[allow(clippy::too_many_arguments)]
 pub async fn rust_rescue_push(
-    target: crate::backup_mirror::PushTarget,
+    target: crate::pushable::PushTarget,
     source: crate::rescue_segments::RescueClipSource,
     buffer_state: Arc<BufferState>,
     stats: Stats,
@@ -161,16 +154,15 @@ pub async fn rust_rescue_push(
     // factored into `rust_rescue_push_with_pusher` so tests can inject a
     // recording `Pushable` and prove the rescue clip bytes are actually
     // pushed without standing up a real RTMP server (#239). This wrapper is
-    // the ONLY place that builds the rescue pusher, through the one factory
-    // (#368: the rescue clip reaches the YouTube backup ingest too).
+    // the ONLY place that builds the rescue pusher, through the one factory.
     // The URL carries the stream key: log the service, never the URL.
     tracing::info!(
         alias = %target.alias,
         service = ?target.service_type,
-        source = %source.describe(mode, false, RESCUE_REFILL_TARGET_SECS),
+        source = %source.describe(mode, false, buffer_state.refill_secs),
         "rust_rescue_push: starting rust rescue loop"
     );
-    let pusher = crate::backup_mirror::build_endpoint_pusher(&target, &stats).await;
+    let pusher = crate::pushable::build_endpoint_pusher(&target, &stats).await;
     rust_rescue_push_with_pusher(
         pusher,
         &target.alias,
@@ -188,7 +180,7 @@ pub async fn rust_rescue_push(
 /// not yet connected — the first `push_flv_bytes` lazy-connects). Returns the
 /// same contract as `rust_rescue_push`: `true` on stop, `false` once the
 /// producer has been active AND queuing genuinely fresh chunks for
-/// `RESCUE_REFILL_TARGET_SECS` continuous wall-seconds (refill complete — #289).
+/// `BufferState::refill_secs` continuous wall-seconds (refill complete — #289).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn rust_rescue_push_with_pusher<P: crate::pushable::Pushable>(
     mut pusher: P,
@@ -232,7 +224,8 @@ pub(crate) async fn rescue_push_loop<P: crate::pushable::Pushable>(
     // moves as recovery progresses. Seed with the pre-recovery state (static
     // outage notice) so the first push is correct before any bookkeeping.
     let mut refilling = false;
-    let mut eta = RESCUE_REFILL_TARGET_SECS;
+    let refill_secs = buffer_state.refill_secs;
+    let mut eta = refill_secs;
     // #289: how many chunks the producer had SENT into the prefetch channel
     // when rescue STARTED.
     // Outage rescue must exit only on GENUINE resumed live delivery, never on
@@ -268,7 +261,6 @@ pub(crate) async fn rescue_push_loop<P: crate::pushable::Pushable>(
                 // (`chunk_id=-`): the warmup-to-content switch shows there.
                 if let Some(line) = crate::chunk_push_log::chunk_push_line(
                     alias,
-                    crate::chunk_push_log::Ingest::Primary,
                     None,
                     pusher.last_wire_span(),
                     start_unix_ms,
@@ -277,17 +269,11 @@ pub(crate) async fn rescue_push_loop<P: crate::pushable::Pushable>(
                     tracing::info!(target: "chunk_push", "{line}");
                 }
                 if let Err(e) = res {
-                    // #467: on a mirrored endpoint the backup carries the
-                    // whole segment: map its unsent rest, and retry no
-                    // faster than real time (a no-op / the plain backoff
-                    // without a backup).
-                    pusher.skip_unsent(segment);
-                    let retry_at = crate::pushable::retry_not_before(&*pusher, ERROR_BACKOFF);
                     tracing::warn!(alias, "rust_rescue_push: push error: {e}; backing off");
                     // Backoff but observe stop signal so shutdown latency
                     // stays bounded by the awaited future, not 500ms.
                     tokio::select! {
-                        _ = tokio::time::sleep_until(retry_at) => {}
+                        _ = tokio::time::sleep(ERROR_BACKOFF) => {}
                         _ = stop_rx.changed() => {
                             if *stop_rx.borrow() { return true; }
                         }
@@ -336,9 +322,9 @@ pub(crate) async fn rescue_push_loop<P: crate::pushable::Pushable>(
                 // the full target so the dashboard never shows a false "about
                 // to recover" ~0s while durably stuck (no real refill queued).
                 eta = if refilling {
-                    RESCUE_REFILL_TARGET_SECS.saturating_sub(continuous_active_ms / 1000)
+                    refill_secs.saturating_sub(continuous_active_ms / 1000)
                 } else {
-                    RESCUE_REFILL_TARGET_SECS
+                    refill_secs
                 };
 
                 // Review finding #2: only the Outage caller owns these
@@ -375,7 +361,7 @@ pub(crate) async fn rescue_push_loop<P: crate::pushable::Pushable>(
                 // WITH a genuinely substantial refill queued — never on
                 // `producer_active` alone, and never on a 1-2 chunk stray
                 // tail (below RESCUE_EXIT_MIN_FRESH_CHUNKS).
-                if continuous_active_ms >= RESCUE_REFILL_TARGET_SECS.saturating_mul(1000) {
+                if continuous_active_ms >= refill_secs.saturating_mul(1000) {
                     if refilling {
                         tracing::info!(
                             alias,
@@ -444,12 +430,10 @@ mod tests {
         let result = tokio::time::timeout(
             Duration::from_secs(5),
             rust_rescue_push(
-                crate::backup_mirror::PushTarget {
+                crate::pushable::PushTarget {
                     alias: "test-alias".to_string(),
                     service_type: rs_ffmpeg::ServiceType::TestFile,
                     stream_key: "test-key".to_string(),
-                    backup_ingest: true,
-                    audit_ring: None,
                 },
                 source,
                 buffer_state,

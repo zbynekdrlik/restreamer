@@ -1,142 +1,62 @@
-//! #469: the fault hooks of one endpoint's two ingests (primary and YouTube
-//! backup), armed only for the host's CI event.
+//! #469: the fault hook of one endpoint's push session, armed only for the
+//! host's CI event.
 //!
-//! On 17.12.2026 a YouTube primary died mid-chunk and its reconnect shifted
-//! it 1.4 s against the backup (#467); no CI gate ever killed an ingest. The
-//! host now sets `fault_injection` on the endpoints of its CI event only. For
-//! those, `EndpointHandle::spawn` puts an [`IngestFaults`] into the endpoint
-//! stats, the one pusher factory (`backup_mirror::build_endpoint_pusher`)
-//! installs its hooks on the primary and backup pushers, and
-//! `POST /api/fault/sever_ingest` ([`sever`]) cuts one ingest's live session
-//! the way the network did: its in-flight write fails.
+//! On 17.12.2026 a YouTube push died mid-chunk and its reconnect broke the
+//! broadcast (#467); no CI gate ever killed an ingest. The host now sets
+//! `fault_injection` on the endpoints of its CI event only. For those,
+//! `EndpointHandle::spawn` puts a [`FaultHook`] into the endpoint stats, the
+//! one pusher factory (`pushable::build_endpoint_pusher`) installs it on the
+//! pusher, and `POST /api/fault/sever_ingest` ([`sever`]) cuts the live
+//! session the way the network did: its in-flight write fails.
 //!
 //! A sever is audited (`fault_injected`, [`fault_injected_row`]) and logged
 //! ([`fault_injected_line`], alias in the MESSAGE text: the VPS log capture
 //! keeps only the message). The CI death gate excuses exactly one
-//! `endpoint_rtmp_push_died` row per primary sever, keyed on that audit row.
-
-use std::sync::Arc;
+//! `endpoint_rtmp_push_died` row per sever, keyed on that audit row.
 
 use rs_core::audit::{Action, Severity, Source};
 use rs_rtmp_push::{FaultHook, SeverError};
 
 use crate::audit_ring::RingRowParts;
-use crate::chunk_push_log::Ingest;
+use crate::chunk_push_log::INGEST;
 
-/// The fault hooks of one endpoint: one per ingest.
-#[derive(Debug, Default)]
-pub struct IngestFaults {
-    primary: FaultHook,
-    backup: FaultHook,
+/// The fault hook of an endpoint configured with `fault_injection` (the
+/// host's CI event); `None` (nothing severable) for every other.
+pub(crate) fn hook_for(cfg: &crate::api::EndpointConfig) -> Option<FaultHook> {
+    cfg.fault_injection.then(FaultHook::default)
 }
 
-impl IngestFaults {
-    /// The hook every session of `ingest`'s pusher registers on.
-    pub(crate) fn hook(&self, ingest: Ingest) -> &FaultHook {
-        match ingest {
-            Ingest::Primary => &self.primary,
-            Ingest::Backup => &self.backup,
-        }
-    }
-}
-
-/// The fault hooks of an endpoint configured with `fault_injection` (the
-/// host's CI event); `None` (no hooks, nothing severable) for every other.
-pub(crate) fn faults_for(cfg: &crate::api::EndpointConfig) -> Option<Arc<IngestFaults>> {
-    cfg.fault_injection
-        .then(|| Arc::new(IngestFaults::default()))
-}
-
-/// What a sever or stall request did.
+/// What a sever request did.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FaultOutcome {
-    /// The ingest's live session was shut down, or its sends are held.
-    Injected,
-    /// The endpoint has no fault hooks (not the CI event).
+pub(crate) enum SeverOutcome {
+    /// The live session was shut down.
+    Severed,
+    /// The endpoint has no fault hook (not the CI event).
     Disabled,
-    /// No live session of that ingest (not connected yet, between sessions,
-    /// a ffmpeg / TEST_FILE endpoint, or no backup).
+    /// No live session (not connected yet, between sessions, a ffmpeg
+    /// endpoint).
     NoLiveSession,
-    /// The shutdown call itself failed (a sever only).
+    /// The shutdown call itself failed.
     Failed(String),
 }
 
-/// Sever `ingest` of an endpoint with `faults` (its `IngestFaults`, if armed).
-pub(crate) fn sever(faults: Option<&IngestFaults>, ingest: Ingest) -> FaultOutcome {
-    let Some(faults) = faults else {
-        return FaultOutcome::Disabled;
+/// Sever the live session of an endpoint with `hook` (if armed).
+pub(crate) fn sever(hook: Option<&FaultHook>) -> SeverOutcome {
+    let Some(hook) = hook else {
+        return SeverOutcome::Disabled;
     };
-    match faults.hook(ingest).sever() {
-        Ok(()) => FaultOutcome::Injected,
-        Err(SeverError::NoSession) => FaultOutcome::NoLiveSession,
-        Err(SeverError::Io(e)) => FaultOutcome::Failed(e.to_string()),
+    match hook.sever() {
+        Ok(()) => SeverOutcome::Severed,
+        Err(SeverError::NoSession) => SeverOutcome::NoLiveSession,
+        Err(SeverError::Io(e)) => SeverOutcome::Failed(e.to_string()),
     }
 }
 
-/// The audit row of a sever (mirrored to the host audit log, where the CI
+/// The audit row of a sever (copied into the host audit log, where the CI
 /// death gate reads it).
-/// What a stall may last (#469): long enough for the YouTube backup to fall
-/// past its queue bound (4 chunks of ~2 s), short enough that the stalled push
-/// stays inside the 30 s backup write timeout and kills nothing.
-pub(crate) const STALL_MS: std::ops::RangeInclusive<u64> = 1_000..=25_000;
-
-/// Hold one ingest's live sends for `duration` (#469): nothing is cut.
-pub(crate) fn stall(
-    faults: Option<&IngestFaults>,
-    ingest: Ingest,
-    duration: std::time::Duration,
-) -> FaultOutcome {
-    let Some(faults) = faults else {
-        return FaultOutcome::Disabled;
-    };
-    match faults.hook(ingest).stall(duration) {
-        Ok(()) => FaultOutcome::Injected,
-        Err(SeverError::NoSession) => FaultOutcome::NoLiveSession,
-        Err(SeverError::Io(e)) => FaultOutcome::Failed(e.to_string()),
-    }
-}
-
-pub(crate) fn fault_stalled_row(
-    alias: &str,
-    ingest: Ingest,
-    stall_ms: u64,
-    last_pushed_chunk_id: Option<i64>,
-    unix_ms: i64,
-) -> RingRowParts {
-    RingRowParts {
-        severity: Severity::Warn,
-        source: Source::Vps,
-        endpoint: Some(alias.to_string()),
-        action: Action::FaultStalled,
-        detail: serde_json::json!({
-            "alias": alias,
-            "ingest": ingest.label(),
-            "stall_ms": stall_ms,
-            "last_pushed_chunk_id": last_pushed_chunk_id,
-            "unix_ms": unix_ms,
-        }),
-    }
-}
-
-/// The VPS log line of a stall; the CI gate's stall check parses it.
-pub(crate) fn fault_stalled_line(
-    alias: &str,
-    ingest: Ingest,
-    stall_ms: u64,
-    last_pushed_chunk_id: Option<i64>,
-    unix_ms: i64,
-) -> String {
-    let chunk = last_pushed_chunk_id.map_or_else(|| "-".to_string(), |id| id.to_string());
-    format!(
-        "fault_stalled alias={alias} ingest={} stall_ms={stall_ms} last_pushed_chunk_id={chunk} unix_ms={unix_ms} (#469)",
-        ingest.label()
-    )
-}
-
 pub(crate) fn fault_injected_row(
     alias: &str,
-    ingest: Ingest,
-    last_pushed_chunk_id: Option<i64>,
+    last_pushed_chunk_id: i64,
     unix_ms: i64,
 ) -> RingRowParts {
     RingRowParts {
@@ -146,7 +66,7 @@ pub(crate) fn fault_injected_row(
         action: Action::FaultInjected,
         detail: serde_json::json!({
             "alias": alias,
-            "ingest": ingest.label(),
+            "ingest": INGEST,
             "last_pushed_chunk_id": last_pushed_chunk_id,
             "unix_ms": unix_ms,
         }),
@@ -155,16 +75,9 @@ pub(crate) fn fault_injected_row(
 
 /// The VPS log line of a sever, read by the CI gate's log check
 /// (`scripts/ci/ingest_fault_gate.py`).
-pub(crate) fn fault_injected_line(
-    alias: &str,
-    ingest: Ingest,
-    last_pushed_chunk_id: Option<i64>,
-    unix_ms: i64,
-) -> String {
-    let chunk = last_pushed_chunk_id.map_or_else(|| "-".to_string(), |id| id.to_string());
+pub(crate) fn fault_injected_line(alias: &str, last_pushed_chunk_id: i64, unix_ms: i64) -> String {
     format!(
-        "fault_injected alias={alias} ingest={} last_pushed_chunk_id={chunk} unix_ms={unix_ms} (#469)",
-        ingest.label()
+        "fault_injected alias={alias} ingest={INGEST} last_pushed_chunk_id={last_pushed_chunk_id} unix_ms={unix_ms} (#469)"
     )
 }
 

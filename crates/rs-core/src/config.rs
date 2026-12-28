@@ -442,55 +442,28 @@ pub struct ApiConfig {
     pub acme: AcmeConfig,
 }
 
-/// The ACME (Let's Encrypt, DNS-01 via Cloudflare) certificate of the
-/// dashboard's public name (#448, ported from fohmixer#17).
+/// The Let's Encrypt certificate (DNS-01 via Cloudflare) of the dashboard's
+/// public name (#448), kept by `wstack-https` in `acme/` of the config
+/// directory.
 ///
 /// The Cloudflare API token is NEVER in the config: `token_file` is the PATH of
-/// the file holding it (mode 600). Relative paths resolve against the config
+/// the file holding it (mode 600). A relative path resolves against the config
 /// directory (`~/.config/restreamer` on Linux).
-///
-/// Linux-only for now: `key.pem` and `acme_account.json` are written
-/// owner-only (0600) only on Unix, so on Windows `enabled` is refused with a
-/// `tls.problem` in `/api/v1/status` and nothing is bound.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcmeConfig {
-    /// Serve HTTPS on `api.https_port` with an ACME certificate. When the
-    /// token file is missing the feature stays off (one warning).
+    /// Serve HTTPS on `api.https_port` under `hostname`.
     #[serde(default)]
     pub enabled: bool,
     /// The name the certificate is for (e.g. `streamsnv.newlevel.media`).
     #[serde(default)]
     pub hostname: Option<String>,
-    /// Where `cert.pem`, `key.pem` and the ACME account are stored.
-    #[serde(default = "default_acme_cert_dir")]
-    pub cert_dir: String,
     /// The file holding the Cloudflare API token (Zone > DNS > Edit).
     #[serde(default = "default_acme_token_file")]
     pub token_file: String,
-    /// The ACME directory URL (Let's Encrypt production by default).
-    #[serde(default = "default_acme_directory")]
-    pub directory: String,
-    /// The ACME account's contact e-mail (optional).
-    #[serde(default)]
-    pub email: Option<String>,
-    /// Seconds between writing the TXT record and answering the challenge.
-    #[serde(default = "default_acme_propagation_s")]
-    pub propagation_s: u64,
 }
 
-fn default_acme_cert_dir() -> String {
-    "acme".to_string()
-}
 fn default_acme_token_file() -> String {
     "acme-cloudflare-token".to_string()
-}
-/// Let's Encrypt production.
-pub const LETS_ENCRYPT_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
-fn default_acme_directory() -> String {
-    LETS_ENCRYPT_DIRECTORY.to_string()
-}
-fn default_acme_propagation_s() -> u64 {
-    20
 }
 
 impl Default for AcmeConfig {
@@ -498,11 +471,7 @@ impl Default for AcmeConfig {
         Self {
             enabled: false,
             hostname: None,
-            cert_dir: default_acme_cert_dir(),
             token_file: default_acme_token_file(),
-            directory: default_acme_directory(),
-            email: None,
-            propagation_s: default_acme_propagation_s(),
         }
     }
 }
@@ -655,14 +624,6 @@ pub struct DeliveryConfig {
     /// (a plain duration), so it is classified `readable` in CONFIG_INVENTORY.
     #[serde(default = "default_long_stream_warn_secs")]
     pub long_stream_warn_secs: u64,
-    /// #368: also stream every YouTube (YT_RTMP) endpoint to YouTube's BACKUP
-    /// ingest (`b.rtmp.youtube.com/live2?backup=1`, same key), which YouTube
-    /// rolls viewers over to when the primary ingest session drops. On by
-    /// default; `false` is the kill switch (primary only). Carried to the VPS
-    /// per endpoint. Not a credential (a flag): `readable` in
-    /// CONFIG_INVENTORY.
-    #[serde(default = "default_youtube_backup_ingest")]
-    pub youtube_backup_ingest: bool,
     /// #446 (owner decision 6.12.2026): after a deliberate OBS stop (#408,
     /// `source_stopped_deliberately`), when no publisher comes back within
     /// this many seconds, restreamer stops the delivery itself (normal stop
@@ -693,10 +654,6 @@ fn default_long_stream_warn_secs() -> u64 {
     9000
 }
 
-fn default_youtube_backup_ingest() -> bool {
-    true
-}
-
 fn default_source_end_auto_stop_secs() -> u64 {
     1800
 }
@@ -709,7 +666,6 @@ impl Default for DeliveryConfig {
             orphan_detect_grace_secs: default_orphan_detect_grace_secs(),
             orphan_delete_grace_secs: default_orphan_delete_grace_secs(),
             long_stream_warn_secs: default_long_stream_warn_secs(),
-            youtube_backup_ingest: default_youtube_backup_ingest(),
             source_end_auto_stop_secs: default_source_end_auto_stop_secs(),
         }
     }

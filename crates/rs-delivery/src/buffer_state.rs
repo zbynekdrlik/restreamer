@@ -67,6 +67,9 @@ pub struct BufferState {
     /// #445: how the endpoint task started. A mid-run add whose delay is
     /// already buffered skips the cold-start warmup (`warmup_gate`).
     pub start_kind: crate::warmup_gate::StartKind,
+    /// #467: how long (seconds) the source must be back before this output
+    /// leaves an outage, from `rescue::refill_secs`.
+    pub refill_secs: u64,
 }
 
 impl BufferState {
@@ -83,6 +86,7 @@ impl BufferState {
             source_end: crate::source_end::SourceEnd::new(),
             outage_clip: AtomicBool::new(true),
             start_kind: crate::warmup_gate::StartKind::EventStart,
+            refill_secs: crate::rescue::refill_secs(false),
         }
     }
 

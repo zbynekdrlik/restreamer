@@ -11,7 +11,7 @@ use rs_core::config::Config;
 use rs_core::db;
 
 use crate::delivery::{DeliveryOrchestrator, is_delivery_active};
-use crate::delivery_helpers::{VpsEndpointSwitches, build_vps_endpoint_entry};
+use crate::delivery_helpers::{build_vps_endpoint_entry, fault_injection_enabled};
 
 /// Start position strategy for an endpoint joining a delivery session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -145,7 +145,7 @@ pub async fn add_endpoint_to_delivery(
             &ep,
             chunk_format,
             start_chunk_id,
-            VpsEndpointSwitches::for_event(config, &event.name),
+            fault_injection_enabled(&event.name, &config.av_gate.event_name),
         ),
     });
 

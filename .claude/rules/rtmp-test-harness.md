@@ -70,11 +70,10 @@ the production death-loop your test's timeout message warns about.
 - 1000-line CI cap applies to `tests/` files too: `common/mod.rs` is large —
   put a new harness in its own `common/<name>.rs` (`pub mod <name>;`).
 
-## Two xiu-recording traps (#467 `skip_mapping_loopback.rs`)
+## Two xiu-recording traps (#467)
 
 - **xiu drops a publisher that sends nothing for 2 s** (`read_timeout(2s)`).
-  A scenario whose pusher's wire ts jump ahead of its pacing clock (skipped
-  or mapped-but-unsent content, a new mapping past a hole) makes `pace_tag`
+  A scenario whose pusher's wire ts jump ahead of its pacing clock makes `pace_tag`
   wait, and a wait >= 2 s ends in `RemoteClosed(ConnectionReset)` on the
   next push. Keep a deliberate wire hole well under 2 s (short chunks). A
   real lagging pusher has no such wait: its clock is already past the hole.
@@ -82,5 +81,4 @@ the production death-loop your test's timeout message warns about.
   pusher sends the codec sequence headers once per SESSION
   (`skip_repeated_seq_header`), so the recording holds one header per
   session, not per chunk. Count a chunk by its `av_flv::body` markers (the
-  body ends with the session byte and the content ts) instead, as
-  `skip_mapping_loopback.rs` `recorded_of` does.
+  body ends with the session byte and the content ts) instead.

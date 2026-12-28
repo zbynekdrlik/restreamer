@@ -74,13 +74,11 @@ fn rows_name_the_endpoint_and_the_chunk() {
     assert_eq!(r.detail, serde_json::json!({ "chunk_id": 42 }));
 }
 
-fn target(ring: &Arc<AuditRing>) -> PushTarget {
+fn target() -> PushTarget {
     PushTarget {
         alias: "ep".to_string(),
         service_type: ServiceType::TestFile,
         stream_key: "k".to_string(),
-        backup_ingest: false,
-        audit_ring: Some(Arc::clone(ring)),
     }
 }
 
@@ -92,7 +90,7 @@ fn actions(ring: &Arc<AuditRing>) -> Vec<Action> {
 async fn an_ended_endpoint_closes_its_publish_and_resumes_on_the_next_chunk() {
     let ring = AuditRing::new(50);
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
-    let target = target(&ring);
+    let target = target();
     let mut pusher = Some(build_endpoint_pusher(&target, &stats).await);
     let (tx, mut rx) = mpsc::channel(4);
     let (_stop_tx, mut stop_rx) = watch::channel(false);
@@ -150,7 +148,7 @@ async fn an_ended_endpoint_closes_its_publish_and_resumes_on_the_next_chunk() {
 async fn a_stop_while_ended_ends_the_wait() {
     let ring = AuditRing::new(50);
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
-    let target = target(&ring);
+    let target = target();
     let mut pusher = Some(build_endpoint_pusher(&target, &stats).await);
     let (_tx, mut rx) = mpsc::channel(4);
     let (stop_tx, mut stop_rx) = watch::channel(false);
@@ -186,7 +184,7 @@ async fn a_stop_while_ended_ends_the_wait() {
 async fn a_closed_channel_while_ended_ends_the_wait() {
     let ring = AuditRing::new(50);
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
-    let target = target(&ring);
+    let target = target();
     let mut pusher = None;
     let (tx, mut rx) = mpsc::channel::<PrefetchedChunk>(4);
     let (_stop_tx, mut stop_rx) = watch::channel(false);

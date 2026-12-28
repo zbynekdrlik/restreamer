@@ -1,27 +1,23 @@
-//! #424 go-live repeat: the warmup clip's publishes end CLEANLY before the
+//! #424 go-live repeat: the warmup clip's publish ends CLEANLY before the
 //! content publish starts.
 //!
-//! Before the fix `run_warmup_loop` aborted the warmup task: the primary
-//! session vanished without FCUnpublish/deleteStream, and the dropped backup
-//! mirror only `abort()`ed its task without waiting, so the content publish on
-//! the backup key could open while the warmup backup session was still alive.
-//! Measured: a repeat of part of a chunk + single-AAC-frame audio steps ~40 s
-//! after the warmup-to-content switch (camera-box av-gate, 25.10 + 27.10).
+//! Before the fix `run_warmup_loop` aborted the warmup task: its session
+//! vanished without FCUnpublish/deleteStream. Measured: a repeat of part of a
+//! chunk + single-AAC-frame audio steps ~40 s after the warmup-to-content
+//! switch (camera-box av-gate, 25.10 + 27.10).
 
 use super::*;
-use crate::backup_mirror::{BackupMirror, TeePusher};
 use crate::pushable::Pushable;
 use rs_rtmp_push::PushError;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-/// One shared, ordered record of what the primary and the backup did.
+/// The ordered record of what the pusher did.
 type Log = Arc<std::sync::Mutex<Vec<&'static str>>>;
 
 /// A recording pusher. Each push takes `push_ms` of (virtual) time, like the
 /// real pusher's real-time pacing; `finish_hangs` makes `finish` pend forever.
 struct Rec {
-    name: &'static str,
     log: Log,
     push_ms: u64,
     finish_hangs: bool,
@@ -31,7 +27,6 @@ struct Rec {
 
 /// Set (and logged) when the pusher is dropped: its session is gone.
 struct Gone {
-    name: &'static str,
     log: Log,
     flag: Arc<AtomicBool>,
 }
@@ -39,24 +34,19 @@ struct Gone {
 impl Drop for Gone {
     fn drop(&mut self) {
         self.flag.store(true, Ordering::SeqCst);
-        self.log.lock().unwrap().push(match self.name {
-            "primary" => "primary gone",
-            _ => "backup gone",
-        });
+        self.log.lock().unwrap().push("gone");
     }
 }
 
 impl Rec {
-    fn new(name: &'static str, log: &Log, push_ms: u64) -> (Self, Arc<AtomicBool>) {
+    fn new(log: &Log, push_ms: u64) -> (Self, Arc<AtomicBool>) {
         let flag = Arc::new(AtomicBool::new(false));
         let rec = Self {
-            name,
             log: Arc::clone(log),
             push_ms,
             finish_hangs: false,
             finish_panics: false,
             _gone: Gone {
-                name,
                 log: Arc::clone(log),
                 flag: Arc::clone(&flag),
             },
@@ -71,26 +61,17 @@ impl Rec {
 
 impl Pushable for Rec {
     async fn push_flv_bytes(&mut self, _data: &[u8]) -> Result<(), PushError> {
-        self.note(match self.name {
-            "primary" => "primary push",
-            _ => "backup push",
-        });
+        self.note("push");
         tokio::time::sleep(Duration::from_millis(self.push_ms)).await;
         Ok(())
     }
 
     async fn close(&mut self) {
-        self.note(match self.name {
-            "primary" => "primary close",
-            _ => "backup close",
-        });
+        self.note("close");
     }
 
     async fn finish(&mut self) {
-        self.note(match self.name {
-            "primary" => "primary finish",
-            _ => "backup finish",
-        });
+        self.note("finish");
         if self.finish_hangs {
             std::future::pending::<()>().await;
         }
@@ -148,29 +129,19 @@ impl ChunkFetcher for PacedFetcher {
 
 struct Setup {
     log: Log,
-    backup_gone: Arc<AtomicBool>,
-    tee: TeePusher<Rec>,
+    gone: Arc<AtomicBool>,
+    pusher: Rec,
 }
 
-/// A YouTube-shaped pusher: a primary plus a backup mirror, pushing a
-/// warmup segment in 400 ms (primary) and 300 ms (backup).
-fn youtube_tee(primary_finish_hangs: bool) -> Setup {
+/// A pusher that pushes a warmup segment in 400 ms.
+fn setup(finish_hangs: bool) -> Setup {
     let log: Log = Arc::default();
-    let (mut primary, _primary_gone) = Rec::new("primary", &log, 400);
-    primary.finish_hangs = primary_finish_hangs;
-    let (backup, backup_gone) = Rec::new("backup", &log, 300);
-    let tee = TeePusher::new(
-        primary,
-        Some(BackupMirror::spawn(backup, "e2e rtmp".to_string(), None)),
-    );
-    Setup {
-        log,
-        backup_gone,
-        tee,
-    }
+    let (mut pusher, gone) = Rec::new(&log, 400);
+    pusher.finish_hangs = finish_hangs;
+    Setup { log, gone, pusher }
 }
 
-async fn run_warmup(tee: TeePusher<Rec>) -> (bool, Stats) {
+async fn run_warmup(pusher: Rec) -> (bool, Stats) {
     let alias = unique_alias("warmup-end");
     let ep_cfg = test_endpoint_config(&alias, false);
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
@@ -185,22 +156,22 @@ async fn run_warmup(tee: TeePusher<Rec>) -> (bool, Stats) {
         &stats,
         &mut stop_rx,
         None,
-        Some(tee),
+        Some(pusher),
     )
     .await;
     (stopped, stats)
 }
 
-/// The warmup end unpublishes the primary (FCUnpublish + deleteStream +
-/// drain = `finish`) before `run_warmup_loop` returns, i.e. before the
+/// The warmup end unpublishes (FCUnpublish + deleteStream + drain =
+/// `finish`) before `run_warmup_loop` returns, i.e. before the
 /// consumer builds the content pusher on the same key.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn the_warmup_end_unpublishes_the_primary_before_the_content_publish() {
-    let _wd = watchdog("the_warmup_end_unpublishes_the_primary_before_the_content_publish");
-    let setup = youtube_tee(false);
+async fn the_warmup_end_unpublishes_before_the_content_publish() {
+    let _wd = watchdog("the_warmup_end_unpublishes_before_the_content_publish");
+    let setup = setup(false);
     let log = Arc::clone(&setup.log);
 
-    let (stopped, stats) = tokio::time::timeout(Duration::from_secs(60), run_warmup(setup.tee))
+    let (stopped, stats) = tokio::time::timeout(Duration::from_secs(60), run_warmup(setup.pusher))
         .await
         .expect("the warmup ends within the bound");
 
@@ -208,54 +179,50 @@ async fn the_warmup_end_unpublishes_the_primary_before_the_content_publish() {
     assert_eq!(stats.lock().await.delivery_mode, "normal");
     let events = log.lock().unwrap().clone();
     assert!(
-        events.iter().filter(|e| **e == "primary push").count() >= 2,
+        events.iter().filter(|e| **e == "push").count() >= 2,
         "the warmup clip played before the switch: {events:?}"
     );
     assert!(
-        events.contains(&"primary finish"),
-        "the warmup primary must be unpublished (finish), not dropped: {events:?}"
+        events.contains(&"finish"),
+        "the warmup clip must be unpublished (finish), not dropped: {events:?}"
     );
     assert!(
-        !events.contains(&"primary close"),
+        !events.contains(&"close"),
         "a plain close drops the send queue without an unpublish: {events:?}"
     );
 }
 
-/// The warmup backup session is gone before `run_warmup_loop` returns, so the
-/// content backup publish never overlaps it on the same key.
+/// The warmup session is gone before `run_warmup_loop` returns, so the
+/// content publish never overlaps it on the same key.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
-async fn the_warmup_backup_session_is_gone_before_the_content_publish() {
-    let _wd = watchdog("the_warmup_backup_session_is_gone_before_the_content_publish");
-    let setup = youtube_tee(false);
+async fn the_warmup_session_is_gone_before_the_content_publish() {
+    let _wd = watchdog("the_warmup_session_is_gone_before_the_content_publish");
+    let setup = setup(false);
     let log = Arc::clone(&setup.log);
-    let backup_gone = Arc::clone(&setup.backup_gone);
+    let gone = Arc::clone(&setup.gone);
 
-    let (stopped, _stats) = tokio::time::timeout(Duration::from_secs(60), run_warmup(setup.tee))
+    let (stopped, _stats) = tokio::time::timeout(Duration::from_secs(60), run_warmup(setup.pusher))
         .await
         .expect("the warmup ends within the bound");
 
     // Read right after the return, with no await in between: the consumer
     // builds the content pusher at exactly this point.
-    let gone_at_return = backup_gone.load(Ordering::SeqCst);
+    let gone_at_return = gone.load(Ordering::SeqCst);
     assert!(!stopped);
     let events = log.lock().unwrap().clone();
     assert!(
-        events.contains(&"backup push"),
-        "the warmup clip reached the backup ingest: {events:?}"
-    );
-    assert!(
         gone_at_return,
-        "the warmup backup session must be closed before the content publish: {events:?}"
+        "the warmup session must be closed before the content publish: {events:?}"
     );
-    let finish = events.iter().position(|e| *e == "primary finish");
-    let gone = events.iter().position(|e| *e == "backup gone");
+    let finish = events.iter().position(|e| *e == "finish");
+    let gone = events.iter().position(|e| *e == "gone");
     assert!(
         matches!((finish, gone), (Some(f), Some(g)) if f < g),
-        "the primary is unpublished first, then the backup is stopped: {events:?}"
+        "the publish is ended first, then its session goes: {events:?}"
     );
 }
 
-/// A warmup end that hangs (the primary's finish never returns) is aborted
+/// A warmup end that hangs (the finish never returns) is aborted
 /// after `WARMUP_STOP_MAX_WAIT`, so the content publish still starts.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn a_hung_warmup_end_is_aborted_after_the_bound() {
@@ -264,13 +231,13 @@ async fn a_hung_warmup_end_is_aborted_after_the_bound() {
     assert_eq!(
         WARMUP_STOP_MAX_WAIT,
         Duration::from_secs(20),
-        "the primary's 15 s drain bound plus 5 s for the backup"
+        "the 15 s drain bound plus 5 s"
     );
-    let setup = youtube_tee(true);
+    let setup = setup(true);
     let log = Arc::clone(&setup.log);
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
     let warmup = WarmupPush::spawn(
-        setup.tee,
+        setup.pusher,
         "e2e rtmp".to_string(),
         crate::rescue_segments::RescueClipSource::Countdown,
         stats,
@@ -289,10 +256,10 @@ async fn a_hung_warmup_end_is_aborted_after_the_bound() {
         "aborted at the bound, not before and not much after: {waited:?}"
     );
     let events = log.lock().unwrap().clone();
-    assert!(events.contains(&"primary finish"), "{events:?}");
+    assert!(events.contains(&"finish"), "{events:?}");
     assert!(
-        events.contains(&"primary gone"),
-        "the aborted task dropped its sessions: {events:?}"
+        events.contains(&"gone"),
+        "the aborted task dropped its session: {events:?}"
     );
 }
 
@@ -301,10 +268,10 @@ async fn a_hung_warmup_end_is_aborted_after_the_bound() {
 async fn a_clean_warmup_end_reports_finished_at_once() {
     use crate::warmup_push::{WarmupEnd, WarmupPush};
     let _wd = watchdog("a_clean_warmup_end_reports_finished_at_once");
-    let setup = youtube_tee(false);
+    let setup = setup(false);
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
     let warmup = WarmupPush::spawn(
-        setup.tee,
+        setup.pusher,
         "e2e rtmp".to_string(),
         crate::rescue_segments::RescueClipSource::Countdown,
         stats,
@@ -322,7 +289,7 @@ async fn a_clean_warmup_end_reports_finished_at_once() {
         "{:?}",
         started.elapsed()
     );
-    assert!(setup.backup_gone.load(Ordering::SeqCst));
+    assert!(setup.gone.load(Ordering::SeqCst));
 }
 
 /// A warmup task that panicked is reported as such, never as a clean end.
@@ -331,11 +298,11 @@ async fn a_panicked_warmup_task_is_reported_as_panicked() {
     use crate::warmup_push::{WarmupEnd, WarmupPush};
     let _wd = watchdog("a_panicked_warmup_task_is_reported_as_panicked");
     let log: Log = Arc::default();
-    let (mut primary, _gone) = Rec::new("primary", &log, 400);
-    primary.finish_panics = true;
+    let (mut pusher, _gone) = Rec::new(&log, 400);
+    pusher.finish_panics = true;
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
     let warmup = WarmupPush::spawn(
-        primary,
+        pusher,
         "e2e rtmp".to_string(),
         crate::rescue_segments::RescueClipSource::Countdown,
         stats,
@@ -350,13 +317,13 @@ async fn a_panicked_warmup_task_is_reported_as_panicked() {
 }
 
 /// An endpoint stop during warmup ends the clip's publish the same clean way
-/// (unpublish, backup stopped) and reports the stop.
+/// (unpublish, session gone) and reports the stop.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn an_endpoint_stop_during_warmup_finishes_the_publish_too() {
     let _wd = watchdog("an_endpoint_stop_during_warmup_finishes_the_publish_too");
-    let setup = youtube_tee(false);
+    let setup = setup(false);
     let log = Arc::clone(&setup.log);
-    let backup_gone = Arc::clone(&setup.backup_gone);
+    let gone = Arc::clone(&setup.gone);
     let alias = unique_alias("warmup-stop");
     let ep_cfg = test_endpoint_config(&alias, false);
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
@@ -378,15 +345,15 @@ async fn an_endpoint_stop_during_warmup_finishes_the_publish_too() {
             &stats,
             &mut stop_rx,
             None,
-            Some(setup.tee),
+            Some(setup.pusher),
         ),
     )
     .await
     .expect("the warmup ends within the bound");
 
-    let gone_at_return = backup_gone.load(Ordering::SeqCst);
+    let gone_at_return = gone.load(Ordering::SeqCst);
     assert!(stopped, "an endpoint stop returns true");
     let events = log.lock().unwrap().clone();
-    assert!(events.contains(&"primary finish"), "{events:?}");
+    assert!(events.contains(&"finish"), "{events:?}");
     assert!(gone_at_return, "{events:?}");
 }

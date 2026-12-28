@@ -185,6 +185,19 @@ fn redundant_transition_is_recognised_and_nothing_else() {
 }
 
 #[test]
+fn the_broadcast_limit_is_recognised_and_nothing_else() {
+    let refused = |reason: &str| YouTubeError::Api {
+        status: 403,
+        message: format!("{reason}: no"),
+    };
+    assert!(is_broadcast_limit(&refused("userRequestsExceedRateLimit")));
+    assert!(!is_broadcast_limit(&refused("quotaExceeded")));
+    assert!(!is_broadcast_limit(&YouTubeError::Other(
+        "userRequestsExceedRateLimit".to_string()
+    )));
+}
+
+#[test]
 fn token_is_fresh_only_strictly_before_the_refresh_point() {
     let t = Instant::now();
     assert!(token_is_fresh(t, t + Duration::from_millis(1)));

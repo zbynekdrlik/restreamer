@@ -13,7 +13,7 @@ use std::time::Duration;
 use chrono::{SecondsFormat, Utc};
 use rs_core::audit::{self, Action, AuditRow, Severity, Source};
 use rs_core::db::av_gate::{self as store, AvGateSessionRow};
-use rs_youtube::manage::{BroadcastTransition, ManageClient, VodStatus};
+use rs_youtube::manage::{BroadcastTransition, ManageClient, VodStatus, is_broadcast_limit};
 use rs_youtube::quota::QuotaTracker;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -115,6 +115,23 @@ pub(crate) struct Session {
     row: AvGateSessionRow,
 }
 
+/// Why the start did not get as far as the driver.
+#[derive(Debug)]
+pub(crate) struct StartFailure {
+    pub reason: String,
+    /// YouTube takes no new broadcast for now (#479).
+    pub broadcast_limit: bool,
+}
+
+impl From<String> for StartFailure {
+    fn from(reason: String) -> Self {
+        Self {
+            reason,
+            broadcast_limit: false,
+        }
+    }
+}
+
 /// Why a session stopped waiting.
 enum Wake {
     Stop,
@@ -197,8 +214,12 @@ impl Session {
     /// ([`Self::start_event`]): `start_stream` wipes the event's S3 prefix,
     /// which takes as long as the leftover chunks need (27 s for 1161), and
     /// the POST must not wait for that (#439).
-    async fn start_leg(&mut self) -> Result<Duration, String> {
-        let yt = Arc::clone(self.yt.as_ref().ok_or("no YouTube manage client")?);
+    async fn start_leg(&mut self) -> Result<Duration, StartFailure> {
+        let yt = Arc::clone(
+            self.yt
+                .as_ref()
+                .ok_or_else(|| "no YouTube manage client".to_string())?,
+        );
         let title = self.ctx.stream_title.clone();
         let stream = yt
             .find_stream_by_title(&title)
@@ -209,14 +230,18 @@ impl Session {
             return Err(format!(
                 "YouTube stream {title:?} is not reusable; the gate binds only a reusable \
                  stream (owner rule 2026-10-05)"
-            ));
+            )
+            .into());
         }
         self.row.stream_id = Some(stream.id.clone());
         let event = self.ctx.rig.resolve_event(&self.ctx.event_name).await?;
         let broadcast_id = yt
             .insert_broadcast(&self.row.title, &now_ts())
             .await
-            .map_err(|e| format!("liveBroadcasts.insert failed: {e}"))?;
+            .map_err(|e| StartFailure {
+                broadcast_limit: is_broadcast_limit(&e),
+                reason: format!("liveBroadcasts.insert failed: {e}"),
+            })?;
         self.row.broadcast_id = Some(broadcast_id.clone());
         self.persist().await;
         yt.bind_broadcast(&broadcast_id, &stream.id)
@@ -227,7 +252,9 @@ impl Session {
         self.row.event_id = Some(event.id);
         if !self.persist().await {
             self.row.event_id = None;
-            return Err("could not record the event before starting it".to_string());
+            return Err("could not record the event before starting it"
+                .to_string()
+                .into());
         }
         Ok(event.drain)
     }

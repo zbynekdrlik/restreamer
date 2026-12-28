@@ -57,6 +57,8 @@ pub enum CreateOutcome {
     StartFailed {
         session_id: String,
         reason: String,
+        /// YouTube takes no new broadcast for now (#479): a later try can work.
+        broadcast_limit: bool,
     },
     Internal(String),
 }
@@ -188,11 +190,12 @@ pub(crate) async fn create_session(
                 broadcast_id,
             }
         }
-        Err(reason) => {
-            s.teardown_and_fail(reason).await;
+        Err(failure) => {
+            s.teardown_and_fail(failure.reason).await;
             CreateOutcome::StartFailed {
                 session_id,
                 reason: s.row.reason.clone().unwrap_or_default(),
+                broadcast_limit: failure.broadcast_limit,
             }
         }
     }

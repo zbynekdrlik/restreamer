@@ -15,7 +15,6 @@ mod api_fault;
 mod api_outage_clip;
 mod api_source;
 mod audit_ring;
-pub mod backup_mirror;
 pub mod buffer_state;
 pub(crate) mod chunk_push_log;
 mod clock_endpoint;
@@ -40,7 +39,6 @@ mod fast_delay_audit;
 mod fast_keepalive;
 mod ffmpeg_reason;
 pub(crate) mod ingest_fault;
-mod ingest_rest;
 pub(crate) mod outage_silence;
 mod producer_lag;
 pub(crate) mod pushable;
@@ -64,7 +62,7 @@ pub(crate) mod warmup_push;
 #[cfg(test)]
 mod api_update_start_tests;
 #[cfg(test)]
-mod backup_status_tests;
+mod skips_ahead_status_tests;
 #[cfg(test)]
 mod test_file_sink_lifecycle_tests;
 #[cfg(test)]

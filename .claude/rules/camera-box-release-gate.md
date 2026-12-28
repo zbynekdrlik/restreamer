@@ -65,12 +65,11 @@ YouTube leg blocks the release. Contract: camera-box issue 1404, `measure=true` 
 - **Attach by hand** to a run: `python3 scripts/ci/camera_box_gate.py measure --run-id <id>
   --caller restreamer@<version> --out <new dir>`.
 
-## Measuring from another camera-box ref
+## The camera-box ref we measure from
 
-`camera_box_gate.py` dispatches camera-box's workflow on `CAMERA_BOX_REF`. The value comes from the repo variable
-`vars.CAMERA_BOX_REF` and defaults to `main`. Change it only when camera-box asks.
+`camera_box_gate.py` dispatches camera-box's workflow on its `dev` (27.12.2026). The rig runs the versions of that
+branch as soon as it is ahead of `main`. The version gate accepts the pins of the checkout and those of `main`, so a
+run from `main` fails on such a rig (11.12. the intercom, 27.12. vcapture and vswitcher).
 
-- **Example (11.12.2026):** camera-box's dev pinned intercom 1.9.57, which the rig ran. Its main still pinned 1.9.54,
-  so the pin gate failed. camera-box also does not release main the night before an event.
-- **How:** `gh variable set CAMERA_BOX_REF --body dev`. Rerun only the measurement and E2E Gate jobs.
-- **Afterwards:** set it back with `gh variable delete CAMERA_BOX_REF` once camera-box releases main.
+- **Before a release:** ask camera-box not to push its `dev` until our measurement is over.
+- **Another ref:** the repo variable `CAMERA_BOX_REF`. Our token may not read or set it (403), the owner's can.

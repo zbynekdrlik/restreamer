@@ -11,8 +11,15 @@
 //! can be made generic over it and accept an injected recording pusher. The
 //! existing `consumer_helpers::Pushable` name is preserved as a re-export so
 //! the consumer-path code and its tests keep compiling unchanged.
+//!
+//! [`build_endpoint_pusher`] is the ONE place a live, rescue or warmup pusher
+//! is built: one RTMP connection per output (#470).
 
-use rs_rtmp_push::{PushError, RtmpPusher};
+use rs_ffmpeg::ServiceType;
+use rs_rtmp_push::{FaultHook, PushError, PusherConfig, RtmpPusher};
+
+use crate::endpoint_rtmp_url::build_rtmp_url;
+use crate::endpoint_stats::Stats;
 
 /// Minimal RTMP-push interface needed by the consumer push path and the
 /// rescue push loop. Extracted as a trait so unit tests can substitute a
@@ -36,16 +43,6 @@ pub(crate) trait Pushable {
     /// (no default): a pusher that silently returned nothing would make
     /// its violations invisible.
     fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent>;
-    /// #368: push a chunk AGAIN after its first push failed (the consumer's
-    /// one re-send on the fresh session). A plain pusher pushes it like any
-    /// chunk; a pusher that mirrors its chunks elsewhere (the YouTube backup
-    /// tee) already mirrored this one and must send it to the primary only.
-    fn repush_flv_bytes(
-        &mut self,
-        data: &[u8],
-    ) -> impl std::future::Future<Output = Result<(), PushError>> + Send {
-        self.push_flv_bytes(data)
-    }
     /// #368: when the upstream last acknowledged our bytes on the current
     /// session (RTMP Acknowledgement), so the death row's
     /// `time_since_last_upstream_ack_ms` is measured. `None` = no ack seen.
@@ -74,35 +71,10 @@ pub(crate) trait Pushable {
     fn take_connected_peer(&mut self) -> Option<std::net::SocketAddr> {
         None
     }
-    /// #424: the S3 chunk id of the NEXT `push_flv_bytes` payload, so a
-    /// mirror (the YouTube backup) can log which chunk it pushed. A plain
-    /// pusher logs nothing itself and ignores it.
-    fn label_chunk(&mut self, _chunk_id: i64) {}
     /// #437: the next payload does not continue the previous one (a chunk-id
     /// gap): start a new wire mapping so the content jump is a clean cut,
     /// never a wire-ts jump that pacing sleeps out. A mock ignores it.
     fn begin_new_mapping(&mut self) {}
-    /// #467: a mirror (the YouTube backup ingest) carries chunk `chunk_id` at
-    /// the same wire timestamps, so a primary whose push of it failed resumes
-    /// with the NEXT chunk on its unchanged mapping instead of re-sending it
-    /// on a new one. `false` without a mirror.
-    fn mirror_carries(&self, _chunk_id: i64) -> bool {
-        false
-    }
-    /// #467: map a chunk this pusher does NOT send onto its wire timeline,
-    /// exactly as a push would: a backup that dropped it from its full queue
-    /// gets its timeline skeleton (`rs_rtmp_push::timeline_skeleton`), so it
-    /// stays in step with the primary that pushed it. A mock ignores it.
-    fn skip_flv_bytes(&mut self, _skeleton: &[u8]) {}
-    /// #467: map the rest of `data`, the payload of the latest push, after
-    /// that push failed or was cut off, so a later new mapping starts where
-    /// the twin ingest's does (it sent the whole chunk). A mock ignores it.
-    fn skip_unsent(&mut self, _data: &[u8]) {}
-    /// #467: every payload this pusher starts also goes to a twin ingest
-    /// (the YouTube backup), which sends all of it. `false` without one.
-    fn mirrors(&self) -> bool {
-        false
-    }
     /// #455: whether this pusher still puts bytes on a wire. `false` only for
     /// an outage without the clip (`outage_silence`) whose publish ended: its
     /// "pushes" must not count as successful ones.
@@ -113,44 +85,6 @@ pub(crate) trait Pushable {
     fn shows_clip(&self) -> bool {
         true
     }
-    /// #467: when the pusher's pacing clock reaches the end of its mapped
-    /// timeline. `None` = no timeline yet, or unknown (a mock).
-    fn timeline_end_at(&self) -> Option<tokio::time::Instant> {
-        None
-    }
-}
-
-/// #467: the earliest instant a loop that re-pushes payloads (the keepalive
-/// freeze, the rescue clip) may start its next push after a push failed
-/// and mapped its unsent rest (`skip_unsent`).
-///
-/// Without a twin ingest: `backoff` after now, as before. With one, also no
-/// earlier than the end of the pusher's mapped timeline: the tee offered
-/// the twin the whole payload, and both map it whole, so a faster retry
-/// offers payloads faster than real time and runs both mappings ahead of
-/// their clocks. The mapped timeline, not the payload's raw ts span: the
-/// mapping clamps or re-anchors a glitched ts, and it is what the next push
-/// paces on.
-pub(crate) fn retry_not_before<P: Pushable>(
-    pusher: &P,
-    backoff: std::time::Duration,
-) -> tokio::time::Instant {
-    let after_backoff = tokio::time::Instant::now() + backoff;
-    let timeline_end = if pusher.mirrors() {
-        pusher.timeline_end_at()
-    } else {
-        None
-    };
-    latest_retry(after_backoff, timeline_end)
-}
-
-/// The later of the retry bounds: after the backoff and, when there is one
-/// to keep in step with, after the mapped timeline.
-fn latest_retry(
-    after_backoff: tokio::time::Instant,
-    timeline_end: Option<tokio::time::Instant>,
-) -> tokio::time::Instant {
-    timeline_end.map_or(after_backoff, |end| after_backoff.max(end))
 }
 
 impl Pushable for RtmpPusher {
@@ -201,84 +135,79 @@ impl Pushable for RtmpPusher {
     fn begin_new_mapping(&mut self) {
         RtmpPusher::begin_new_mapping(self)
     }
-
-    fn skip_flv_bytes(&mut self, skeleton: &[u8]) {
-        RtmpPusher::skip_flv_bytes(self, skeleton)
-    }
-
-    fn skip_unsent(&mut self, data: &[u8]) {
-        RtmpPusher::skip_unsent(self, data)
-    }
-
-    fn timeline_end_at(&self) -> Option<tokio::time::Instant> {
-        RtmpPusher::timeline_end_at(self)
-    }
 }
 
 /// #437: does the next payload continue the previous LIVE chunk?
 ///
-/// Fed the S3 chunk id of every payload (`None` for a rescue / warmup clip
-/// segment or a keepalive freeze, which never counts as a gap and leaves the
-/// last live id alone). A live chunk whose id is not the previous live id + 1
-/// is a gap: the pusher must start a new wire mapping before it.
+/// Fed the S3 chunk id of every live chunk, once (a rescue / warmup clip
+/// segment, a keepalive freeze and a re-send are no live chunks and leave the
+/// last id alone). A chunk whose id is not the previous one + 1 is a gap: the
+/// pusher must start a new wire mapping before it. It belongs to ONE pusher:
+/// a freshly built pusher starts with a fresh one.
 #[derive(Debug, Default)]
 pub(crate) struct ChunkContinuity {
     last_live_id: Option<i64>,
 }
 
 impl ChunkContinuity {
-    /// Record `chunk_id` as the next payload; `true` when it is a gap.
-    pub(crate) fn is_gap(&mut self, chunk_id: Option<i64>) -> bool {
-        let Some(id) = chunk_id else {
-            return false;
-        };
+    /// Tell `pusher` to start a new mapping when live chunk `chunk_id`, its
+    /// next payload, does not continue the previous one.
+    pub(crate) fn begin_chunk(&mut self, pusher: &mut impl Pushable, chunk_id: i64) {
+        if self.is_gap(chunk_id) {
+            pusher.begin_new_mapping();
+        }
+    }
+
+    /// Record `chunk_id` as the next live chunk; `true` when it is a gap.
+    fn is_gap(&mut self, chunk_id: i64) -> bool {
         let gap = self
             .last_live_id
-            .is_some_and(|last| id != last.saturating_add(1));
-        self.last_live_id = Some(id);
+            .is_some_and(|last| chunk_id != last.saturating_add(1));
+        self.last_live_id = Some(chunk_id);
         gap
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{ChunkContinuity, latest_retry};
-    use std::time::Duration;
+/// Everything needed to build one endpoint's pusher.
+/// No `Debug`: the stream key must not reach a log.
+#[derive(Clone)]
+pub struct PushTarget {
+    pub alias: String,
+    pub service_type: ServiceType,
+    pub stream_key: String,
+}
 
-    #[test]
-    fn a_retry_waits_for_the_latest_of_its_bounds() {
-        let t0 = tokio::time::Instant::now();
-        let at = |ms| t0 + Duration::from_millis(ms);
-        assert_eq!(
-            latest_retry(at(500), None),
-            at(500),
-            "no timeline to keep: the backoff"
-        );
-        assert_eq!(
-            latest_retry(at(500), Some(at(2_000))),
-            at(2_000),
-            "the mapped timeline outlasts the backoff"
-        );
-        assert_eq!(
-            latest_retry(at(2_500), Some(at(2_000))),
-            at(2_500),
-            "the backoff outlasts the timeline"
-        );
-    }
-
-    #[test]
-    fn only_a_live_id_that_does_not_follow_the_last_one_is_a_gap() {
-        let mut c = ChunkContinuity::default();
-        assert!(
-            !c.is_gap(Some(10)),
-            "the first live chunk has nothing to follow"
-        );
-        assert!(!c.is_gap(Some(11)));
-        assert!(!c.is_gap(None), "a clip segment is never a gap");
-        assert!(!c.is_gap(Some(12)), "a clip segment keeps the last live id");
-        assert!(c.is_gap(Some(14)), "12 -> 14 skips a chunk");
-        assert!(c.is_gap(Some(14)), "a repeated id is no continuation");
-        assert!(c.is_gap(Some(3)), "a backward id is a gap");
-        assert!(!c.is_gap(Some(4)));
+impl PushTarget {
+    /// The target of endpoint `ep_cfg` (whose service type the caller parsed
+    /// once).
+    pub fn for_endpoint(ep_cfg: &crate::api::EndpointConfig, service_type: ServiceType) -> Self {
+        Self {
+            alias: ep_cfg.alias.clone(),
+            service_type,
+            stream_key: ep_cfg.stream_key.clone(),
+        }
     }
 }
+
+/// THE one place a live, rescue or warmup pusher is built (#368). Nothing
+/// connects here: the pusher dials on its first chunk. An endpoint of the
+/// host's CI event gets its fault hook (#469).
+pub(crate) async fn build_endpoint_pusher(target: &PushTarget, stats: &Stats) -> RtmpPusher {
+    let fault_hook = stats.lock().await.fault_hook.clone();
+    endpoint_pusher(target, fault_hook)
+}
+
+fn endpoint_pusher(target: &PushTarget, fault_hook: Option<FaultHook>) -> RtmpPusher {
+    let mut pusher = RtmpPusher::new(
+        build_rtmp_url(target.service_type, &target.stream_key),
+        PusherConfig::default(),
+    );
+    if let Some(hook) = fault_hook {
+        pusher.set_fault_hook(hook);
+    }
+    pusher
+}
+
+#[cfg(test)]
+#[path = "pushable_tests.rs"]
+mod tests;

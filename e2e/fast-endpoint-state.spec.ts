@@ -48,9 +48,8 @@ async function openFastScenario(
 }
 
 // #437 (PP live 25.11.2026): the operator must SEE whether a fast stream is
-// clean: the skips ahead, whether the backup ingest keeps up, the target and
-// the lag behind live.
-test("an endpoint node shows its skips ahead and its backup ingest state", async ({
+// clean: the skips ahead, the target and the lag behind live.
+test("an endpoint node shows its skips ahead and its lag behind live", async ({
   page,
   request,
 }) => {
@@ -58,14 +57,10 @@ test("an endpoint node shows its skips ahead and its backup ingest state", async
   const { fast, normal } = await openFastScenario(page, request);
 
   await expect(fast.getByTestId("endpoint-skips")).toHaveText("preskočené: 25");
-  await expect(fast.getByTestId("endpoint-backup")).toHaveText(
-    "záloha: zaostáva (vypadlo 75)",
-  );
   await expect(fast.getByTestId("fast-delay-state")).toHaveText(
     "cieľ: 9 s · za živým: 28 s",
   );
-  // The clean normal endpoint: backup OK, no skips label at all.
-  await expect(normal.getByTestId("endpoint-backup")).toHaveText("záloha: OK");
+  // The clean normal endpoint: no skips label at all.
   await expect(normal.getByTestId("endpoint-skips")).toHaveCount(0);
   await expect(normal.getByTestId("fast-delay-control")).toHaveCount(0);
 

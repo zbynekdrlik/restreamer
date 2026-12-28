@@ -22,7 +22,10 @@ measurement.
   {session_id, broadcast_id}`. `409 {error:"busy", holder:{session_id, requester}}` while
   another session holds the rig; `429 quota` over the rolling-24 h budget
   (`av_gate.daily_quota_budget`, default 4000, ~400 per session) and `429 project_quota`
-  when the project bucket shared with the health polling has < 400 left; `409
+  when the project bucket shared with the health polling has < 400 left; `429
+  {error:"youtube_limit", retry_after:3600, state:"failed", ...}` when YouTube takes no
+  new broadcast from the channel for now (`userRequestsExceedRateLimit`, #479: seen after
+  about 31 new ones in 24 h or 48 in 48 h; YouTube names no time); `409
   {error:"cleanup_pending", sessions}` while an earlier teardown is being retried; `502
   {session_id, state:"failed", reason}` when a step BEFORE the event start failed
   (stream lookup, broadcast insert, bind, recording the event; already torn down);
@@ -63,10 +66,10 @@ measurement.
   pending cleanup WITHOUT retrying it (audited, `reaped.cause = operator_clear`): the
   way out when a cleanup can never succeed (a broken oauth file, a VPS deleted by hand).
   Whoever clears it owns what may still be live or billing.
-- `POST /api/v1/av-gate/session/{id}/fault` `{alias, ingest: primary|backup}` (#469):
-  severs one YouTube ingest of the `ready` session's event on its VPS, like a dead
+- `POST /api/v1/av-gate/session/{id}/fault` `{alias, ingest: "primary"}` (#469):
+  severs the YouTube ingest of the `ready` session's event on its VPS, like a dead
   network (409 `not_ready` otherwise, `fault_refused` with the relay's reason). Only
-  the CI event's endpoints are armed. See `youtube-backup-ingest.md` section 4.
+  the CI event's endpoints are armed. See `push-death-survival.md`.
 - **Auth:** LAN origin only (a tunneled request is refused even with an Access JWT)
   AND `Authorization: Bearer <token>` where the token is the content of
   `av_gate.api_token_file` (default `<config dir>/av-gate/api-token`, on stream-snv

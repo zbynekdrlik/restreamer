@@ -105,10 +105,11 @@ def workflow_run_ids() -> dict[int, str] | None:
 
 def dispatch_and_find(caller: str) -> tuple[int | None, str]:
     """The dispatch API returns no run id: the newest run we had not seen is the candidate."""
-    # camera-box chooses the ref its measurement runs from (repo variable
-    # CAMERA_BOX_REF, default main): on 11.12. only its dev pinned the intercom
-    # the rig ran, and main could not be released the night before an event.
-    ref = os.environ.get("CAMERA_BOX_REF", "").strip() or "main"
+    # The ref is camera-box's dev unless the repo variable CAMERA_BOX_REF names
+    # another. The rig runs the versions of its dev as soon as dev is ahead of
+    # main (11.12. the intercom, 27.12. vcapture and vswitcher), and its version
+    # gate takes the pins of the checkout or of main: from main such a rig fails.
+    ref = os.environ.get("CAMERA_BOX_REF", "").strip() or "dev"
     if not re.fullmatch(r"[A-Za-z0-9._/-]{1,100}", ref) or ".." in ref:
         return None, f"refusing camera-box ref {ref!r}: not a plain branch/tag name"
     before = workflow_run_ids()

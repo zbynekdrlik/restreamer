@@ -72,20 +72,17 @@ fn target(event_id: i64, ingest: &str) -> SeverTarget {
         alias: "e2e rtmp".to_string(),
         ingest: ingest.to_string(),
         requester: "ci".to_string(),
-        stall_ms: None,
     }
 }
 
-/// A VPS that expects exactly `times` sever requests for `ingest` and
-/// answers them with `status` + `body`.
-async fn vps(ingest: &str, status: u16, body: serde_json::Value, times: u64) -> MockServer {
+/// A VPS that expects exactly `times` sever requests and answers them with
+/// `status` + `body`.
+async fn vps(status: u16, body: serde_json::Value, times: u64) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path(VPS_SEVER_PATH))
         .and(header("authorization", "Bearer vps-token"))
-        .and(body_json(
-            serde_json::json!({ "alias": "e2e rtmp", "ingest": ingest }),
-        ))
+        .and(body_json(serde_json::json!({ "alias": "e2e rtmp" })))
         .respond_with(ResponseTemplate::new(status).set_body_json(body))
         .expect(times)
         .mount(&server)
@@ -116,7 +113,7 @@ async fn a_sever_on_the_ci_event_reaches_its_vps_and_is_audited() {
     let event_id = event_with_delivery(&h.state, CI_EVENT, "delivering").await;
     let answer =
         serde_json::json!({ "alias": "e2e rtmp", "ingest": "primary", "last_pushed_chunk_id": 41 });
-    let server = vps("primary", 200, answer.clone(), 1).await;
+    let server = vps(200, answer.clone(), 1).await;
 
     let body = relay_sever(
         &h.state,
@@ -168,7 +165,7 @@ async fn a_bad_ingest_or_unknown_event_is_refused_without_calling_a_vps() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(the_audit_row(&mut h.audit_rx).detail["status"], 400);
 
-    let (status, _) = relay_sever(&h.state, &target(event_id + 99, "backup"), port)
+    let (status, _) = relay_sever(&h.state, &target(event_id + 99, "primary"), port)
         .await
         .expect_err("unknown event");
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -179,17 +176,11 @@ async fn a_bad_ingest_or_unknown_event_is_refused_without_calling_a_vps() {
 async fn a_vps_refusal_passes_through() {
     let h = host("enforce").await;
     let event_id = event_with_delivery(&h.state, CI_EVENT, "delivering").await;
-    let server = vps(
-        "backup",
-        409,
-        serde_json::json!({ "error": "no_live_session" }),
-        1,
-    )
-    .await;
+    let server = vps(409, serde_json::json!({ "error": "no_live_session" }), 1).await;
 
     let (status, msg) = relay_sever(
         &h.state,
-        &target(event_id, "backup"),
+        &target(event_id, "primary"),
         server.address().port(),
     )
     .await
@@ -200,16 +191,16 @@ async fn a_vps_refusal_passes_through() {
 }
 
 #[test]
-fn only_the_two_ingests_are_valid() {
-    assert!(valid_ingest("primary"));
-    assert!(valid_ingest("backup"));
-    assert!(!valid_ingest("Primary"));
-    assert!(!valid_ingest(""));
+fn only_the_primary_ingest_is_valid() {
+    assert!(check_ingest("primary").is_ok());
+    for bad in ["backup", "Primary", ""] {
+        assert!(check_ingest(bad).is_err(), "'{bad}'");
+    }
 }
 
 #[test]
 fn the_requested_row_carries_the_answer_status() {
-    let row = requested_row(&target(7, "backup"), StatusCode::BAD_GATEWAY);
+    let row = requested_row(&target(7, "primary"), StatusCode::BAD_GATEWAY);
     assert_eq!(row.severity, Severity::Warn);
     assert_eq!(row.source, Source::Operator);
     assert_eq!(
@@ -217,11 +208,9 @@ fn the_requested_row_carries_the_answer_status() {
         serde_json::json!({
             "event_id": 7,
             "alias": "e2e rtmp",
-            "ingest": "backup",
+            "ingest": "primary",
             "requester": "ci",
             "status": 502,
-            "fault": "sever",
-            "stall_ms": null,
         })
     );
 }
@@ -316,7 +305,36 @@ async fn a_ready_session_severs_an_ingest_of_its_own_event() {
     let mut h = host("enforce").await;
     let event_id = event_with_delivery(&h.state, CI_EVENT, "delivering").await;
     session(&h.state, "s1", "ready", Some(event_id)).await;
-    let server = vps("backup", 200, serde_json::json!({ "ingest": "backup" }), 1).await;
+    let server = vps(200, serde_json::json!({ "ingest": "primary" }), 1).await;
+
+    let (status, body) = json_of(
+        session_fault(
+            &h.state,
+            "s1",
+            "e2e rtmp",
+            "primary",
+            server.address().port(),
+        )
+        .await,
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["ingest"], "primary");
+    let row = the_audit_row(&mut h.audit_rx);
+    assert_eq!(row.detail["requester"], "av-gate:camera-box");
+    assert_eq!(row.event_id, Some(event_id));
+}
+
+/// #470: camera-box's script still offers `backup`. It gets a 400 that says
+/// why, and nothing is cut: a silent fallback to the only connection would
+/// kill the broadcast its measurement runs on.
+#[tokio::test]
+async fn a_backup_ingest_is_refused_with_a_clear_text() {
+    let mut h = host("enforce").await;
+    let event_id = event_with_delivery(&h.state, CI_EVENT, "delivering").await;
+    session(&h.state, "s1", "ready", Some(event_id)).await;
+    let server = silent_vps().await;
 
     let (status, body) = json_of(
         session_fault(
@@ -330,11 +348,11 @@ async fn a_ready_session_severs_an_ingest_of_its_own_event() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["ingest"], "backup");
-    let row = the_audit_row(&mut h.audit_rx);
-    assert_eq!(row.detail["requester"], "av-gate:camera-box");
-    assert_eq!(row.event_id, Some(event_id));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "fault_refused");
+    let text = body["detail"].as_str().unwrap();
+    assert!(text.contains("no backup ingest any more"), "{text}");
+    assert_eq!(the_audit_row(&mut h.audit_rx).detail["status"], 400);
 }
 
 #[tokio::test]
@@ -364,13 +382,7 @@ async fn a_vps_refusal_reaches_the_session_caller_as_fault_refused() {
     let h = host("enforce").await;
     let event_id = event_with_delivery(&h.state, CI_EVENT, "delivering").await;
     session(&h.state, "s1", "ready", Some(event_id)).await;
-    let server = vps(
-        "primary",
-        409,
-        serde_json::json!({ "error": "no_live_session" }),
-        1,
-    )
-    .await;
+    let server = vps(409, serde_json::json!({ "error": "no_live_session" }), 1).await;
 
     let (status, body) = json_of(
         session_fault(
@@ -423,6 +435,3 @@ async fn the_session_route_needs_the_lan_the_token_and_a_valid_body() {
     let (status, text) = send(&h.state, session_request(Some(&bearer), body)).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "authorized: {text}");
 }
-
-#[path = "delivery_fault_stall_tests.rs"]
-mod stall;

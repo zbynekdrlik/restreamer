@@ -17,7 +17,7 @@ use tokio::sync::{Mutex, watch};
 use crate::api::EndpointConfig;
 use crate::audit_ring::AuditRing;
 use crate::buffer_state::BufferState;
-use crate::endpoint_rtmp_url::{build_backup_rtmp_url, build_rtmp_url};
+use crate::endpoint_rtmp_url::build_rtmp_url;
 use crate::endpoint_start::resolve_push_key;
 use crate::endpoint_stats::{EndpointStats, Stats};
 use crate::endpoint_task::{OutputProcess, OutputProcessFactory, endpoint_loop};
@@ -72,7 +72,6 @@ fn custom_cfg(rtmp_url: &str) -> EndpointConfig {
         chunk_format: "flv".to_string(),
         start_chunk_id: None,
         pusher: PusherKind::Ffmpeg,
-        youtube_backup_ingest: true,
         fault_injection: false,
         outage_clip: true,
         rtmp_url: rtmp_url.to_string(),
@@ -162,10 +161,9 @@ fn a_fixed_service_keeps_its_key_and_ignores_rtmp_url() {
 }
 
 #[test]
-fn the_custom_url_is_dialed_verbatim_and_has_no_backup_ingest() {
+fn the_custom_url_is_dialed_verbatim() {
     let url = "rtmps://ingest.example.com:443/app/live_abc";
     assert_eq!(build_rtmp_url(ServiceType::CustomRtmp, url), url);
-    assert_eq!(build_backup_rtmp_url(ServiceType::CustomRtmp, url), None);
 }
 
 #[tokio::test]

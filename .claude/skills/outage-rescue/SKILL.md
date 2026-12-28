@@ -55,6 +55,7 @@ YouTube endpoint runs out of chunks:
    YouTube plays the last sent seconds only with media after them, #424);
 2. the publish ends, and nothing is sent: `delivery_mode` = `silent`;
 3. recovery is the rescue's own: 120 s of an active producer, then the backlog at 1x.
+   A fast output waits 10 s instead (`rescue::refill_secs`, #467): it has no buffer to refill.
 
 - Facebook, custom RTMP and the rest keep the clip: Facebook ends a live video whose
   signal stops.
@@ -80,7 +81,8 @@ YouTube endpoint runs out of chunks:
 CI proof for outage survival:
 - `e2e-obs-youtube` "Long outage" step blocks S3 for 5 min
 - Assert: zero abandoned chunks + rescue activated + calm blue banner (Playwright) + backlog drains in order + rescue recovered
-- `RescueRecovered` event fires ~120s after chunks resume (`RESCUE_REFILL_TARGET_SECS`)
+- `RescueRecovered` event fires ~120s after chunks resume (`RESCUE_REFILL_TARGET_SECS`), for a fast output
+  after ~10 s: a test that means the outputs with a buffer must look at their own rows
 - CI assertions must **POLL** for RescueRecovered, not check once
 
 ## Rescue UX Cluster — Operator Decisions (2026-06-22)

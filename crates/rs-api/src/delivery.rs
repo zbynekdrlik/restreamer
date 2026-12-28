@@ -14,7 +14,7 @@ use rs_core::db;
 
 use crate::delivery_helpers::{LiveEdgeStart, live_edge_start};
 pub(crate) use crate::delivery_helpers::{
-    VpsEndpointSwitches, build_vps_endpoint_entry, is_delivery_active, is_delivery_or_spawning,
+    build_vps_endpoint_entry, fault_injection_enabled, is_delivery_active, is_delivery_or_spawning,
     is_permanent_hetzner_error,
 };
 
@@ -766,7 +766,7 @@ impl DeliveryOrchestrator {
                     ep,
                     chunk_format,
                     ep_start,
-                    VpsEndpointSwitches::for_event(&self.config, event_name),
+                    fault_injection_enabled(event_name, &self.config.av_gate.event_name),
                 )
             }).collect::<Vec<_>>(),
             "s3_config": {

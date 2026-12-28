@@ -71,7 +71,7 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
      the loss falls on the padding. A chunk mid-tail cuts it and resumes. No
      tail (logged warn) without a keyframe chunk, after a codec change, or for
      audio other than AAC-LC mono/stereo;
-   - `finish()`es the pusher (primary + YouTube backup);
+   - `finish()`es the pusher;
    - waits on `rx`.
    - `endpoint_task` keeps `last_keyframe_chunk` next to `last_chunk_bytes`.
 

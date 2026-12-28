@@ -189,6 +189,7 @@ pub struct DeliveryEndpointStatus {
 }
 
 /// YouTube OAuth tokens, keyed by a unique `label`.
+/// What opens the channel is never serialized: the API answers with this struct.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YouTubeOAuth {
     pub id: i64,
@@ -196,10 +197,14 @@ pub struct YouTubeOAuth {
     /// (e.g. `default`, `bb`). Used by endpoint linkage and OAuth flow `?label=`.
     #[serde(default = "default_oauth_label")]
     pub label: String,
+    #[serde(skip_serializing)]
     pub access_token: String,
+    #[serde(skip_serializing)]
     pub refresh_token: String,
     pub token_uri: String,
+    #[serde(skip_serializing)]
     pub client_id: String,
+    #[serde(skip_serializing)]
     pub client_secret: String,
     pub scopes: String,
     pub expires_at: Option<String>,
@@ -385,23 +390,6 @@ pub struct FacebookHealth {
 // paths keep resolving.
 pub use crate::endpoint_lifecycle::{EndpointLifecycle, LifecycleInput};
 
-/// #437: what the dashboard shows about an endpoint's YouTube backup ingest
-/// (mapped from the VPS `/api/status` `backup_ingest`). The dashboard alone
-/// decides "OK / zaostáva" from it (`leptos-ui` `store::BackupIngest::is_behind`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BackupIngestMetrics {
-    pub connected: bool,
-    #[serde(default)]
-    pub chunks_pushed: u64,
-    /// Whole chunks the backup dropped because it fell behind (#437: the
-    /// stale queued ones on a full queue).
-    #[serde(default)]
-    pub dropped_chunks: u64,
-    /// The S3 chunk id of the backup's last successful push.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_chunk_id: Option<i64>,
-}
-
 /// Per-endpoint delivery metrics broadcast via WebSocket.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeliveryEndpointMetrics {
@@ -437,10 +425,6 @@ pub struct DeliveryEndpointMetrics {
     /// counts one). 0 for an older VPS binary.
     #[serde(default)]
     pub skips_ahead: u64,
-    /// #437/#368: the YouTube backup ingest mirror's state, `None` without a
-    /// backup (or an older VPS binary).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backup_ingest: Option<BackupIngestMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(default)]
@@ -498,33 +482,22 @@ pub struct ServiceStatus {
     pub tls: Option<TlsStatus>,
 }
 
-/// The state of the dashboard's ACME certificate and its HTTPS listener
-/// (#448). Times are Unix seconds. Never carries the token or the key.
+/// The state of the dashboard's certificate and its HTTPS listener (#448).
+/// Times are Unix seconds. Never carries the token or the key.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TlsStatus {
     /// The certificate's name (`api.acme.hostname`).
     pub domain: String,
     /// The HTTPS port.
     pub port: u16,
-    /// Whether the HTTPS listener serves a certificate right now.
-    pub serving: bool,
-    /// Why the feature is off or the listener is down (token file missing,
-    /// port not bindable, no hostname). `None` when it works.
-    pub problem: Option<String>,
-    /// The served certificate's names.
-    pub cert_names: Vec<String>,
-    /// The served certificate's end of validity.
-    pub not_after: Option<i64>,
-    /// Whole days left on the served certificate.
+    /// The end of the certificate that is shown. While there is none, nobody
+    /// gets in.
+    pub not_after: Option<u64>,
+    /// Whole days left on it.
     pub days_left: Option<i64>,
-    /// The last renewal attempt (start time).
-    pub last_attempt: Option<i64>,
-    /// `"ok"` or `"error: <reason>"` of the last attempt.
-    pub last_result: Option<String>,
-    /// When a certificate was last obtained.
-    pub last_success: Option<i64>,
-    /// Failed attempts in a row.
-    pub failures: u32,
+    /// Why nobody gets in, or why there is no newer certificate. `None` when
+    /// all is well.
+    pub problem: Option<String>,
 }
 
 fn default_true() -> bool {

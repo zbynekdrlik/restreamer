@@ -11,12 +11,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use rs_core::audit::{Action, Severity, Source};
 use rs_core::endpoint_lifecycle::ENDED_DELIVERY_MODE;
+use rs_rtmp_push::RtmpPusher;
 use tokio::sync::{mpsc, watch};
 
 use crate::audit_ring::{AuditRing, RingRowParts};
-use crate::backup_mirror::{EndpointPusher, PushTarget, build_endpoint_pusher};
 use crate::endpoint_stats::Stats;
 use crate::endpoint_task::PrefetchedChunk;
+use crate::pushable::{PushTarget, Pushable, build_endpoint_pusher};
 use crate::source_end_tail::{TailOutcome, hold_tail};
 
 #[derive(Debug)]
@@ -109,9 +110,9 @@ pub fn resumed_row(alias: &str, chunk_id: i64) -> RingRowParts {
 
 /// The endpoint played the source out to `ended_at`: show it as ended, hold
 /// the freeze `tail` on the live publish (#424, `source_end_tail`), end the
-/// publish (the primary and the YouTube backup), and wait for the next
-/// chunk. Returns that chunk on a fresh pusher, or `None` on a stop or a
-/// closed channel. A chunk during the tail cuts it short and resumes.
+/// publish, and wait for the next chunk. Returns that chunk on a fresh
+/// pusher, or `None` on a stop or a closed channel. A chunk during the tail
+/// cuts it short and resumes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn idle_until_resume(
     target: &PushTarget,
@@ -120,7 +121,7 @@ pub(crate) async fn idle_until_resume(
     stop_rx: &mut watch::Receiver<bool>,
     stats: &Stats,
     audit_ring: &Option<Arc<AuditRing>>,
-    rust_pusher: &mut Option<EndpointPusher>,
+    rust_pusher: &mut Option<RtmpPusher>,
     tail: Vec<Vec<u8>>,
 ) -> Option<PrefetchedChunk> {
     let alias = target.alias.as_str();
@@ -142,7 +143,7 @@ pub(crate) async fn idle_until_resume(
         );
     }
     if let Some(mut p) = rust_pusher.take() {
-        p.finish().await;
+        Pushable::finish(&mut p).await;
     }
     tracing::info!(
         alias,

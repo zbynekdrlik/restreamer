@@ -1,11 +1,10 @@
 //! #469: fault injection for the CI E2E ingest-death gate.
 //!
-//! On 17.12.2026 a YouTube primary ingest died mid-chunk (`Broken pipe`), and
-//! the reconnect shifted it 1.4 s against the backup ingest (#467). No gate
-//! ever killed an ingest, so a build with that bug passed every gate. A
-//! [`FaultHook`] lets the delivery VPS end ONE live push session the way the
-//! network did: the in-flight write fails, so the consumer's normal error,
-//! re-send, mirror and reconnect paths run unchanged.
+//! On 17.12.2026 a YouTube ingest died mid-chunk (`Broken pipe`), and the
+//! reconnect had a bug (#467). No gate ever killed an ingest, so that build
+//! passed every gate. A [`FaultHook`] lets the delivery VPS end ONE live push
+//! session the way the network did: the in-flight write fails, so the
+//! consumer's normal error, re-send and reconnect paths run unchanged.
 //!
 //! - `Session::connect` registers a dup of its TCP socket on the pusher's
 //!   hook. The dup comes from the safe std API (`try_clone_to_owned`): no
@@ -18,13 +17,6 @@
 //!   both directions: the next write fails with EPIPE, the read loop sees EOF
 //!   and poisons the session. Both are `PushError::RemoteClosed`, the class
 //!   of the real death.
-//!
-//! - [`FaultHook::stall`] holds the session's sends for a while instead: the
-//!   pusher waits for the stall's end before its next tag, which is what a
-//!   socket that stops draining looks like to it. Nothing is cut, so a stall
-//!   shorter than the write timeout kills nothing; it makes the YouTube backup
-//!   fall behind its queue bound while the primary runs on (#469, the #467
-//!   backup-only gap).
 //!
 //! A pusher without a hook (every production endpoint) registers nothing.
 
@@ -43,8 +35,6 @@ struct Slot {
     next_id: u64,
     /// The registered session: its id and the dup of its socket.
     live: Option<(u64, std::net::TcpStream)>,
-    /// #469: the sends of this hook's sessions wait until this instant.
-    stall_until: Option<tokio::time::Instant>,
 }
 
 /// Why [`FaultHook::sever`] severed nothing.
@@ -105,32 +95,6 @@ impl FaultHook {
     }
 
     /// Both handles are the same hook (clones of one another).
-    /// Hold the live session's sends for `duration` (#469): the pusher waits
-    /// for the end of the stall before it sends its next tag. Refused with
-    /// [`SeverError::NoSession`] while no session is registered, like a sever.
-    pub fn stall(&self, duration: std::time::Duration) -> Result<(), SeverError> {
-        let mut slot = self.lock();
-        if slot.live.is_none() {
-            return Err(SeverError::NoSession);
-        }
-        slot.stall_until = Some(tokio::time::Instant::now() + duration);
-        Ok(())
-    }
-
-    /// The end of a stall that is still running, if any. A stall that has
-    /// ended is cleared here, so it never holds a later send.
-    pub fn stall_deadline(&self) -> Option<tokio::time::Instant> {
-        let mut slot = self.lock();
-        match slot.stall_until {
-            Some(until) if until > tokio::time::Instant::now() => Some(until),
-            Some(_) => {
-                slot.stall_until = None;
-                None
-            }
-            None => None,
-        }
-    }
-
     pub fn same_hook(&self, other: &FaultHook) -> bool {
         Arc::ptr_eq(&self.slot, &other.slot)
     }

@@ -255,6 +255,13 @@ pub fn is_redundant_transition(err: &YouTubeError) -> bool {
     matches!(err, YouTubeError::Api { message, .. } if message.starts_with("redundantTransition"))
 }
 
+/// True when YouTube takes no new broadcast from this channel for now (#479).
+/// Google names neither the number nor the time; on the test channel it came
+/// after about 31 new broadcasts in 24 h or 48 in 48 h.
+pub fn is_broadcast_limit(err: &YouTubeError) -> bool {
+    matches!(err, YouTubeError::Api { message, .. } if message.starts_with("userRequestsExceedRateLimit"))
+}
+
 impl ManageClient {
     /// A client against the real Google endpoints.
     pub fn new(creds: ManageCredentials) -> Self {

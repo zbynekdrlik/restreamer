@@ -81,6 +81,50 @@ fn a_passage_played_again_is_a_repeat() {
     assert_eq!(t.place(), Some(200));
 }
 
+/// The history starts empty when Restreamer restarts during an event, and the
+/// output is minutes behind: its sound is not in there yet. A later verse of
+/// the same song is, and matches. Seen on the archive of 20.12.2026.
+#[test]
+fn a_verse_heard_before_the_history_began_is_no_repeat() {
+    let verse = sound(5, 700);
+    let mut p = sound(1, 4000);
+    p[1000..1700].copy_from_slice(&verse);
+    let (j, t) = jumps(&p, &[&verse, &p[..900]]);
+    assert_eq!(j, []);
+    assert_eq!(t.place(), Some(-700));
+}
+
+/// Over a minute at one place is no verse: that was the program.
+#[test]
+fn a_repeat_after_a_long_match_is_told_even_from_the_start_of_the_history() {
+    let long = sound(5, 3500);
+    let mut p = sound(1, 6000);
+    p[1000..4500].copy_from_slice(&long);
+    let (j, _) = jumps(&p, &[&long, &p[..900]]);
+    assert_eq!(j.len(), 1, "{j:?}");
+    assert_eq!(j[0].kind, Kind::Repeat);
+}
+
+/// How long a verse may be, and where the history has to begin.
+#[test]
+fn the_edges_of_a_verse_before_the_history() {
+    // The output plays `lead` of something else, `len` of the verse, then the
+    // program from `on`.
+    let told = |lead: usize, len: usize, on: usize| {
+        let (verse, other) = (sound(5, len), sound(7, lead));
+        let mut p = sound(1, 6000);
+        p[1500..1500 + len].copy_from_slice(&verse);
+        exact(&p, &[&other, &verse, &p[on..on + 900]]).len()
+    };
+    // The last window that still matches ends one step after the verse: 59 s
+    // are a verse, 60 s are the program.
+    assert_eq!((told(0, 2900, 0), told(0, 2950, 0)), (0, 1));
+    // The time counts from where the verse was found.
+    assert_eq!(told(1500, 2000, 0), 0);
+    // The history begins just where the output began: nothing was unseen.
+    assert_eq!((told(0, 700, 699), told(0, 700, 700)), (0, 1));
+}
+
 /// The rescue graphic, or a picture that froze; nothing of the program is
 /// lost.
 #[test]

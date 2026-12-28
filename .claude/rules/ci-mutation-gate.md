@@ -17,6 +17,8 @@ crate's tests. It is real since integ-b3 (`76d9517e`) and bounded since #367.
   diff fails the plan with "split this PR".
 - **`mutation-testing`** is a matrix of N shards (`--shard k/N`, slice sharding)
   on github-hosted runners, with `timeout-minutes: 20` and `fail-fast: false`.
+  - `max-parallel: 10`: the projects of the account share 40 GitHub machines
+    (zbynekdrlik/airuleset#1576). 47 shards take about 36 min on ten.
   - Each shard cold-builds its own one or two packages. The rust-cache step
     caches only the registry (`cache-targets: "false"`).
   - Every non-zero cargo-mutants exit fails the shard at once: 2 MISSED,

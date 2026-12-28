@@ -171,7 +171,6 @@ fn test_endpoint_config(alias: &str, is_fast: bool) -> EndpointConfig {
         chunk_format: "flv".to_string(),
         start_chunk_id: None,
         pusher: PusherKind::Ffmpeg,
-        youtube_backup_ingest: false,
         fault_injection: false,
         outage_clip: true,
         rtmp_url: String::new(),
@@ -535,8 +534,7 @@ async fn warmup_exponential_probe_clears_large_pruned_gap() {
     assert_eq!(s.delivery_mode, "normal");
 }
 
-/// `run_defensive_rescue` (its live pusher became the #368 `EndpointPusher`):
-/// it records `RescueActivated`, closes the endpoint's live pusher before the
+/// `run_defensive_rescue` records `RescueActivated`, closes the endpoint's live pusher before the
 /// rescue pusher dials the same key, shows "rescue", and returns on stop.
 #[tokio::test]
 async fn defensive_rescue_activates_closes_the_live_pusher_and_returns_on_stop() {
@@ -547,12 +545,9 @@ async fn defensive_rescue_activates_closes_the_live_pusher_and_returns_on_stop()
     buffer_state.producer_active.store(false, Ordering::Relaxed);
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let mut proc: Option<Box<dyn crate::endpoint_task::OutputProcess>> = None;
-    let mut pusher = Some(crate::backup_mirror::TeePusher::new(
-        rs_rtmp_push::RtmpPusher::new(
-            "rtmp://127.0.0.1:9/live/unused".to_string(),
-            rs_rtmp_push::PusherConfig::default(),
-        ),
-        None,
+    let mut pusher = Some(rs_rtmp_push::RtmpPusher::new(
+        "rtmp://127.0.0.1:9/live/unused".to_string(),
+        rs_rtmp_push::PusherConfig::default(),
     ));
 
     // Wait until rescue is visible, then send the stop the endpoint task
@@ -584,7 +579,6 @@ async fn defensive_rescue_activates_closes_the_live_pusher_and_returns_on_stop()
             41,
             &mut proc,
             &mut pusher,
-            false,
             Vec::new(),
         ),
     )

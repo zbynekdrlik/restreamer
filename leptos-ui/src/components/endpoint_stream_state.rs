@@ -1,12 +1,10 @@
 //! #437: exact stream states on an endpoint node, plus the operator's live
 //! control of a fast endpoint's read-delay target.
 //!
-//! PP live 25.11.2026: a fast YouTube endpoint froze every ~6 chunks (its
-//! backup mirror stayed behind) and later every ~62 s (live-edge skips), and
-//! nothing on the dashboard showed it. Now every endpoint node shows:
+//! PP live 25.11.2026: a fast YouTube endpoint froze every ~62 s (live-edge
+//! skips), and nothing on the dashboard showed it. Now an endpoint node shows:
 //! - `preskočené: N` — live-edge skips ahead of the VPS producer (always on a
 //!   fast endpoint, so 0 confirms a clean stream; on others only when > 0);
-//! - `záloha: OK / zaostáva` — the YouTube backup ingest (when there is one);
 //! - on a fast endpoint: the read-delay target, the lag behind live, and a
 //!   number input + "Nastaviť" that sets the target live (owner decision
 //!   25.11.2026), so an intervention can be brought back to a known state.
@@ -15,25 +13,12 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
-use crate::store::{BackupIngest, DashboardStore, DeliveryEndpointState};
+use crate::store::{DashboardStore, DeliveryEndpointState};
 
 /// Show the skips label: always for a fast endpoint, otherwise only when it
 /// skipped at least once.
 pub fn shows_skips(is_fast: bool, skips: u64) -> bool {
     is_fast || skips > 0
-}
-
-/// Text + CSS class of the backup ingest label.
-pub fn backup_label(backup: &BackupIngest, current_chunk_id: i64) -> (String, &'static str) {
-    if backup.is_behind(current_chunk_id) {
-        let dropped = match backup.dropped_chunks {
-            0 => String::new(),
-            n => format!(" (vypadlo {n})"),
-        };
-        (format!("záloha: zaostáva{dropped}"), "endpoint-anomaly")
-    } else {
-        ("záloha: OK".to_string(), "endpoint-state-ok")
-    }
 }
 
 /// The operator's input as a target, `None` when it is not a whole number of
@@ -80,13 +65,6 @@ pub fn EndpointStreamState(ep_data: Memo<DeliveryEndpointState>) -> impl IntoVie
                         {format!("preskočené: {}", ep.skips_ahead)}
                     </span>
                 }
-            })
-        }}
-        {move || {
-            let ep = ep_data.get();
-            ep.backup_ingest.as_ref().map(|b| {
-                let (text, class) = backup_label(b, ep.current_chunk_id);
-                view! { <span class=class data-testid="endpoint-backup">{text}</span> }
             })
         }}
     }
@@ -176,39 +154,11 @@ pub fn FastDelayControl(alias: String, ep_data: Memo<DeliveryEndpointState>) -> 
 mod tests {
     use super::*;
 
-    fn backup(connected: bool, last: Option<i64>, dropped: u64) -> BackupIngest {
-        BackupIngest {
-            connected,
-            chunks_pushed: 10,
-            dropped_chunks: dropped,
-            last_chunk_id: last,
-        }
-    }
-
     #[test]
     fn the_skips_label_shows_on_fast_endpoints_and_on_any_skip() {
         assert!(shows_skips(true, 0));
         assert!(shows_skips(false, 1));
         assert!(!shows_skips(false, 0));
-    }
-
-    #[test]
-    fn the_backup_label_reads_ok_or_behind_with_its_drops() {
-        assert_eq!(
-            backup_label(&backup(true, Some(101), 0), 100),
-            ("záloha: OK".to_string(), "endpoint-state-ok")
-        );
-        assert_eq!(
-            backup_label(&backup(true, Some(90), 75), 100),
-            (
-                "záloha: zaostáva (vypadlo 75)".to_string(),
-                "endpoint-anomaly"
-            )
-        );
-        assert_eq!(
-            backup_label(&backup(false, Some(100), 0), 100).0,
-            "záloha: zaostáva"
-        );
     }
 
     #[test]
@@ -249,12 +199,5 @@ mod tests {
         assert_eq!(parse_target("121"), None);
         assert_eq!(parse_target("abc"), None);
         assert_eq!(parse_target(""), None);
-    }
-
-    #[test]
-    fn the_store_backup_rule_matches_the_hosts() {
-        assert!(!backup(true, Some(98), 0).is_behind(100));
-        assert!(backup(true, Some(97), 0).is_behind(100));
-        assert!(backup(true, None, 0).is_behind(100));
     }
 }

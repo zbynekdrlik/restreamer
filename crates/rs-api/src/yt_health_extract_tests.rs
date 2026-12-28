@@ -37,7 +37,6 @@ fn liveStream_with(top_issue: Option<&str>, health: &str) -> LiveStream {
             ingestion_info: Some(IngestionInfo {
                 stream_name: Some("KEY-BB".into()),
                 ingestion_address: None,
-                backup_ingestion_address: None,
             }),
         }),
     }
