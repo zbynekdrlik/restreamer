@@ -6,6 +6,7 @@ pub mod av_gate;
 pub mod av_gate_driver;
 pub mod av_gate_handlers;
 pub mod av_gate_rig;
+pub(crate) mod buffer_figure;
 pub(crate) mod cache_ttl;
 pub mod clock_skew_probe;
 #[cfg(test)]
@@ -137,22 +138,6 @@ use rs_core::db;
 use rs_core::models::{DeliveryEndpointMetrics, WsEvent};
 
 use crate::state::AppState;
-
-/// Returns the highest `current_chunk_id` among non-fast endpoints, or 0 if
-/// none qualify. Fast (live-edge) endpoints are excluded because their chunk
-/// position races ahead of the producer and would poison the global
-/// `cache_duration_secs` reading. The cache bar tracks the buffer ahead of
-/// the slowest non-fast consumer; that's what operators interpret during the
-/// prefill window. Splitting this out as a pure function makes the policy
-/// unit-testable.
-fn max_non_fast_delivery_chunk(endpoints: &[DeliveryEndpointMetrics]) -> i64 {
-    endpoints
-        .iter()
-        .filter(|m| !m.is_fast)
-        .map(|m| m.current_chunk_id)
-        .max()
-        .unwrap_or(0)
-}
 
 /// Middleware that redirects HTTP requests for the configured domain to HTTPS.
 /// Requests via IP address, with `x-forwarded-proto: https`, or that arrived
@@ -502,24 +487,11 @@ async fn delivery_broadcast_loop(
                 let sent_chunks = db::get_sent_chunk_count_for_event(&pool, event.id)
                     .await
                     .unwrap_or(0);
-                let max_delivery_chunk = max_non_fast_delivery_chunk(&final_endpoints);
-                let s3_queue = (sent_chunks - max_delivery_chunk).max(0);
+                let position = buffer_figure::normal_output_position(&final_endpoints);
+                let s3_queue = (sent_chunks - position.unwrap_or(0)).max(0);
 
-                // Cap at 1.5x the per-event target. The raw value sums all
-                // sent chunks above max_delivery_chunk; when no endpoint
-                // is actively delivering yet (Stop+Start cycle, VPS spin-up,
-                // pre-first-push prefill), max_delivery_chunk == 0 and the
-                // raw value reflects the entire S3 backlog (e.g. 1726s for
-                // an event that's been streaming 28 min). Operator sees
-                // that as "1726s / 120s cache" which is nonsense (#187).
-                // 1.5x leaves room to surface a genuine oversized cache
-                // without flooding the dashboard with the historical sum.
-                let cache_cap = (target_delay as f64) * 1.5;
                 let cache_duration =
-                    db::get_cache_duration_secs(&pool, event.id, max_delivery_chunk)
-                        .await
-                        .unwrap_or(0.0)
-                        .min(cache_cap);
+                    buffer_figure::buffer_secs(&pool, event.id, position, target_delay).await;
 
                 let _ = ws_tx.send(WsEvent::PipelineState {
                     state: state_str.to_string(),
@@ -609,13 +581,9 @@ async fn delivery_broadcast_loop(
                         .flatten()
                         .and_then(|ev| ev.cache_delay_secs.map(|s| s as u64))
                         .unwrap_or(config.delivery.delivery_delay_secs);
-                    // Cap at 1.5x target (#187) — see notes on the success
-                    // path for the rationale.
-                    let cache_cap = (fallback_target_delay as f64) * 1.5;
-                    let cache_duration = db::get_cache_duration_secs(&pool, eid, 0)
-                        .await
-                        .unwrap_or(0.0)
-                        .min(cache_cap);
+                    let cache_duration =
+                        buffer_figure::buffer_secs(&pool, eid, Some(0), fallback_target_delay)
+                            .await;
                     let _ = ws_tx.send(WsEvent::PipelineState {
                         state: last_state_str.clone(),
                         event_id: Some(eid),
@@ -629,72 +597,6 @@ async fn delivery_broadcast_loop(
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod max_non_fast_tests {
-    use super::*;
-
-    fn ep(alias: &str, current: i64, fast: bool) -> DeliveryEndpointMetrics {
-        DeliveryEndpointMetrics {
-            alias: alias.to_string(),
-            alive: true,
-            current_chunk_id: current,
-            bytes_processed_total: 0,
-            chunks_processed: 0,
-            chunk_delay_secs: 0.0,
-            stall_reason: None,
-            ffmpeg_restart_count: 0,
-            reconnect_count: 0,
-            av_skew_ms: 0,
-            fast_delay_target_secs: None,
-            skips_ahead: 0,
-            last_error: None,
-            is_fast: fast,
-            delivery_mode: None,
-            rescue_eta_secs: None,
-            youtube_health: None,
-            facebook_health: None,
-            lifecycle: rs_core::models::EndpointLifecycle::Live,
-        }
-    }
-
-    #[test]
-    fn empty_endpoints_returns_zero() {
-        assert_eq!(max_non_fast_delivery_chunk(&[]), 0);
-    }
-
-    #[test]
-    fn fast_endpoints_alone_returns_zero_during_prefill() {
-        // Reproduces the bug: a fast endpoint races to chunk 240 while non-fast
-        // endpoints sit at 0 during the prefill window. Without the filter,
-        // max=240 → cache_duration_secs reads ~3s for 120s, then jumps to 120
-        // when chunks_processed flips. With the filter, max=0 → cache_duration
-        // ramps 0→target smoothly as the buffer fills.
-        let eps = vec![ep("Kiko", 240, true)];
-        assert_eq!(max_non_fast_delivery_chunk(&eps), 0);
-    }
-
-    #[test]
-    fn fast_endpoint_excluded_when_mixed_with_non_fast() {
-        let eps = vec![
-            ep("Kiko", 240, true),
-            ep("FB-Zbynek", 50, false),
-            ep("YT", 60, false),
-        ];
-        // Excluding fast: max(50, 60) = 60.
-        assert_eq!(max_non_fast_delivery_chunk(&eps), 60);
-    }
-
-    #[test]
-    fn all_non_fast_returns_max() {
-        let eps = vec![
-            ep("FB-Zbynek", 50, false),
-            ep("YT", 60, false),
-            ep("FB-NewLevel", 55, false),
-        ];
-        assert_eq!(max_non_fast_delivery_chunk(&eps), 60);
     }
 }
 
