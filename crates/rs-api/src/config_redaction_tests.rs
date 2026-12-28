@@ -78,6 +78,7 @@ fn secret_laden_config() -> Config {
     c.youtube.client_secret = format!("{FAKE}-yt-client");
     c.youtube.device_flow.client_id = "5678-fake.apps.googleusercontent.com".to_string();
     c.youtube.device_flow.client_secret = format!("{FAKE}-device-flow");
+    c.text_check.api_key = format!("{FAKE}-openrouter");
     c.notifications.discord_bot_token = format!("{FAKE}-discord-bot");
     c.notifications.discord_webhook_url = format!("https://discord.test/api/webhooks/{FAKE}");
     c.notifications.discord_channel_id = "1234567890".to_string();
