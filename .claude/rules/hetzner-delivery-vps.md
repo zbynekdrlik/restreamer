@@ -90,10 +90,9 @@ servers with this box's `client_uuid` is the orphan signature.
 ## Sizing is a guess (#353)
 
 `rs_cloud::select_server_type(endpoint_count)` (`crates/rs-cloud/src/lib.rs:102-108`) hardcodes
-`0..=2 => cpx22`, `3..=7 => cpx32`, `_ => cpx42`. `hetzner.default_server_type` in config is **dead**
-— the creation path never reads it (only `location`, `ssh_key_name`, `snapshot_label`,
-`extra_ssh_key_names`), so editing it changes nothing, and `install.ps1:140` still writes the
-deprecated `cx23`. No CPU/RAM measurement exists anywhere; the only measured numbers are disk
+`0..=2 => cpx22`, `3..=7 => cpx32`, `_ => cpx42`. A box's config may still
+carry `hetzner.default_server_type`; nothing reads or writes it (the override is
+`hetzner.server_type_override`, #353). No CPU/RAM measurement exists anywhere; the only measured numbers are disk
 (~1.8 GB worst case vs the 160 GB a cpx32 ships with) and the 1 Gbit NIC, which is identical across
 the cpx line. Do not treat the current tier as validated.
 

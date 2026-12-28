@@ -25,28 +25,6 @@ pub enum CloudError {
 
 pub type Result<T> = std::result::Result<T, CloudError>;
 
-/// Configuration for Hetzner Cloud operations.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HetznerConfig {
-    pub api_token: String,
-    pub location: String,
-    pub default_server_type: String,
-    pub snapshot_label: String,
-    pub ssh_key_name: String,
-}
-
-impl Default for HetznerConfig {
-    fn default() -> Self {
-        Self {
-            api_token: String::new(),
-            location: "fsn1".to_string(),
-            default_server_type: "cpx22".to_string(),
-            snapshot_label: "rs-delivery".to_string(),
-            ssh_key_name: "restreamer".to_string(),
-        }
-    }
-}
-
 /// Server status in our tracking database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

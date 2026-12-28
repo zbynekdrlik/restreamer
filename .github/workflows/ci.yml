@@ -835,21 +835,6 @@ jobs:
             --endpoint-url https://fsn1.your-objectstorage.com \
             --region fsn1 \
             --acl public-read
-          # Legacy mutable key for clients <=0.22.7 still deployed during
-          # the transition (they read `rs-delivery` + sidecar). Remove once
-          # all boxes run >=0.22.8 — tracked in #246.
-          aws s3 cp target/release/rs-delivery \
-            s3://restreamer-chunks-fsn1/rs-delivery \
-            --endpoint-url https://fsn1.your-objectstorage.com \
-            --region fsn1 \
-            --acl public-read
-          echo -n "$VERSION" > rs-delivery.version
-          aws s3 cp rs-delivery.version \
-            s3://restreamer-chunks-fsn1/rs-delivery.version \
-            --endpoint-url https://fsn1.your-objectstorage.com \
-            --region fsn1 \
-            --acl public-read \
-            --content-type text/plain
 
   file-size:
     name: File size check
@@ -3439,7 +3424,6 @@ jobs:
           # Overwrite CI-owned fields only — do not touch the rest.
           $config.hetzner | Add-Member -NotePropertyName "api_token" -NotePropertyValue $env:HETZNER_API_TOKEN -Force
           $config.hetzner | Add-Member -NotePropertyName "location" -NotePropertyValue "fsn1" -Force
-          $config.hetzner | Add-Member -NotePropertyName "default_server_type" -NotePropertyValue "cpx22" -Force
           $config.hetzner | Add-Member -NotePropertyName "snapshot_label" -NotePropertyValue "rs-delivery" -Force
           $config.hetzner | Add-Member -NotePropertyName "ssh_key_name" -NotePropertyValue "restreamer-ci" -Force
           $json = $config | ConvertTo-Json -Depth 10
@@ -6813,7 +6797,6 @@ jobs:
           }
           $config.hetzner | Add-Member -NotePropertyName "api_token" -NotePropertyValue $env:HETZNER_API_TOKEN -Force
           $config.hetzner | Add-Member -NotePropertyName "location" -NotePropertyValue "fsn1" -Force
-          $config.hetzner | Add-Member -NotePropertyName "default_server_type" -NotePropertyValue "cpx22" -Force
           $config.hetzner | Add-Member -NotePropertyName "snapshot_label" -NotePropertyValue "rs-delivery" -Force
           $config.hetzner | Add-Member -NotePropertyName "ssh_key_name" -NotePropertyValue "restreamer-ci" -Force
           $json = $config | ConvertTo-Json -Depth 10
