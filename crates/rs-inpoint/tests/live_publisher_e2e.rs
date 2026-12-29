@@ -109,6 +109,15 @@ async fn is_let_in(session: &mut Session) -> bool {
     session.send_audio_tag(0, &AUDIO_HEADER).await.is_ok()
 }
 
+/// Wait until the server has closed `session`. The 10 s only catch a hang:
+/// a loaded machine may take longer than [`is_let_in`] waits.
+async fn wait_until_refused(session: &mut Session) {
+    let refused = async { while is_let_in(session).await {} };
+    tokio::time::timeout(Duration::from_secs(10), refused)
+        .await
+        .expect("two publishers, one name");
+}
+
 /// Pictures every 40 ms (number `first` is a key picture) and sound every
 /// 20 ms, 10 ms behind the picture. The last byte of every body names the
 /// connection.
@@ -149,14 +158,16 @@ async fn a_publisher_back_after_an_outage_begins_at_zero_again() {
     // While the server still has the first connection, the name is taken: the
     // second one dies after its greeting, and the first one is left alone.
     let mut early = intake.connect().await;
-    assert!(!is_let_in(&mut early).await, "two publishers, one name");
+    wait_until_refused(&mut early).await;
     drop(early);
     send_pictures(&mut first, 1, 15, 10).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // The outage: the connection is gone without a goodbye. The next one is
-    // let in at the first try, or a moment later.
+    // The outage: the connection is gone without a goodbye. Its chunk says
+    // that the server has seen the end of it. The next one is let in at the
+    // first try, or a moment later.
     drop(first);
+    assert_one_connection(&intake.next_chunk("first connection").await, 1);
     let mut tries = 0;
     let mut second = loop {
         let mut session = intake.connect().await;
@@ -170,9 +181,10 @@ async fn a_publisher_back_after_an_outage_begins_at_zero_again() {
     send_pictures(&mut second, 2, 0, 25).await;
     second.finish(Duration::from_secs(5)).await;
 
-    assert_one_connection(&intake.next_chunk("first connection").await, 1);
-    intake.stop.send(()).unwrap();
+    // Its chunk first, then the stop: a server that is stopped writes only
+    // what it has read by then (Windows, 29.12.2026: 4 pictures were missing).
     assert_one_connection(&intake.next_chunk("second connection").await, 2);
+    intake.stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), &mut intake.task)
         .await
         .expect("the server stops")
