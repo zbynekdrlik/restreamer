@@ -4,6 +4,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api;
+use crate::broadcast_app::BroadcastApp;
 use crate::store::DashboardStore;
 
 /// Format a byte count as a human-readable string. Wraps `api::format_bytes`
@@ -63,10 +64,12 @@ pub fn SettingsView() -> impl IntoView {
     }
 }
 
-/// OBS WebSocket configuration section.
+/// The application that sends the program (#488), and the way to it.
 #[component]
 fn ObsSettingsSection() -> impl IntoView {
     let store = use_context::<DashboardStore>().expect("DashboardStore");
+    let app = RwSignal::new(BroadcastApp::Obs);
+    let streamer_url = RwSignal::new(String::new());
     let enabled = RwSignal::new(true);
     let ws_url = RwSignal::new(String::new());
     let ws_password = RwSignal::new(String::new());
@@ -83,6 +86,12 @@ fn ObsSettingsSection() -> impl IntoView {
                     // #343: this on-mount fetch can resolve after the Settings
                     // tab/route switched away and disposed ObsSettingsSection —
                     // write via the fallible API so a disposed signal no-ops.
+                    if let Some(broadcast) = config.get("broadcast") {
+                        let text = |key: &str| broadcast.get(key).and_then(|v| v.as_str());
+                        app.try_set(BroadcastApp::from_word(text("app").unwrap_or_default()));
+                        streamer_url
+                            .try_set(text("streamer_url").unwrap_or_default().to_string());
+                    }
                     if let Some(obs) = config.get("obs") {
                         enabled.try_set(obs.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true));
                         ws_url.try_set(
@@ -108,6 +117,10 @@ fn ObsSettingsSection() -> impl IntoView {
         saving.set(true);
         status_msg.set(None);
         let patch = serde_json::json!({
+            "broadcast": {
+                "app": app.get(),
+                "streamer_url": streamer_url.get(),
+            },
             "obs": {
                 "enabled": enabled.get(),
                 "ws_url": ws_url.get(),
@@ -139,64 +152,83 @@ fn ObsSettingsSection() -> impl IntoView {
     view! {
         <div class="settings-section">
             <h3>
-                "OBS WebSocket"
+                "Broadcast application"
                 <span class="obs-connection-badge">
                     {move || {
-                        let obs = store.obs_status.get();
-                        if obs.streaming {
-                            "Streaming"
-                        } else if obs.connected {
-                            "Connected"
-                        } else {
-                            "Disconnected"
-                        }
+                        let status = store.obs_status.get();
+                        format!("{}: {}", status.app.name(), status.metric(false))
                     }}
                 </span>
             </h3>
             <div class="obs-settings-form">
-                <div class="edit-row checkboxes">
-                    <label class="checkbox-label">
-                        <input data-testid="obs-enabled"
-                            type="checkbox"
-                            prop:checked=move || enabled.get()
-                            on:change=move |ev| {
-                                enabled.set(event_target_checked(&ev));
-                            }
-                        />
-                        " Enabled"
-                    </label>
-                </div>
                 <div class="edit-row">
-                    <label>"WebSocket URL"</label>
-                    <input data-testid="obs-ws-url"
-                        type="text"
-                        placeholder="ws://127.0.0.1:4455"
-                        prop:value=move || ws_url.get()
-                        on:input=move |ev| ws_url.set(event_target_value(&ev))
-                    />
+                    <label>"Application"</label>
+                    <select data-testid="broadcast-app-select"
+                        prop:value=move || app.get().word()
+                        on:change=move |ev| {
+                            app.set(BroadcastApp::from_word(&event_target_value(&ev)));
+                        }
+                    >
+                        <option value="obs">"OBS"</option>
+                        <option value="streamer">"streamer"</option>
+                    </select>
                 </div>
-                <div class="edit-row">
-                    <label>"Password"</label>
-                    <div class="key-input-wrapper">
-                        <input data-testid="obs-ws-password"
-                            type=move || if show_password.get() { "text" } else { "password" }
-                            placeholder="(optional)"
-                            prop:value=move || ws_password.get()
-                            on:input=move |ev| ws_password.set(event_target_value(&ev))
+                <Show when=move || app.get() == BroadcastApp::Streamer>
+                    <div class="edit-row">
+                        <label>"Streamer URL"</label>
+                        <input data-testid="streamer-url"
+                            type="text"
+                            placeholder="http://127.0.0.1:8785"
+                            prop:value=move || streamer_url.get()
+                            on:input=move |ev| streamer_url.set(event_target_value(&ev))
                         />
-                        <button data-testid="obs-ws-password-toggle"
-                            class="toggle-key-btn"
-                            on:click=move |_| show_password.update(|v| *v = !*v)
-                        >
-                            {move || if show_password.get() { "Hide" } else { "Show" }}
-                        </button>
                     </div>
-                </div>
+                </Show>
+                <Show when=move || app.get() == BroadcastApp::Obs>
+                    <div class="edit-row checkboxes">
+                        <label class="checkbox-label">
+                            <input data-testid="obs-enabled"
+                                type="checkbox"
+                                prop:checked=move || enabled.get()
+                                on:change=move |ev| {
+                                    enabled.set(event_target_checked(&ev));
+                                }
+                            />
+                            " Enabled"
+                        </label>
+                    </div>
+                    <div class="edit-row">
+                        <label>"WebSocket URL"</label>
+                        <input data-testid="obs-ws-url"
+                            type="text"
+                            placeholder="ws://127.0.0.1:4455"
+                            prop:value=move || ws_url.get()
+                            on:input=move |ev| ws_url.set(event_target_value(&ev))
+                        />
+                    </div>
+                    <div class="edit-row">
+                        <label>"Password"</label>
+                        <div class="key-input-wrapper">
+                            <input data-testid="obs-ws-password"
+                                type=move || if show_password.get() { "text" } else { "password" }
+                                placeholder="(optional)"
+                                prop:value=move || ws_password.get()
+                                on:input=move |ev| ws_password.set(event_target_value(&ev))
+                            />
+                            <button data-testid="obs-ws-password-toggle"
+                                class="toggle-key-btn"
+                                on:click=move |_| show_password.update(|v| *v = !*v)
+                            >
+                                {move || if show_password.get() { "Hide" } else { "Show" }}
+                            </button>
+                        </div>
+                    </div>
+                </Show>
                 <div class="obs-settings-actions">
                     <button data-testid="obs-settings-save"
                         class="btn-small"
                         on:click=on_save
-                        disabled=move || saving.get()
+                        disabled=move || saving.get() || !loaded.get()
                     >
                         {move || if saving.get() { "Saving..." } else { "Save" }}
                     </button>

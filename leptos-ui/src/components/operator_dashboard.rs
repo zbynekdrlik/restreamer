@@ -56,6 +56,7 @@ pub fn OperatorDashboard() -> impl IntoView {
             <OutageBanner />
             <div class="operator-dashboard__layout">
                 <div class="operator-dashboard__main">
+                    <ActionError />
                     <ControlBar />
                     <Pipeline />
                 </div>
@@ -69,6 +70,25 @@ pub fn OperatorDashboard() -> impl IntoView {
             <AddEndpointModal show=show_add_modal />
             </div>
         </div>
+    }
+}
+
+/// Why the last pressed button did nothing, in words for the operator.
+#[component]
+fn ActionError() -> impl IntoView {
+    let error = use_context::<DashboardStore>().expect("DashboardStore").action_error;
+    view! {
+        {move || error.get().map(|text| view! {
+            <div class="error-message" role="alert" data-testid="action-error">
+                {text}
+                <button data-testid="action-error-dismiss"
+                    class="banner-dismiss-btn"
+                    on:click=move |_| error.set(None)
+                >
+                    "×"
+                </button>
+            </div>
+        })}
     }
 }
 
@@ -147,9 +167,10 @@ fn ControlBar() -> impl IntoView {
         let selected = store.selected_event_id.get();
         if let Some(event_id) = selected {
             loading.set(true);
+            store.action_error.set(None);
             spawn_local(async move {
                 if let Err(e) = api::start_stream(event_id, force).await {
-                    store.push_error("dashboard".to_string(), format!("Start failed: {e}"));
+                    store.action_error.set(Some(format!("Spustenie sa nepodarilo: {e}")));
                 }
                 loading.set(false);
                 if let Ok(events) = api::list_events().await {
@@ -181,9 +202,10 @@ fn ControlBar() -> impl IntoView {
     let skew_override_confirm_message = Signal::derive(move || {
         let secs = (store.ingest_skew_ms.get().abs() as f64 / 1000.0).round();
         format!(
-            "Zvuk a obraz z OBS sú rozídené o ~{secs} s. Každý cieľ (YouTube, Facebook...) sa \
+            "Zvuk a obraz {} sú rozídené o ~{secs} s. Každý cieľ (YouTube, Facebook...) sa \
              pravdepodobne bude opakovane odpájať, kým to platí. Naozaj chceš spustiť delivery \
-             napriek tomu?"
+             napriek tomu?",
+            store.obs_status.get().app.from_it()
         )
     });
 
@@ -195,9 +217,10 @@ fn ControlBar() -> impl IntoView {
         let selected = store.selected_event_id.get();
         if let Some(event_id) = selected {
             loading.set(true);
+            store.action_error.set(None);
             spawn_local(async move {
                 if let Err(e) = api::stop_stream(event_id).await {
-                    store.push_error("dashboard".to_string(), format!("Stop failed: {e}"));
+                    store.action_error.set(Some(format!("Zastavenie sa nepodarilo: {e}")));
                 }
                 loading.set(false);
                 if let Ok(events) = api::list_events().await {
@@ -302,12 +325,16 @@ fn ControlBar() -> impl IntoView {
                             // #354: name the SOURCE fault + the remedy so the
                             // operator knows WHY Start is blocked.
                             let secs = (store.ingest_skew_ms.get().abs() as f64 / 1000.0).round();
+                            let app = store.obs_status.get().app;
                             format!(
-                                "Zvuk a obraz z OBS sú rozídené o ~{secs} s — reštartuj stream v OBS"
+                                "Zvuk a obraz {} sú rozídené o ~{secs} s — reštartuj stream {}",
+                                app.from_it(),
+                                app.in_it()
                             )
                         } else if stable < RTMP_STABLE_REQUIRED_SECS {
                             format!(
-                                "Waiting for OBS stream to stabilize ({stable}/{RTMP_STABLE_REQUIRED_SECS}s)"
+                                "Waiting for {} stream to stabilize ({stable}/{RTMP_STABLE_REQUIRED_SECS}s)",
+                                store.obs_status.get().app.name()
                             )
                         } else {
                             "Start delivering".to_string()
@@ -321,7 +348,7 @@ fn ControlBar() -> impl IntoView {
                         class="skew-override-btn"
                         data-testid="skew-override-btn"
                         on:click=on_skew_override_click
-                        title="Núdzové spustenie napriek rozídenému zvuku a obrazu z OBS"
+                        title="Núdzové spustenie napriek rozídenému zvuku a obrazu"
                     >
                         "Spustiť napriek rozídeniu"
                     </button>
@@ -347,7 +374,7 @@ fn ControlBar() -> impl IntoView {
             />
             <ConfirmModal
                 show=show_skew_override_confirm
-                title="Spustiť napriek rozídeniu OBS?"
+                title="Spustiť napriek rozídeniu zvuku a obrazu?"
                 message=skew_override_confirm_message
                 confirm_label="Spustiť napriek tomu"
                 on_confirm=on_skew_override_confirmed
@@ -390,19 +417,15 @@ fn Pipeline() -> impl IntoView {
 
     let obs_toggle_loading = RwSignal::new(false);
     let on_obs_toggle = move |_| {
-        let currently_streaming = obs().streaming;
+        let on = !obs().is_asked_for();
         obs_toggle_loading.set(true);
+        store.action_error.set(None);
         spawn_local(async move {
-            let result = if currently_streaming {
-                api::obs_stop_stream().await
-            } else {
-                api::obs_start_stream().await
-            };
-            if let Err(e) = result {
-                let store = use_context::<DashboardStore>().expect("DashboardStore");
-                store.push_error("obs".to_string(), format!("OBS control failed: {e}"));
+            if let Err(e) = api::broadcast(on).await {
+                store.action_error.set(Some(e));
             }
-            obs_toggle_loading.set(false);
+            // The page may have gone to another tab meanwhile (#343).
+            obs_toggle_loading.try_set(false);
         });
     };
 
@@ -417,18 +440,7 @@ fn Pipeline() -> impl IntoView {
             "status-dot"
         }
     };
-    let obs_metric = move || {
-        let o = obs();
-        if o.streaming {
-            "Streaming".to_string()
-        } else if o.connected {
-            "Connected".to_string()
-        } else if rtmp_connected() {
-            "RTMP Only".to_string()
-        } else {
-            "Disconnected".to_string()
-        }
-    };
+    let obs_metric = move || obs().metric(rtmp_connected());
 
     // RTMP node — bitrate from delta + ABSOLUTE received_bytes from inpoint.
     // Previously this computed a "session bytes = current - session_start"
@@ -590,9 +602,11 @@ fn Pipeline() -> impl IntoView {
             <div class="pipeline-node" class:active=move || obs().streaming>
                 <div class="pipeline-node-left">
                     <div class={obs_dot_class}></div>
-                    <span class="pipeline-node-label">"OBS"</span>
+                    <span class="pipeline-node-label" data-testid="broadcast-app">
+                        {move || obs().app.name()}
+                    </span>
                 </div>
-                <span class="pipeline-node-metric">{obs_metric}</span>
+                <span class="pipeline-node-metric" data-testid="broadcast-state">{obs_metric}</span>
                 {move || {
                     let o = obs();
                     if o.connected {
@@ -602,7 +616,7 @@ fn Pipeline() -> impl IntoView {
                                 on:click=on_obs_toggle
                                 disabled=move || obs_toggle_loading.get()
                             >
-                                {move || if obs().streaming { "Stop" } else { "Start" }}
+                                {move || if obs().is_asked_for() { "Stop" } else { "Start" }}
                             </button>
                         })
                     } else {

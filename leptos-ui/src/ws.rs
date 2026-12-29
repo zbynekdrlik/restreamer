@@ -94,6 +94,10 @@ enum WsEvent {
         #[serde(default)]
         stream_timecode: Option<String>,
         summary: String,
+        #[serde(default)]
+        app: crate::broadcast_app::BroadcastApp,
+        #[serde(default)]
+        wanted: Option<bool>,
     },
     AuditAppended {
         id: i64,
@@ -241,6 +245,8 @@ async fn load_initial_state(store: DashboardStore) {
             recording: obs.recording,
             stream_timecode: obs.stream_timecode,
             summary: String::new(),
+            app: obs.app,
+            wanted: obs.wanted,
         });
     }
 }
@@ -490,6 +496,8 @@ fn dispatch_event(store: DashboardStore, event: WsEvent) {
             recording,
             stream_timecode,
             summary,
+            app,
+            wanted,
         } => {
             store.obs_status.set(crate::store::ObsStatus {
                 connected,
@@ -497,6 +505,8 @@ fn dispatch_event(store: DashboardStore, event: WsEvent) {
                 recording,
                 stream_timecode,
                 summary,
+                app,
+                wanted,
             });
         }
     }

@@ -8,6 +8,7 @@ use leptos::prelude::*;
 use crate::api::{
     ChunkStats, EndpointConfig, EventTemplate, LogEntry, StreamingEvent, YouTubeStatusResponse,
 };
+use crate::broadcast_app::BroadcastApp;
 
 /// A timestamped error for the error list.
 #[derive(Debug, Clone)]
@@ -181,7 +182,7 @@ pub struct DeliveryEndpointState {
     pub lifecycle: EndpointLifecycle,
 }
 
-/// OBS status from WebSocket.
+/// The state of the application that sends the program, OBS or streamer.
 #[derive(Debug, Clone, Default)]
 pub struct ObsStatus {
     pub connected: bool,
@@ -189,6 +190,29 @@ pub struct ObsStatus {
     pub recording: bool,
     pub stream_timecode: Option<String>,
     pub summary: String,
+    pub app: BroadcastApp,
+    /// Whether the broadcast is asked for, where the application says it
+    /// (streamer, #488).
+    pub wanted: Option<bool>,
+}
+
+impl ObsStatus {
+    /// Whether the button ends the broadcast. In an outage it does: streamer
+    /// is asked to broadcast and only does not get through.
+    pub fn is_asked_for(&self) -> bool {
+        self.wanted.unwrap_or(self.streaming)
+    }
+
+    /// The state in one word; `rtmp` says whether a program arrives.
+    pub fn metric(&self, rtmp: bool) -> &'static str {
+        match self {
+            s if s.streaming => "Streaming",
+            s if s.connected && s.is_asked_for() => "Connecting \u{2026}",
+            s if s.connected => "Connected",
+            _ if rtmp => "RTMP Only",
+            _ => "Disconnected",
+        }
+    }
 }
 
 /// Central reactive state shared via Leptos context.
@@ -202,6 +226,9 @@ pub struct DashboardStore {
     // WebSocket-specific live data
     pub ws_connected: RwSignal<bool>,
     pub errors: RwSignal<Vec<ErrorEntry>>,
+    /// Why the last button the operator pressed did nothing; the dashboard
+    /// shows it until it is dismissed or a button is pressed again.
+    pub action_error: RwSignal<Option<String>>,
 
     // Lists (fetched via HTTP, refreshed on WS events)
     pub events_list: RwSignal<Vec<StreamingEvent>>,
@@ -274,6 +301,7 @@ impl DashboardStore {
             streaming_event: RwSignal::new(None),
             ws_connected: RwSignal::new(false),
             errors: RwSignal::new(Vec::new()),
+            action_error: RwSignal::new(None),
             events_list: RwSignal::new(Vec::new()),
             endpoints_list: RwSignal::new(Vec::new()),
             templates_list: RwSignal::new(Vec::new()),
@@ -347,6 +375,30 @@ pub fn zero_endpoint_alarm(ps: &PipelineState, d: &DeliveryState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_button_ends_what_was_asked_for() {
+        let status = |streaming, wanted| ObsStatus {
+            connected: true,
+            streaming,
+            wanted,
+            ..Default::default()
+        };
+        // OBS says only whether it streams.
+        assert!(status(true, None).is_asked_for());
+        assert!(!status(false, None).is_asked_for());
+        // streamer in an outage: asked for, and nothing gets through.
+        let outage = status(false, Some(true));
+        assert!(outage.is_asked_for());
+        assert_eq!(outage.metric(true), "Connecting \u{2026}");
+        let ended = status(false, Some(false));
+        assert!(!ended.is_asked_for());
+        assert_eq!(ended.metric(false), "Connected");
+        assert_eq!(status(true, Some(true)).metric(true), "Streaming");
+        let gone = ObsStatus::default();
+        assert_eq!(gone.metric(true), "RTMP Only");
+        assert_eq!(gone.metric(false), "Disconnected");
+    }
 
     fn ep(lifecycle: EndpointLifecycle) -> DeliveryEndpointState {
         DeliveryEndpointState {

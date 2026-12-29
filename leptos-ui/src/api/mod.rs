@@ -368,7 +368,7 @@ async fn http_patch_json<T: Serialize>(path: &str, body: &T) -> Result<(), Strin
         .await
         .map_err(|e| format!("HTTP error: {e}"))?;
     if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(refusal(&resp).await);
     }
     Ok(())
 }
@@ -849,7 +849,7 @@ pub async fn get_last_vps_destroy(event_id: i64) -> Result<Option<LastVpsDestroy
 
 // OBS API
 
-/// OBS status response from the HTTP API.
+/// Status of the application that sends the program, OBS or streamer.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct ObsStatusResponse {
     pub connected: bool,
@@ -857,6 +857,10 @@ pub struct ObsStatusResponse {
     pub recording: bool,
     #[serde(default)]
     pub stream_timecode: Option<String>,
+    #[serde(default)]
+    pub app: crate::broadcast_app::BroadcastApp,
+    #[serde(default)]
+    pub wanted: Option<bool>,
 }
 
 /// Fetch OBS status. Returns None if OBS integration is disabled (503).
@@ -864,14 +868,28 @@ pub async fn get_obs_status() -> Option<ObsStatusResponse> {
     http_get::<ObsStatusResponse>("/obs/status").await.ok()
 }
 
-/// Tell OBS to start streaming.
-pub async fn obs_start_stream() -> Result<(), String> {
-    http_post("/obs/start-stream").await
+/// Tell the application to begin or end the broadcast (#488). The name says
+/// that a person pressed it here: streamer lets a tool do less. The error is
+/// what the server says, for the operator.
+pub async fn broadcast(on: bool) -> Result<(), String> {
+    let path = if on { "start-stream" } else { "stop-stream" };
+    let resp = gloo_net::http::Request::post(&format!("{}/obs/{path}", api_base()))
+        .header("x-client", "restreamer-page")
+        .send()
+        .await
+        .map_err(|e| format!("HTTP error: {e}"))?;
+    if resp.ok() {
+        return Ok(());
+    }
+    Err(refusal(&resp).await)
 }
 
-/// Tell OBS to stop streaming.
-pub async fn obs_stop_stream() -> Result<(), String> {
-    http_post("/obs/stop-stream").await
+/// What the server says about a refusal, or its bare status.
+async fn refusal(resp: &gloo_net::http::Response) -> String {
+    match resp.text().await {
+        Ok(text) if !text.is_empty() => text,
+        _ => format!("HTTP {}", resp.status()),
+    }
 }
 
 // --- Config API ---

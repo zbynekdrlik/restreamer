@@ -299,7 +299,7 @@ pub fn EndpointTree() -> impl IntoView {
                                             }
                                             // #408: OBS stopped on purpose.
                                             "ended" => {
-                                                ("endpoint-mode-ended", "UKONČENÉ (OBS zastavené)")
+                                                ("endpoint-mode-ended", store.obs_status.get().app.ended())
                                             }
                                             _ => return None,
                                         };

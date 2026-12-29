@@ -4,6 +4,7 @@
 
 mod api;
 mod app;
+mod broadcast_app;
 mod components;
 mod outage;
 mod store;
