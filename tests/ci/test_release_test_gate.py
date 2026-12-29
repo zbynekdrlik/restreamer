@@ -251,8 +251,8 @@ def measure_cases(tmp: Path) -> None:
 
     p, _, _ = measure(tmp, "late-title", run_states=[dict(RUNNING, display_title="release-test"), DONE_OK])
     check("measure: the title counts at the end of the run", p.returncode == 0, p.stdout + p.stderr)
-    p, _, _ = measure(tmp, "api-blip", run_states=["api-error", RUNNING, "api-error", DONE_OK])
-    check("measure: API blips are tolerated", p.returncode == 0, p.stdout + p.stderr)
+    p, _, _ = measure(tmp, "api-blip", run_states=[*["api-error"] * 19, RUNNING, *["api-error"] * 19, DONE_OK])
+    check("measure: ten minutes without GitHub are tolerated", p.returncode == 0, p.stdout + p.stderr)
     p, _, _ = measure(tmp, "download-blip", download_failures=2)
     check("measure: a blip of the download is retried", p.returncode == 0, p.stdout + p.stderr)
 

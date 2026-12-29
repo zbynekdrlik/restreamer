@@ -16,6 +16,8 @@ from pathlib import Path
 
 import yaml
 
+from release_test_gate import RELEASE_CHECKS
+
 ROOT = Path(__file__).resolve().parents[2]
 CI = ".github/workflows/ci.yml"
 RELEASE = ".github/workflows/release.yml"
@@ -23,8 +25,46 @@ GATE = "release-test-gate"
 EVIDENCE = "release-test-red-evidence"
 SCRIPT = "release_test_gate.py"
 E2E_JOBS = ("e2e-streaming-test", "e2e-obs-youtube-test", "e2e-fb-push-stream-lan")
-SECRET = "secrets.START_DCONTROLLER_TOKEN"
+TOKEN_NAME = "START_DCONTROLLER_TOKEN"
 ENVIRONMENT = "start-runs"
+# Whole, not by their parts: an `if:`, a `shell:`, a pipe or a `;` more, and the step stays
+# green without a pass.
+STEPS = {
+    "start": {
+        "name": "Start the release test",
+        "id": "start",
+        "env": {"GH_TOKEN": "${{ secrets.%s }}" % TOKEN_NAME},
+        "run": """VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+echo "CALLER=restreamer@${VERSION}" >> "$GITHUB_ENV"
+python3 scripts/ci/release_test_gate.py start --caller "restreamer@${VERSION}"
+""",
+    },
+    "measure": {
+        "name": "Measure this version on YouTube",
+        "id": "measure",
+        # The token of the start is dead before the test has ended.
+        "env": {"GH_TOKEN": "${{ github.token }}"},
+        "run": """python3 scripts/ci/release_test_gate.py measure \\
+  --run-id "${{ steps.start.outputs.run_id }}" \\
+  --caller "$CALLER" \\
+  --out "$RUNNER_TEMP/measurement"
+""",
+    },
+}
+RELEASE_STEP = {
+    "name": "Require the green gates on this commit",
+    "env": {"GH_TOKEN": "${{ github.token }}"},
+    "run": 'python3 scripts/ci/release_test_gate.py release-check --repo "$GITHUB_REPOSITORY" --sha "$(git rev-parse HEAD)"',
+}
+MAIN_PUSH = "github.ref == 'refs/heads/main' && github.event_name == 'push'"
+GATE_IF = f"always() && {MAIN_PUSH} && " + " && ".join(f"needs.{j}.result == 'success'" for j in E2E_JOBS)
+RELEASE_IF = f"always() && {MAIN_PUSH} && needs.e2e-gate.result == 'success'"
+E2E_GATE_TEST = f"""
+  if [[ "${{{{ github.ref }}}}" == "refs/heads/main" && "${{{{ github.event_name }}}}" == "push" && "${{{{ needs.{GATE}.result }}}}" != "success" ]]; then
+    echo "FAIL: the release test with YouTube did not succeed (result: ${{{{ needs.{GATE}.result }}}})"
+    exit 1
+  fi
+"""
 
 
 def text_of(job: dict) -> str:
@@ -36,17 +76,13 @@ def check_gate(jobs: dict) -> list[str]:
     gate = jobs.get(GATE)
     if not gate:
         return [f"{GATE} job is missing"]
-    cond = str(gate.get("if", ""))
-    if "github.ref == 'refs/heads/main'" not in cond or "github.event_name == 'push'" not in cond:
-        errs.append(f"{GATE} must run on the main push only")
-    if not cond.startswith("always() &&"):
-        errs.append(f"{GATE} needs always(), or a skipped dependency skips it silently")
+    # always(): or a skipped dependency skips it silently. All three jobs done and green: a
+    # test that starts earlier collides with them on the rig lease.
+    if gate.get("if") != GATE_IF:
+        errs.append(f"{GATE} must run on every main push after the three E2E jobs passed, and only then")
     for job in E2E_JOBS:
-        # Dispatching before a stream-lan job ended would collide on the rig lease.
         if job not in gate.get("needs", []):
             errs.append(f"{GATE} must need {job}")
-        if f"needs.{job}.result == 'success'" not in cond:
-            errs.append(f"{GATE} must require {job} to succeed")
     # Deploys share this group: none may swap the build under the test.
     if gate.get("concurrency", {}).get("group") != jobs["deploy-stream-lan"]["concurrency"]["group"]:
         errs.append(f"{GATE} must share the deploy's concurrency group")
@@ -62,23 +98,11 @@ def check_gate(jobs: dict) -> list[str]:
         errs.append(f"{GATE} must run in the environment {ENVIRONMENT}")
     if gate.get("permissions") != {"contents": "read", "actions": "read"}:
         errs.append(f"{GATE} must be able to read runs and their artifacts, and nothing more")
-    start = next((s for s in gate["steps"] if s.get("id") == "start"), None)
-    measure = next((s for s in gate["steps"] if s.get("id") == "measure"), None)
-    if not start or f"{SCRIPT} start" not in str(start.get("run")):
-        errs.append(f"{GATE} must run the start step")
-    elif SECRET not in str(start.get("env", {}).get("GH_TOKEN")):
-        errs.append(f"{GATE} must start the test with {SECRET}")
-    if not measure or f"{SCRIPT} measure" not in str(measure.get("run")):
-        errs.append(f"{GATE} must run the measure step")
-    elif "github.token" not in str(measure.get("env", {}).get("GH_TOKEN")):
-        # The token of the start is dead before the test has ended.
-        errs.append(f"{GATE} must measure with github.token")
-    elif "steps.start.outputs.run_id" not in str(measure.get("run")):
-        errs.append(f"{GATE} must measure the run it started")
+    for name, want in STEPS.items():
+        if [s for s in gate["steps"] if s.get("id") == name] != [want]:
+            errs.append(f"{GATE} must run the {name} step as it is pinned here")
     if "steps.measure.outputs.verdict" not in str(gate.get("outputs", {}).get("verdict")):
         errs.append(f"{GATE} must expose the verdict")
-    if any("||" in str(s.get("run")) for s in (start, measure) if s):
-        errs.append(f"{GATE} must not swallow a failure")
     for step in gate["steps"]:
         if "red run" in str(step.get("name")):
             if "steps.measure.outputs.verdict == 'red'" not in str(step.get("if")) or not str(
@@ -93,12 +117,15 @@ def check_release_path(jobs: dict, release: dict) -> list[str]:
     e2e = jobs["e2e-gate"]
     if GATE not in e2e.get("needs", []):
         errs.append(f"e2e-gate must need {GATE}")
-    if f'needs.{GATE}.result }}}}" != "success"' not in text_of(e2e):
+    if E2E_GATE_TEST not in text_of(e2e):
         errs.append(f"e2e-gate must fail unless {GATE} succeeded")
-    if "e2e-gate" not in jobs["auto-release"].get("needs", []):
-        errs.append("auto-release must need e2e-gate")
+    if "e2e-gate" not in jobs["auto-release"].get("needs", []) or jobs["auto-release"].get("if") != RELEASE_IF:
+        errs.append("auto-release must need a green e2e-gate")
+    # release-check looks for the two by their names.
+    if (e2e.get("name"), jobs.get(GATE, {}).get("name")) != RELEASE_CHECKS:
+        errs.append(f"e2e-gate and {GATE} must be named as in RELEASE_CHECKS")
     validate = release["jobs"]["validate"]
-    if f"{SCRIPT} release-check" not in text_of(validate):
+    if RELEASE_STEP not in validate["steps"]:
         errs.append("release.yml validate must run release-check")
     if validate.get("permissions", {}).get("checks") != "read":
         errs.append("release.yml validate needs checks: read")
@@ -111,9 +138,9 @@ def check_release_path(jobs: dict, release: dict) -> list[str]:
 
 def check_support(jobs: dict) -> list[str]:
     errs = []
-    # A job of dev or of a pull request cannot enter the environment: it would hang there.
+    # A job of dev or of a pull request cannot enter the environment: it would fail there.
     for name, job in jobs.items():
-        if name != GATE and (job.get("environment") or SECRET in str(job)):
+        if name != GATE and (job.get("environment") or TOKEN_NAME in str(job)):
             errs.append(f"{name} must not use the environment or its token")
     if f"test_{SCRIPT}" not in text_of(jobs["obs-scripts-test"]):
         errs.append(f"obs-scripts-test must run test_{SCRIPT}")
@@ -132,30 +159,44 @@ def verify(root: Path) -> list[str]:
     return check_gate(jobs) + check_release_path(jobs, release) + check_support(jobs)
 
 
-GATE_IF = "    if: always() && github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.e2e-streaming-test"
-START_ENV = "        id: start\n        env:\n          GH_TOKEN: ${{ secrets.START_DCONTROLLER_TOKEN }}"
-MEASURE_ENV = "        id: measure\n        env:\n          GH_TOKEN: ${{ github.token }}"
-OUT = '--out "$RUNNER_TEMP/measurement"'
+IF = "    if: always() && github.ref == 'refs/heads/main' && github.event_name == 'push' && needs."
+START_ENV = "        id: start\n        env:\n          GH_TOKEN: ${{ secrets.%s }}" % TOKEN_NAME
+MEASURE = "        id: measure\n"
+MEASURE_ENV = f"{MEASURE}        env:\n          GH_TOKEN: ${{{{ github.token }}}}"
+OUT = '--out "$RUNNER_TEMP/measurement"\n'
+START_CALL = 'start --caller "restreamer@${VERSION}"'
 GROUP = "the test measures, and this main version would then be tagged unmeasured.\n    concurrency:\n      group: "
 RED_IF = f"needs.{GATE}.outputs.verdict == 'red'"
+E2E_RESULT = f'&& "${{{{ needs.{GATE}.result }}}}" != "success"'
+RELEASE_CALL = '--sha "$(git rev-parse HEAD)"\n'
 
 MUTATIONS = [
     (CI, f"  {GATE}:\n    name:", "  gate-renamed:\n    name:", "job is missing"),
     (CI, "needs: [e2e-streaming-test, e2e-obs-youtube-test, e2e-fb-push-stream-lan]\n    if: always() && github.ref",
      "needs: [e2e-streaming-test, e2e-obs-youtube-test]\n    if: always() && github.ref", "must need e2e-fb-push"),
-    (CI, "github.event_name == 'push' && needs.e2e-streaming-test.result == 'success'",
-     "needs.e2e-streaming-test.result == 'success'", "main push only"),
+    (CI, f"{IF}e2e-streaming", f"{IF}e2e-streaming".replace("github.event_name == 'push' && ", ""), "on every main push"),
+    (CI, f"{IF}e2e-streaming", f"{IF}e2e-streaming".replace("always() && ", ""), "on every main push"),
     (CI, "needs.e2e-fb-push-stream-lan.result == 'success'\n    runs-on: ubuntu-latest\n    # Up to",
-     "needs.e2e-fb-push-stream-lan.result != 'failure'\n    runs-on: ubuntu-latest\n    # Up to", "to succeed"),
-    (CI, GATE_IF, GATE_IF.replace("always() && ", ""), "always()"),
+     "needs.e2e-fb-push-stream-lan.result != 'failure'\n    runs-on: ubuntu-latest\n    # Up to", "on every main push"),
     (CI, "    timeout-minutes: 235", "    timeout-minutes: 120", "timeout"),
-    (CI, "        id: measure\n", "        id: measure\n        continue-on-error: true\n", "continue-on-error"),
-    (CI, OUT, f"{OUT} || true", "swallow"),
-    (CI, 'start --caller "restreamer@${VERSION}"', 'start --caller "restreamer@${VERSION}" || echo', "swallow"),
+    (CI, MEASURE, f"{MEASURE}        continue-on-error: true\n", "continue-on-error"),
+    (CI, MEASURE, f"{MEASURE}        if: false\n", "the measure step"),
+    (CI, MEASURE, f"{MEASURE}        shell: sh\n", "the measure step"),
+    (CI, OUT, OUT.replace("\n", " | tee log\n"), "the measure step"),
+    (CI, OUT, OUT.replace("\n", " || true\n"), "the measure step"),
+    (CI, OUT, OUT.replace("\n", "; echo done\n"), "the measure step"),
+    (CI, MEASURE_ENV, MEASURE_ENV.replace("github.token", f"secrets.{TOKEN_NAME}"), "the measure step"),
+    (CI, '--run-id "${{ steps.start.outputs.run_id }}"', "--run-id 1", "the measure step"),
+    (CI, START_CALL, f"{START_CALL} || echo", "the start step"),
+    (CI, START_ENV, START_ENV.replace(f"secrets.{TOKEN_NAME}", "github.token"), "the start step"),
     (CI, f"{GATE}]\n    runs-on: ubuntu-latest\n    steps:\n      - name: Verify all checks",
      "e2e-fb-push-stream-lan]\n    runs-on: ubuntu-latest\n    steps:\n      - name: Verify all checks", "e2e-gate must need"),
-    (CI, f'"${{{{ needs.{GATE}.result }}}}" != "success"', f'"${{{{ needs.{GATE}.result }}}}" == "failure"', "fail unless"),
+    (CI, E2E_RESULT, E2E_RESULT.replace('!= "success"', '== "failure"'), "fail unless"),
+    (CI, f'"refs/heads/main" && "${{{{ github.event_name }}}}" == "push" {E2E_RESULT}',
+     f'"refs/heads/master" && "${{{{ github.event_name }}}}" == "push" {E2E_RESULT}', "fail unless"),
     (CI, "    needs: [e2e-gate]\n", "    needs: [rust-ci-gate]\n", "auto-release must need"),
+    (CI, f"{IF}e2e-gate.result == 'success'\n", f"{IF[:-10]}\n", "auto-release must need"),
+    (CI, f"  {GATE}:\n    name: Release test", f"  {GATE}:\n    name: The release test", "RELEASE_CHECKS"),
     (CI, f"run: python tests/ci/test_{SCRIPT}", "run: echo", f"must run test_{SCRIPT}"),
     (CI, f"if: always() && {RED_IF}", f"if: {RED_IF}", "always()"),
     (CI, f"{GROUP}stream-lan-box", f"{GROUP}other", "concurrency group"),
@@ -164,17 +205,15 @@ MUTATIONS = [
     (CI, "    environment: start-runs\n", "", "must run in the environment"),
     (CI, "    name: Lint (fmt + clippy)\n", "    name: Lint (fmt + clippy)\n    environment: start-runs\n", "lint must not use the environment"),
     (CI, "    permissions:\n      contents: read\n      actions: read\n    outputs:\n      verdict", "    outputs:\n      verdict", "read runs"),
-    (CI, f"{SCRIPT} start --caller", f"{SCRIPT} --help", "must run the start step"),
-    (CI, START_ENV, START_ENV.replace("secrets.START_DCONTROLLER_TOKEN", "github.token"), "must start the test with"),
-    (CI, f"python3 scripts/ci/{SCRIPT} measure \\\n", f"python3 scripts/ci/{SCRIPT} release-check \\\n", "must run the measure step"),
-    (CI, MEASURE_ENV, MEASURE_ENV.replace("github.token", "secrets.START_DCONTROLLER_TOKEN"), "must measure with github.token"),
-    (CI, '--run-id "${{ steps.start.outputs.run_id }}"', "--run-id 1", "the run it started"),
     (CI, "verdict: ${{ steps.measure.outputs.verdict }}", "verdict: pass", "expose the verdict"),
     (CI, "- name: Copy the chunks of the red run\n        if: failure() && steps.measure.outputs.verdict == 'red'",
      "- name: Copy the chunks of the red run\n        if: failure()", "evidence step"),
     (CI, f"if: always() && {RED_IF}", f"if: always() && needs.{GATE}.result == 'failure'", "must run on a red verdict"),
     (RELEASE, "    name: Build delivery binary (Linux)\n    needs: validate\n", "    name: Build delivery binary (Linux)\n", "must need validate"),
     (RELEASE, "release-check --repo", "--help #", "release-check"),
+    (RELEASE, RELEASE_CALL, RELEASE_CALL.replace("\n", " || true\n"), "release-check"),
+    (RELEASE, "      - name: Require the green gates on this commit\n",
+     "      - name: Require the green gates on this commit\n        if: github.event_name == 'push'\n", "release-check"),
     (RELEASE, "      checks: read\n", "", "checks: read"),
 ]
 

@@ -42,6 +42,9 @@ WAIT_MIN = 120
 # Anything else (cancelled, timed_out) means the test did not finish.
 MEASURED_CONCLUSIONS = ("success", "failure")
 MAX_API_FAILURES = 5
+# In a row, while the test runs: about 10 min of a GitHub that does not answer. Given up, the
+# test goes on without us, and a rerun starts a second one.
+MAX_POLL_FAILURES = 20
 RELEASE_CHECKS = ("E2E Gate", "Release test with YouTube")
 
 
@@ -126,7 +129,7 @@ def wait_for_run(run_id: int, caller: str, deadline_min: float) -> tuple[str | N
         if p.returncode != 0:
             failures += 1
             print(f"GitHub API failed ({failures} in a row): {p.stderr.strip()[-300:]}")
-            if failures >= MAX_API_FAILURES:
+            if failures >= MAX_POLL_FAILURES:
                 return None, f"{failures} GitHub API calls in a row failed"
         else:
             failures = 0
