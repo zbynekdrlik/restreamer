@@ -370,9 +370,35 @@ async fn an_outage_without_the_clip_is_silent_and_recovers() {
     let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
 }
 
-/// The source ends while its outage lasts: the internet was away when the
-/// operator stopped, or streamer had lost its connection to us (#488).
-async fn an_end_during_an_outage(clip: bool) {
+/// One endpoint in an outage that began after chunk 3 (#488).
+struct Outage {
+    ring: Arc<AuditRing>,
+    stats: Stats,
+    bs: Arc<BufferState>,
+    available: Arc<AtomicI64>,
+    stop: watch::Sender<bool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Outage {
+    async fn mode(&self) -> String {
+        self.stats.lock().await.delivery_mode.clone()
+    }
+
+    async fn end(self) {
+        let _ = self.stop.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.handle).await;
+    }
+}
+
+async fn pass(secs: usize) {
+    for _ in 0..secs * 10 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn outage(clip: bool) -> Outage {
     tokio::time::pause();
     let ring = AuditRing::new(2000);
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
@@ -401,30 +427,68 @@ async fn an_end_during_an_outage(clip: bool) {
         actions(&ring)
     );
 
-    // Its last two chunks are not here yet: the outage goes on.
-    assert!(bs.source_end.announce(5));
-    for _ in 0..300 {
-        tokio::time::advance(Duration::from_millis(100)).await;
-        tokio::task::yield_now().await;
+    Outage {
+        ring,
+        stats,
+        bs,
+        available,
+        stop: stop_tx,
+        handle,
     }
+}
+
+/// The source ends while its outage lasts: the internet was away when the
+/// operator stopped, or streamer had lost its connection to us.
+async fn an_end_during_an_outage(clip: bool) {
+    let o = outage(clip).await;
     let shown = if clip { "rescue" } else { "silent" };
-    assert_eq!(stats.lock().await.delivery_mode, shown);
+
+    // Its last two chunks are not here yet: the outage goes on.
+    assert!(o.bs.source_end.announce(5));
+    pass(90).await;
+    assert_eq!(o.mode().await, shown);
 
     // Too few to count as a source that is back, but there will be no more.
-    available.store(5, Ordering::Relaxed);
+    o.available.store(5, Ordering::Relaxed);
     assert!(
-        until(|| actions(&ring).contains(&Action::EndpointSourceEnded)).await,
+        until(|| o.stats.try_lock().unwrap().delivery_mode != shown).await,
         "the clip goes on after the end: {:?}",
-        actions(&ring)
+        actions(&o.ring)
     );
-    assert_eq!(stats.lock().await.delivery_mode, "ended");
+    // It plays out what it has. Its outage is over already now: when the
+    // source comes back in these seconds, no other row would say so, and the
+    // alert of its next outage would count as a repeat.
+    assert_eq!(o.mode().await, "normal");
+    assert!(actions(&o.ring).contains(&Action::EndpointSourceEnded));
+
+    assert!(until(|| o.stats.try_lock().unwrap().delivery_mode == "ended").await);
     assert!(
-        !actions(&ring).contains(&Action::RescueRecovered),
+        !actions(&o.ring).contains(&Action::RescueRecovered),
         "nothing came back, so nobody is told so"
     );
+    o.end().await;
+}
 
-    let _ = stop_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+/// OBS fell, the operator began anew, saw a mistake, stopped and begins
+/// again: the clip goes on through it, or the output would come back without
+/// its buffer.
+#[tokio::test]
+async fn a_false_start_during_an_outage_keeps_the_clip() {
+    let o = outage(true).await;
+    o.available.store(8, Ordering::Relaxed);
+    pass(10).await;
+    assert!(o.bs.source_end.announce(8));
+    pass(45).await;
+    assert_eq!(o.mode().await, "rescue");
+
+    o.available.store(200, Ordering::Relaxed);
+    assert!(
+        until(|| actions(&o.ring).contains(&Action::RescueRecovered)).await,
+        "the source is back: {:?}",
+        actions(&o.ring)
+    );
+    assert!(!actions(&o.ring).contains(&Action::EndpointSourceEnded));
+    o.end().await;
 }
 
 #[tokio::test]
