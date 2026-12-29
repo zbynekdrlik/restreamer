@@ -15,6 +15,7 @@ mod fault;
 mod flv;
 mod pusher;
 mod session;
+mod session_options;
 mod skew;
 mod state;
 pub mod tls;
@@ -31,7 +32,11 @@ pub use error::{
 };
 pub use fault::{FaultHook, FaultRegistration, SeverError};
 pub use pusher::RtmpPusher;
-pub use session::{DrainOutcome, FINISH_MAX_WAIT, FinishReport};
+// `Session` and `SessionOptions` are also used outside of this repository:
+// streamer (zbynekdrlik/streamer) takes this crate as a git dependency by
+// the release tag (#489).
+pub use session::{DrainOutcome, FINISH_MAX_WAIT, FinishReport, Session};
+pub use session_options::SessionOptions;
 pub use skew::{MAX_AV_SKEW_MS, SKEW_DEBOUNCE_CHUNKS, SkewEvent, SkewTracker};
 pub use state::{PusherConfig, PusherState, Track};
 pub use wire_span::WireSpan;

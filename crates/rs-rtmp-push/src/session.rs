@@ -19,7 +19,6 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use bytesio::bytes_writer::AsyncBytesWriter;
 use bytesio::bytesio::{TNetIO, TcpIO};
@@ -40,13 +39,7 @@ use tokio::sync::Mutex;
 use xflv::amf0::define::Amf0ValueType;
 
 use crate::url::{Scheme, build_connect_props, parse_rtmp_url};
-use crate::{PushError, map_read_err};
-
-// -------------------------------------------------------------------------
-// Connection timeout for the full handshake+connect+publish sequence.
-// Independent of the TCP connect timeout passed in by the caller.
-// -------------------------------------------------------------------------
-const NEGOTIATE_TIMEOUT_SECS: u64 = 30;
+use crate::{PushError, SessionOptions, map_read_err};
 
 #[path = "session_finish.rs"]
 mod finish;
@@ -95,18 +88,29 @@ pub struct Session {
 }
 
 impl Session {
-    /// Dial `url`, run the full RTMP handshake + connect + publish sequence,
-    /// and return a live `Session` ready to accept media tags.
+    /// Dial `url` (`rtmp://` or `rtmps://host[:port]/app/stream`), run the
+    /// full RTMP handshake + connect + publish sequence, and return a live
+    /// `Session` ready to accept media tags.
     ///
-    /// `url` must be `rtmp://host[:port]/app/stream`.
-    /// `timeout_ms` is applied to the TCP connect step only; the full
-    /// negotiate sequence has its own 30-second deadline. `peer` gets the
-    /// resolved address as soon as it is known, so a failed dial names it too
-    /// (#449). `fault` (#469, the CI event only) gets this session's socket,
-    /// so a fault-injection request can sever it.
-    pub async fn connect(
+    /// Both steps are bounded by `options`. Dropping the future closes the
+    /// connection. The `send_*_tag` calls afterwards have no bound of their
+    /// own: they wait while the server does not read.
+    ///
+    /// `Ok` is not yet proof that the server takes the stream: xiu (so
+    /// restreamer's own intake) says `Publish.Start` first and closes the
+    /// connection right after when the name is still taken. The next sends
+    /// then fail with `RemoteClosed`.
+    pub async fn connect(url: &str, options: &SessionOptions) -> Result<Self, PushError> {
+        Self::connect_traced(url, options, &mut None, None).await
+    }
+
+    /// `connect` for the pusher. `peer` gets the resolved address as soon as
+    /// it is known, so a failed dial names it too (#449). `fault` (#469, the
+    /// CI event only) gets this session's socket, so a fault-injection
+    /// request can sever it.
+    pub(crate) async fn connect_traced(
         url: &str,
-        timeout_ms: u64,
+        options: &SessionOptions,
         peer: &mut Option<std::net::SocketAddr>,
         fault: Option<&crate::fault::FaultHook>,
     ) -> Result<Self, PushError> {
@@ -119,17 +123,14 @@ impl Session {
         // connect (TCP_NODELAY can be set after connect on TcpStream, but
         // SO_SNDBUF is only exposed on TcpSocket).
         let addr = format!("{host}:{port}");
-        let socket_addr = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            tokio::net::lookup_host(&addr),
-        )
-        .await
-        .map_err(|_| PushError::Timeout)?
-        .map_err(PushError::HandshakeFailed)?
-        .next()
-        .ok_or_else(|| {
-            PushError::HandshakeFailed(io::Error::other(format!("no addresses for {addr}")))
-        })?;
+        let socket_addr = tokio::time::timeout(options.tcp_timeout, tokio::net::lookup_host(&addr))
+            .await
+            .map_err(|_| PushError::Timeout)?
+            .map_err(PushError::HandshakeFailed)?
+            .next()
+            .ok_or_else(|| {
+                PushError::HandshakeFailed(io::Error::other(format!("no addresses for {addr}")))
+            })?;
 
         *peer = Some(socket_addr);
 
@@ -156,13 +157,10 @@ impl Session {
             tracing::warn!(error = %e, "failed to set TCP send buffer size on push socket");
         }
 
-        let tcp_stream = tokio::time::timeout(
-            Duration::from_millis(timeout_ms),
-            socket.connect(socket_addr),
-        )
-        .await
-        .map_err(|_| PushError::Timeout)?
-        .map_err(PushError::HandshakeFailed)?;
+        let tcp_stream = tokio::time::timeout(options.tcp_timeout, socket.connect(socket_addr))
+            .await
+            .map_err(|_| PushError::Timeout)?
+            .map_err(PushError::HandshakeFailed)?;
 
         // Disable Nagle's algorithm (TCP_NODELAY=true). RTMP packetizes a
         // single FLV tag into many small chunks (default 4 KB each) and
@@ -186,22 +184,24 @@ impl Session {
                 None
             }
         };
-        // Wrap the connected stream in either TcpIO (rtmp://) or TlsIO (rtmps://).
-        // The negotiate / read-loop machinery below operates on Box<dyn TNetIO>
-        // and is therefore transparent to wire encryption.
-        let net_io: Box<dyn TNetIO + Send + Sync> = match scheme {
-            Scheme::Rtmp => Box::new(TcpIO::new(tcp_stream)),
-            Scheme::Rtmps => Box::new(crate::tls::connect_tls(tcp_stream, &host).await?),
-        };
-        let io = Arc::new(Mutex::new(net_io));
-
-        // --- 3-5. Negotiate (handshake + connect + publish) ------------------
-        let (msg_stream_id, unpacketizer) = tokio::time::timeout(
-            Duration::from_secs(NEGOTIATE_TIMEOUT_SECS),
-            negotiate(Arc::clone(&io), scheme, &host, port, &app, &stream_name),
-        )
-        .await
-        .map_err(|_| PushError::Timeout)??;
+        // --- 3-5. Negotiate (TLS + handshake + connect + publish) ------------
+        let (io, msg_stream_id, unpacketizer) =
+            tokio::time::timeout(options.negotiate_timeout, async {
+                // Wrap the connected stream in either TcpIO (rtmp://) or TlsIO
+                // (rtmps://). The negotiate / read-loop machinery below operates
+                // on Box<dyn TNetIO> and is therefore transparent to wire
+                // encryption.
+                let net_io: Box<dyn TNetIO + Send + Sync> = match scheme {
+                    Scheme::Rtmp => Box::new(TcpIO::new(tcp_stream)),
+                    Scheme::Rtmps => Box::new(crate::tls::connect_tls(tcp_stream, &host).await?),
+                };
+                let io = Arc::new(Mutex::new(net_io));
+                let (msg_stream_id, unpacketizer) =
+                    negotiate(Arc::clone(&io), scheme, &host, port, &app, &stream_name).await?;
+                Ok::<_, PushError>((io, msg_stream_id, unpacketizer))
+            })
+            .await
+            .map_err(|_| PushError::Timeout)??;
 
         // --- 6. Build packetizer + spawn background read-loop ----------------
         let packetizer = ChunkPacketizer::new(Arc::clone(&io));
@@ -234,10 +234,13 @@ impl Session {
         // chunker only stores audio + video FLV tags, so any onMetaData from
         // OBS is lost upstream — synthesize sensible defaults here before the
         // first audio/video tag goes out.
-        session
-            .send_default_onmetadata()
-            .await
-            .map_err(|e| PushError::IoError(io::Error::other(format!("onMetaData: {e}"))))?;
+        // A caller with a true one of its own switches this off (#489).
+        if options.announce_metadata {
+            session
+                .send_default_onmetadata()
+                .await
+                .map_err(|e| PushError::IoError(io::Error::other(format!("onMetaData: {e}"))))?;
+        }
 
         Ok(session)
     }

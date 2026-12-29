@@ -615,9 +615,13 @@ impl RtmpPusher {
         if self.session.is_none() {
             let is_reconnect = self.state.last_output_ts_ms > 0;
             self.peer_addr = None;
-            let connect_result = Session::connect(
+            let options = crate::SessionOptions {
+                tcp_timeout: Duration::from_millis(self.config.timeout_ms),
+                ..Default::default()
+            };
+            let connect_result = Session::connect_traced(
                 &self.url,
-                self.config.timeout_ms,
+                &options,
                 &mut self.peer_addr,
                 self.fault.as_ref(),
             )
