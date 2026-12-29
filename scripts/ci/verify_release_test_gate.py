@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#357: pin the wiring of the camera-box release gate.
+"""#357, #486: pin the wiring of the release test gate.
 
 A job's `if:` and `needs:` cannot be unit-tested outside a real run, and the gate job runs
 only on the main push. So the structure is parsed here: nothing can release without the
@@ -19,11 +19,12 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 CI = ".github/workflows/ci.yml"
 RELEASE = ".github/workflows/release.yml"
-GATE = "camera-box-release-gate"
-EVIDENCE = "camera-box-red-evidence"
-TOKEN_JOB = "camera-box" + "-token-check"
+GATE = "release-test-gate"
+EVIDENCE = "release-test-red-evidence"
+SCRIPT = "release_test_gate.py"
 E2E_JOBS = ("e2e-streaming-test", "e2e-obs-youtube-test", "e2e-fb-push-stream-lan")
-SECRET = "secrets.CAMERA_BOX_ACTIONS_TOKEN"
+SECRET = "secrets.START_DCONTROLLER_TOKEN"
+ENVIRONMENT = "start-runs"
 
 
 def text_of(job: dict) -> str:
@@ -46,7 +47,7 @@ def check_gate(jobs: dict) -> list[str]:
             errs.append(f"{GATE} must need {job}")
         if f"needs.{job}.result == 'success'" not in cond:
             errs.append(f"{GATE} must require {job} to succeed")
-    # Deploys share this group: none may swap the build while camera-box measures it.
+    # Deploys share this group: none may swap the build under the test.
     if gate.get("concurrency", {}).get("group") != jobs["deploy-stream-lan"]["concurrency"]["group"]:
         errs.append(f"{GATE} must share the deploy's concurrency group")
     if gate.get("runs-on") != "ubuntu-latest":
@@ -56,14 +57,27 @@ def check_gate(jobs: dict) -> list[str]:
     # The script's 225 min deadline has to end before the job does.
     if int(gate.get("timeout-minutes", 0)) < 226:
         errs.append(f"{GATE} timeout must exceed the script's deadline")
+    # Only this environment holds the token, and it lets only main in.
+    if gate.get("environment") != ENVIRONMENT:
+        errs.append(f"{GATE} must run in the environment {ENVIRONMENT}")
+    if gate.get("permissions") != {"contents": "read", "actions": "read"}:
+        errs.append(f"{GATE} must be able to read runs and their artifacts, and nothing more")
+    start = next((s for s in gate["steps"] if s.get("id") == "start"), None)
     measure = next((s for s in gate["steps"] if s.get("id") == "measure"), None)
-    if not measure or "camera_box_gate.py measure" not in str(measure.get("run")):
+    if not start or f"{SCRIPT} start" not in str(start.get("run")):
+        errs.append(f"{GATE} must run the start step")
+    elif SECRET not in str(start.get("env", {}).get("GH_TOKEN")):
+        errs.append(f"{GATE} must start the test with {SECRET}")
+    if not measure or f"{SCRIPT} measure" not in str(measure.get("run")):
         errs.append(f"{GATE} must run the measure step")
-    elif SECRET not in str(measure.get("env", {}).get("GH_TOKEN")):
-        errs.append(f"{GATE} must dispatch with {SECRET}")
+    elif "github.token" not in str(measure.get("env", {}).get("GH_TOKEN")):
+        # The token of the start is dead before the test has ended.
+        errs.append(f"{GATE} must measure with github.token")
+    elif "steps.start.outputs.run_id" not in str(measure.get("run")):
+        errs.append(f"{GATE} must measure the run it started")
     if "steps.measure.outputs.verdict" not in str(gate.get("outputs", {}).get("verdict")):
         errs.append(f"{GATE} must expose the verdict")
-    if measure and "||" in str(measure.get("run")):
+    if any("||" in str(s.get("run")) for s in (start, measure) if s):
         errs.append(f"{GATE} must not swallow a failure")
     for step in gate["steps"]:
         if "red run" in str(step.get("name")):
@@ -84,7 +98,7 @@ def check_release_path(jobs: dict, release: dict) -> list[str]:
     if "e2e-gate" not in jobs["auto-release"].get("needs", []):
         errs.append("auto-release must need e2e-gate")
     validate = release["jobs"]["validate"]
-    if "camera_box_gate.py release-check" not in text_of(validate):
+    if f"{SCRIPT} release-check" not in text_of(validate):
         errs.append("release.yml validate must run release-check")
     if validate.get("permissions", {}).get("checks") != "read":
         errs.append("release.yml validate needs checks: read")
@@ -97,15 +111,12 @@ def check_release_path(jobs: dict, release: dict) -> list[str]:
 
 def check_support(jobs: dict) -> list[str]:
     errs = []
-    token = jobs.get(TOKEN_JOB)
-    if not token or "camera_box_gate.py token-check" not in text_of(token):
-        errs.append(f"{TOKEN_JOB} must run token-check")
-    if TOKEN_JOB not in jobs["rust-ci-gate"].get("needs", []):
-        errs.append(f"rust-ci-gate must need {TOKEN_JOB}")
-    if f"{TOKEN_JOB}:${{{{ needs.{TOKEN_JOB}.result }}}}" not in text_of(jobs["rust-ci-gate"]):
-        errs.append(f"rust-ci-gate must require {TOKEN_JOB} to succeed")
-    if "test_camera_box_gate.py" not in text_of(jobs["obs-scripts-test"]):
-        errs.append("obs-scripts-test must run test_camera_box_gate.py")
+    # A job of dev or of a pull request cannot enter the environment: it would hang there.
+    for name, job in jobs.items():
+        if name != GATE and (job.get("environment") or SECRET in str(job)):
+            errs.append(f"{name} must not use the environment or its token")
+    if f"test_{SCRIPT}" not in text_of(jobs["obs-scripts-test"]):
+        errs.append(f"obs-scripts-test must run test_{SCRIPT}")
     evidence = jobs.get(EVIDENCE, {})
     if "outputs.verdict == 'red'" not in str(evidence.get("if")):
         errs.append(f"{EVIDENCE} must run on a red verdict")
@@ -121,37 +132,47 @@ def verify(root: Path) -> list[str]:
     return check_gate(jobs) + check_release_path(jobs, release) + check_support(jobs)
 
 
+GATE_IF = "    if: always() && github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.e2e-streaming-test"
+START_ENV = "        id: start\n        env:\n          GH_TOKEN: ${{ secrets.START_DCONTROLLER_TOKEN }}"
+MEASURE_ENV = "        id: measure\n        env:\n          GH_TOKEN: ${{ github.token }}"
+OUT = '--out "$RUNNER_TEMP/measurement"'
+GROUP = "the test measures, and this main version would then be tagged unmeasured.\n    concurrency:\n      group: "
+RED_IF = f"needs.{GATE}.outputs.verdict == 'red'"
+
 MUTATIONS = [
-    (CI, "camera-box-release-gate:\n    name:", "camera-box-gate-renamed:\n    name:", "job is missing"),
+    (CI, f"  {GATE}:\n    name:", "  gate-renamed:\n    name:", "job is missing"),
     (CI, "needs: [e2e-streaming-test, e2e-obs-youtube-test, e2e-fb-push-stream-lan]\n    if: always() && github.ref",
      "needs: [e2e-streaming-test, e2e-obs-youtube-test]\n    if: always() && github.ref", "must need e2e-fb-push"),
     (CI, "github.event_name == 'push' && needs.e2e-streaming-test.result == 'success'",
      "needs.e2e-streaming-test.result == 'success'", "main push only"),
-    (CI, "needs.e2e-fb-push-stream-lan.result == 'success'\n    runs-on: ubuntu-latest\n    # camera-box:",
-     "needs.e2e-fb-push-stream-lan.result != 'failure'\n    runs-on: ubuntu-latest\n    # camera-box:", "to succeed"),
-    (CI, "    if: always() && github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.e2e-streaming-test",
-     "    if: github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.e2e-streaming-test", "always()"),
+    (CI, "needs.e2e-fb-push-stream-lan.result == 'success'\n    runs-on: ubuntu-latest\n    # Up to",
+     "needs.e2e-fb-push-stream-lan.result != 'failure'\n    runs-on: ubuntu-latest\n    # Up to", "to succeed"),
+    (CI, GATE_IF, GATE_IF.replace("always() && ", ""), "always()"),
     (CI, "    timeout-minutes: 235", "    timeout-minutes: 120", "timeout"),
     (CI, "        id: measure\n", "        id: measure\n        continue-on-error: true\n", "continue-on-error"),
-    (CI, "--out \"$RUNNER_TEMP/measurement\"", "--out \"$RUNNER_TEMP/measurement\" || true", "swallow"),
-    (CI, "camera-box-release-gate]\n    runs-on: ubuntu-latest\n    steps:\n      - name: Verify all checks",
+    (CI, OUT, f"{OUT} || true", "swallow"),
+    (CI, 'start --caller "restreamer@${VERSION}"', 'start --caller "restreamer@${VERSION}" || echo', "swallow"),
+    (CI, f"{GATE}]\n    runs-on: ubuntu-latest\n    steps:\n      - name: Verify all checks",
      "e2e-fb-push-stream-lan]\n    runs-on: ubuntu-latest\n    steps:\n      - name: Verify all checks", "e2e-gate must need"),
-    (CI, '"${{ needs.camera-box-release-gate.result }}" != "success"', '"${{ needs.camera-box-release-gate.result }}" == "failure"', "fail unless"),
+    (CI, f'"${{{{ needs.{GATE}.result }}}}" != "success"', f'"${{{{ needs.{GATE}.result }}}}" == "failure"', "fail unless"),
     (CI, "    needs: [e2e-gate]\n", "    needs: [rust-ci-gate]\n", "auto-release must need"),
-    (CI, "        camera-box-token-check,\n", "", "rust-ci-gate must need"),
-    (CI, '"camera-box-token-check:${{ needs.camera-box-token-check.result }}"; do', '"x:success"; do', "must require camera-box-token-check"),
-    (CI, "run: python tests/ci/test_camera_box_gate.py", "run: echo", "test_camera_box_gate"),
-    (CI, "if: always() && needs.camera-box-release-gate.outputs.verdict == 'red'",
-     "if: needs.camera-box-release-gate.outputs.verdict == 'red'", "always()"),
-    (CI, "# camera-box measures, and this main version would then be tagged unmeasured.\n    concurrency:\n      group: stream-lan-box",
-     "# camera-box measures, and this main version would then be tagged unmeasured.\n    concurrency:\n      group: other", "concurrency group"),
-    (CI, "e2e-fb-push-stream-lan.result == 'success'\n    runs-on: ubuntu-latest\n", "e2e-fb-push-stream-lan.result == 'success'\n    runs-on: [self-hosted, linux, stream-lan]\n", "must not hold the box"),
-    (CI, "python3 scripts/ci/camera_box_gate.py measure \\\n", "python3 scripts/ci/camera_box_gate.py token-check \\\n", "must run the measure step"),
-    (CI, "        id: measure\n        env:\n          GH_TOKEN: ${{ secrets.CAMERA_BOX_ACTIONS_TOKEN }}", "        id: measure\n        env:\n          GH_TOKEN: ${{ github.token }}", "must dispatch with"),
+    (CI, f"run: python tests/ci/test_{SCRIPT}", "run: echo", f"must run test_{SCRIPT}"),
+    (CI, f"if: always() && {RED_IF}", f"if: {RED_IF}", "always()"),
+    (CI, f"{GROUP}stream-lan-box", f"{GROUP}other", "concurrency group"),
+    (CI, "e2e-fb-push-stream-lan.result == 'success'\n    runs-on: ubuntu-latest\n",
+     "e2e-fb-push-stream-lan.result == 'success'\n    runs-on: [self-hosted, linux, stream-lan]\n", "must not hold the box"),
+    (CI, "    environment: start-runs\n", "", "must run in the environment"),
+    (CI, "    name: Lint (fmt + clippy)\n", "    name: Lint (fmt + clippy)\n    environment: start-runs\n", "lint must not use the environment"),
+    (CI, "    permissions:\n      contents: read\n      actions: read\n    outputs:\n      verdict", "    outputs:\n      verdict", "read runs"),
+    (CI, f"{SCRIPT} start --caller", f"{SCRIPT} --help", "must run the start step"),
+    (CI, START_ENV, START_ENV.replace("secrets.START_DCONTROLLER_TOKEN", "github.token"), "must start the test with"),
+    (CI, f"python3 scripts/ci/{SCRIPT} measure \\\n", f"python3 scripts/ci/{SCRIPT} release-check \\\n", "must run the measure step"),
+    (CI, MEASURE_ENV, MEASURE_ENV.replace("github.token", "secrets.START_DCONTROLLER_TOKEN"), "must measure with github.token"),
+    (CI, '--run-id "${{ steps.start.outputs.run_id }}"', "--run-id 1", "the run it started"),
     (CI, "verdict: ${{ steps.measure.outputs.verdict }}", "verdict: pass", "expose the verdict"),
-    (CI, "--out \"$RUNNER_TEMP/measurement\"", "--out \"$RUNNER_TEMP/measurement\" || echo", "swallow"),
-    (CI, "- name: Copy the chunks of the red run\n        if: failure() && steps.measure.outputs.verdict == 'red'", "- name: Copy the chunks of the red run\n        if: failure()", "evidence step"),
-    (CI, "if: always() && needs.camera-box-release-gate.outputs.verdict == 'red'", "if: always() && needs.camera-box-release-gate.result == 'failure'", "must run on a red verdict"),
+    (CI, "- name: Copy the chunks of the red run\n        if: failure() && steps.measure.outputs.verdict == 'red'",
+     "- name: Copy the chunks of the red run\n        if: failure()", "evidence step"),
+    (CI, f"if: always() && {RED_IF}", f"if: always() && needs.{GATE}.result == 'failure'", "must run on a red verdict"),
     (RELEASE, "    name: Build delivery binary (Linux)\n    needs: validate\n", "    name: Build delivery binary (Linux)\n", "must need validate"),
     (RELEASE, "release-check --repo", "--help #", "release-check"),
     (RELEASE, "      checks: read\n", "", "checks: read"),
@@ -188,7 +209,7 @@ def main() -> int:
         print(f"ERROR: {e}")
     if errs:
         return 1
-    print("camera-box release gate wiring OK")
+    print("release test gate wiring OK")
     return 0
 
 

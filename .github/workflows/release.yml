@@ -48,7 +48,7 @@ jobs:
       - name: Require the green gates on this commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci/camera_box_gate.py release-check --repo "$GITHUB_REPOSITORY" --sha "$(git rev-parse HEAD)"
+        run: python3 scripts/ci/release_test_gate.py release-check --repo "$GITHUB_REPOSITORY" --sha "$(git rev-parse HEAD)"
 
   build-delivery:
     name: Build delivery binary (Linux)
