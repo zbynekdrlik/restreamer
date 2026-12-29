@@ -115,14 +115,17 @@ pub async fn delivery_start(
     if skew_active && !req.force {
         let skew_ms = state.inpoint_state.ingest_skew_ms();
         let skew_secs = (skew_ms.abs() as f64 / 1000.0).round() as i64;
+        let app = state.broadcast_app();
         return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": "ingest_skew_too_high",
                 "skew_ms": skew_ms,
                 "reason": format!(
-                    "Zvuk a obraz z OBS sú rozídené o ~{skew_secs} s — reštartuj stream v OBS \
-                     pred spustením delivery."
+                    "Zvuk a obraz {} sú rozídené o ~{skew_secs} s — reštartuj stream {} \
+                     pred spustením delivery.",
+                    app.from_it(),
+                    app.in_it(),
                 ),
             })),
         ));

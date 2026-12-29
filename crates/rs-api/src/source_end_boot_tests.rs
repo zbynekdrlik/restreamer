@@ -178,7 +178,7 @@ async fn boot_inside_the_window_resumes_it_from_the_row() {
     let watch = SourceEndWatch {
         pool: b.pool.clone(),
         inpoint: InpointState::new(),
-        obs: Arc::new(RwLock::new(None)),
+        app: Arc::new(RwLock::new(None)),
         audit_tx,
         vps_port: b.mock.address().port(),
         auto_stop: Some(AutoStop {

@@ -66,6 +66,7 @@ fn notifier() -> OutageNotifier {
             url: "http://127.0.0.1:1/unused".to_string(),
         },
         client: reqwest::Client::new(),
+        config: LiveConfig::default(),
         episodes: Episodes::default(),
     }
 }
@@ -650,13 +651,18 @@ fn genuinely_real_onsets_still_alert_under_315() {
 #[test]
 fn build_alert_appends_endpoint_alias() {
     let a = build_alert(
+        BroadcastApp::Obs,
         Action::RescueActivated,
         &row_ep(Action::RescueActivated, "YT-4K"),
     );
     assert!(a.content.contains("núdzové video"));
     assert!(a.content.contains("(endpoint: YT-4K)"));
     // Rows without an endpoint carry no alias suffix.
-    let b = build_alert(Action::VpsUnreachable, &row(Action::VpsUnreachable));
+    let b = build_alert(
+        BroadcastApp::Obs,
+        Action::VpsUnreachable,
+        &row(Action::VpsUnreachable),
+    );
     assert!(!b.content.contains("endpoint:"));
 }
 
@@ -666,7 +672,9 @@ fn build_alert_appends_endpoint_alias() {
 /// field (an older VPS) has the clip.
 #[test]
 fn the_outage_alert_says_what_viewers_see() {
-    let text = |action, detail| build_alert(action, &row_detail(action, detail)).content;
+    let text = |action, detail| {
+        build_alert(BroadcastApp::Obs, action, &row_detail(action, detail)).content
+    };
     let silent = text(
         Action::RescueActivated,
         serde_json::json!({ "clip": false }),
@@ -688,6 +696,7 @@ fn the_outage_alert_says_what_viewers_see() {
 fn build_alert_enriches_only_the_long_stream_warning() {
     let detail = serde_json::json!({ "elapsed_secs": 9360, "threshold_secs": 9000 });
     let long = build_alert(
+        BroadcastApp::Obs,
         Action::LongStreamWarning,
         &row_detail(Action::LongStreamWarning, detail.clone()),
     );
@@ -698,6 +707,7 @@ fn build_alert_enriches_only_the_long_stream_warning() {
     );
 
     let other = build_alert(
+        BroadcastApp::Obs,
         Action::VpsUnreachable,
         &row_detail(Action::VpsUnreachable, detail),
     );

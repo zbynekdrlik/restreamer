@@ -31,7 +31,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::audit::{Action, AuditRow};
-use crate::config::NotificationsConfig;
+use crate::broadcast::BroadcastApp;
+use crate::config::{LiveConfig, NotificationsConfig};
 
 /// A single Discord alert ready to POST.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -352,11 +353,34 @@ enum AlertSink {
     Webhook { url: String },
 }
 
+/// The texts of [`slovak_text`] that name OBS, for a house whose program comes
+/// from streamer (#488).
+fn streamer_text(action: Action) -> Option<&'static str> {
+    match action {
+        Action::IngestSkewDetected => Some(
+            "🔴 Zvuk a obraz zo streamera sú rozídené — ukonči vysielanie v streameri a začni ho \
+             znova. Delivery sa nedá spustiť, kým to platí.",
+        ),
+        Action::IngestSkewRecovered => {
+            Some("✅ Zvuk a obraz zo streamera sú znova zosynchronizované.")
+        }
+        Action::DeliveryAutoStoppedAfterSourceEnd => Some(
+            "⏹️ Vysielanie v streameri bolo ukončené a dlho sa nevrátilo — Restreamer ukončil \
+             delivery a zrušil streamovací server (VPS), aby sa zbytočne neplatil. Ak má \
+             vysielanie pokračovať, spusti delivery znova.",
+        ),
+        _ => None,
+    }
+}
+
 /// Edge-triggered Discord outage notifier. Built from config; owned mutably by
 /// the audit writer task, which calls [`observe`](Self::observe) on each row.
 pub struct OutageNotifier {
     sink: AlertSink,
     client: reqwest::Client,
+    /// The config as it is now: its application is the one the texts name
+    /// (#488).
+    config: LiveConfig,
     /// Open outage episode(s) and their alerted onsets.
     episodes: Episodes,
 }
@@ -427,8 +451,21 @@ impl OutageNotifier {
         Some(Self {
             sink,
             client: reqwest::Client::new(),
+            config: LiveConfig::default(),
             episodes: Episodes::default(),
         })
+    }
+
+    /// Name the application that sends the program by `config` as it is when
+    /// the alert is sent: the settings change it without a restart (#488).
+    pub fn naming(mut self, config: LiveConfig) -> Self {
+        self.config = config;
+        self
+    }
+
+    fn app(&self) -> BroadcastApp {
+        let config = self.config.read().unwrap_or_else(|p| p.into_inner());
+        config.broadcast.app
     }
 
     /// Cheap pre-check: does this row carry an action the notifier would alert
@@ -499,7 +536,7 @@ impl OutageNotifier {
                 let key = EpisodeKey::of(family, row);
                 if self.episodes.onset(key.clone(), action) {
                     tracing::info!(episode = ?key, action = ?action, "outage notifier: onset alert");
-                    Some(build_alert(action, row))
+                    Some(build_alert(self.app(), action, row))
                 } else {
                     None
                 }
@@ -531,12 +568,12 @@ impl OutageNotifier {
                     endpoint = ?row.endpoint,
                     "outage notifier: episode recovered"
                 );
-                Some(build_alert(action, row))
+                Some(build_alert(self.app(), action, row))
             }
             // #84: fire the heads-up without touching episode state. The
             // emitter (the long-stream monitor) already dedups to once per
             // delivery, so no per-episode dedup is needed here.
-            Signal::Standalone(action) => Some(build_alert(action, row)),
+            Signal::Standalone(action) => Some(build_alert(self.app(), action, row)),
         }
     }
 
@@ -562,13 +599,17 @@ impl OutageNotifier {
 
 /// Compose the alert content: the Slovak transition text, plus the endpoint
 /// alias when the row carries one.
-fn build_alert(action: Action, row: &AuditRow) -> DiscordAlert {
+fn build_alert(app: BroadcastApp, action: Action, row: &AuditRow) -> DiscordAlert {
     // #455: an endpoint that sends nothing shows the viewers no clip.
     let silent = action == Action::RescueActivated && row.detail["clip"] == false;
     let mut content = if silent {
         OUTAGE_WITHOUT_CLIP.to_string()
     } else {
-        slovak_text(action).to_string()
+        let own = match app {
+            BroadcastApp::Obs => None,
+            BroadcastApp::Streamer => streamer_text(action),
+        };
+        own.unwrap_or_else(|| slovak_text(action)).to_string()
     };
     if let Some(ep) = &row.endpoint {
         content.push_str(&format!(" (endpoint: {ep})"));
@@ -631,3 +672,7 @@ pub async fn post_alert_bot(
 #[cfg(test)]
 #[path = "notify_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "notify_app_tests.rs"]
+mod app_tests;

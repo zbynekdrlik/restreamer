@@ -90,6 +90,8 @@ fn ws_event_serde_roundtrip() {
             recording: false,
             stream_timecode: Some("00:05:23".to_string()),
             summary: "streaming".to_string(),
+            app: crate::broadcast::BroadcastApp::Obs,
+            wanted: None,
         },
         WsEvent::AuditAppended {
             id: 1,
@@ -597,4 +599,27 @@ fn rescue_video_missing_false_when_url_set() {
         !event_with_rescue(Some("  https://s3.example/rescue.flv  ")).rescue_video_missing(),
         "surrounding whitespace must not falsely flag a configured URL as missing"
     );
+}
+
+/// #488: the page tells the applications apart, and reads whether the
+/// broadcast is asked for only where the application says it.
+#[test]
+fn the_broadcast_state_names_its_application() {
+    use crate::broadcast::BroadcastApp;
+    let event = |app, wanted| WsEvent::ObsStatus {
+        connected: true,
+        streaming: false,
+        recording: false,
+        stream_timecode: None,
+        summary: "connected".to_string(),
+        app,
+        wanted,
+    };
+    let json = |e| serde_json::to_value::<WsEvent>(e).unwrap();
+    let obs = json(event(BroadcastApp::Obs, None));
+    assert_eq!(obs["data"]["app"], "obs", "{obs}");
+    assert!(obs["data"].get("wanted").is_none(), "{obs}");
+    let streamer = json(event(BroadcastApp::Streamer, Some(true)));
+    assert_eq!(streamer["data"]["app"], "streamer", "{streamer}");
+    assert_eq!(streamer["data"]["wanted"], true, "{streamer}");
 }

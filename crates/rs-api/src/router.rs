@@ -1,7 +1,7 @@
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, Method, header};
+use axum::http::{HeaderName, HeaderValue, Method, header};
 use axum::routing::{get, post, put};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
@@ -316,7 +316,11 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
             Method::PATCH,
             Method::PUT,
         ])
-        .allow_headers([header::CONTENT_TYPE, header::ACCEPT]);
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            HeaderName::from_static(crate::broadcast_app::CLIENT_HEADER),
+        ]);
 
     // dcontroller's rig-service contract v2 (#463): its paths are fixed by the
     // contract, so they live beside `/api/v1`, not under it.

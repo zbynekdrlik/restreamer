@@ -1,6 +1,6 @@
 use axum::Json;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 
@@ -346,7 +346,8 @@ pub async fn get_config(
 pub async fn patch_config(
     State(state): State<AppState>,
     Json(updates): Json<serde_json::Value>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let not_saved = || (StatusCode::INTERNAL_SERVER_ERROR, String::new());
     let current_config = state
         .config_live
         .read()
@@ -355,7 +356,7 @@ pub async fn patch_config(
 
     let current = serde_json::to_value(&*current_config).map_err(|e| {
         error!("Failed to serialize current config: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
+        not_saved()
     })?;
 
     // Capture the list of top-level sections patched for the audit row.
@@ -376,18 +377,18 @@ pub async fn patch_config(
 
     let new_config: Config = serde_json::from_value(merged).map_err(|e| {
         tracing::warn!("Invalid config update: {e}");
-        StatusCode::BAD_REQUEST
+        (StatusCode::BAD_REQUEST, format!("invalid config: {e}"))
     })?;
 
     new_config.validate().map_err(|e| {
         tracing::warn!("Config validation failed: {e}");
-        StatusCode::BAD_REQUEST
+        (StatusCode::BAD_REQUEST, e.to_string())
     })?;
 
     if let Some(path) = &state.config_path {
         new_config.save(path).map_err(|e| {
             error!("Failed to save config: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
+            not_saved()
         })?;
         tracing::info!("Config saved to {}", path.display());
     }
@@ -398,22 +399,22 @@ pub async fn patch_config(
         }
         Err(e) => {
             error!("Config lock poisoned, runtime config diverges from saved file: {e}");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            return Err(not_saved());
         }
     }
 
-    // Restart OBS client if OBS config changed
-    if new_config.obs.enabled != current_config.obs.enabled
-        || new_config.obs.ws_url != current_config.obs.ws_url
-        || new_config.obs.ws_password != current_config.obs.ws_password
-    {
-        state.restart_obs_client(&new_config.obs).await;
-        tracing::info!("OBS client restarted due to config change");
+    // Another application, or another way to it: another client.
+    if new_config.obs != current_config.obs || new_config.broadcast != current_config.broadcast {
+        state.restart_broadcast_client(&new_config).await;
+        tracing::info!(
+            "Client of {} restarted due to config change",
+            new_config.broadcast.app.name()
+        );
     }
 
     let mut response = serde_json::to_value(&new_config).map_err(|e| {
         error!("Failed to serialize config: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
+        not_saved()
     })?;
     config_redact::redact_secrets(&mut response);
 
@@ -498,13 +499,14 @@ pub struct LogQueryParams {
 
 // Delivery handlers are in delivery_handlers.rs
 
-// --- OBS WebSocket handlers ---
+// --- The application that sends the program: OBS or streamer (#488) ---
+// The addresses keep the name `obs` from the time before streamer.
 
 pub async fn obs_status(
     State(state): State<AppState>,
 ) -> Result<Json<crate::obs::ObsState>, StatusCode> {
-    let guard = state.obs_client.read().await;
-    match guard.as_ref() {
+    let client = state.broadcast_client.read().await.clone();
+    match client {
         Some(client) => Ok(Json(client.get_status().await)),
         None => Err(StatusCode::SERVICE_UNAVAILABLE),
     }
@@ -512,40 +514,32 @@ pub async fn obs_status(
 
 pub async fn obs_start_stream(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let guard = state.obs_client.read().await;
-    match guard.as_ref() {
-        Some(client) => {
-            client
-                .start_stream()
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            Ok(StatusCode::OK)
-        }
-        None => Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "OBS integration not enabled".to_string(),
-        )),
-    }
+    broadcast(&state, &headers, true).await
 }
 
 pub async fn obs_stop_stream(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let guard = state.obs_client.read().await;
-    match guard.as_ref() {
-        Some(client) => {
-            client
-                .stop_stream()
-                .await
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            Ok(StatusCode::OK)
-        }
-        None => Err((
+    broadcast(&state, &headers, false).await
+}
+
+async fn broadcast(
+    state: &AppState,
+    headers: &HeaderMap,
+    on: bool,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let client = state.broadcast_client.read().await.clone();
+    let Some(client) = client else {
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             "OBS integration not enabled".to_string(),
-        )),
-    }
+        ));
+    };
+    let by = crate::broadcast_app::caller(headers);
+    client.broadcast(on, by).await.map(|()| StatusCode::OK)
 }
 
 // --- Test hooks for CI E2E ---

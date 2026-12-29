@@ -310,7 +310,8 @@ impl ServiceCore {
             // #261: build the Discord outage notifier from config. Returns None
             // (disabled) when the operator has not set a webhook URL, so the
             // writer runs unchanged until notifications are configured.
-            let notifier = rs_core::notify::OutageNotifier::from_config(&self.config.notifications);
+            let notifier = rs_core::notify::OutageNotifier::from_config(&self.config.notifications)
+                .map(|n| n.naming(Arc::clone(&api_state.config_live)));
             tokio::spawn(async move {
                 rs_core::audit::audit_writer_task(pool, ws_tx, audit_rx, notifier).await;
             });

@@ -149,6 +149,7 @@ pub async fn start_stream(
     // left the event activated with no VPS.
     if state.inpoint_state.ingest_skew_active() && !query.force {
         let skew_ms = state.inpoint_state.ingest_skew_ms();
+        let app = state.broadcast_app();
         error!(
             event_id = id,
             skew_ms, "Refusing to start delivery VPS -- ingest A/V skew is active (#354)"
@@ -157,9 +158,11 @@ pub async fn start_stream(
             timestamp: chrono::Utc::now().to_rfc3339(),
             severity: "error".to_string(),
             message: format!(
-                "Delivery VPS NOT started -- OBS audio/video sú rozídené o ~{} s. \
-                 Reštartuj stream v OBS.",
-                (skew_ms.abs() as f64 / 1000.0).round()
+                "Delivery VPS NOT started -- {} audio/video sú rozídené o ~{} s. \
+                 Reštartuj stream {}.",
+                app.name(),
+                (skew_ms.abs() as f64 / 1000.0).round(),
+                app.in_it()
             ),
             source: "delivery".to_string(),
         }) {

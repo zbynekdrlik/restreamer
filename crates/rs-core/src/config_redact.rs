@@ -543,6 +543,9 @@ mod tests {
         ("av_gate.oauth_file", false),
         ("av_gate.processing_timeout_secs", false),
         ("av_gate.stream_title", false),
+        // #488: which application sends, and where streamer answers.
+        ("broadcast.app", false),
+        ("broadcast.streamer_url", false),
         ("client_uuid", false),
         ("delivery.delivery_delay_secs", false),
         ("delivery.long_stream_warn_secs", false),

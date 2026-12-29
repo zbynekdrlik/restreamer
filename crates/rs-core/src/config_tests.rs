@@ -491,3 +491,15 @@ fn source_end_auto_stop_defaults_to_1800_secs() {
     let off: DeliveryConfig = serde_json::from_str(r#"{"source_end_auto_stop_secs": 0}"#).unwrap();
     assert_eq!(off.source_end_auto_stop_secs, 0);
 }
+
+/// #488: an address of streamer that cannot be used is refused by the whole
+/// config's check, so it is never saved.
+#[test]
+fn validate_refuses_a_wrong_address_of_streamer() {
+    let mut config = Config::for_testing();
+    assert_eq!(config.validate(), Ok(()));
+    config.broadcast.app = crate::broadcast::BroadcastApp::Streamer;
+    config.broadcast.streamer_url = "127.0.0.1:8785".into();
+    let err = config.validate().unwrap_err();
+    assert!(err.contains("broadcast.streamer_url"), "{err}");
+}
