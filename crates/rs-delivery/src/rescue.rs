@@ -286,9 +286,9 @@ pub(crate) async fn run_outage_rescue(
             if should_stop {
                 return OutageRescueOutcome::Stop;
             }
-            false
+            None
         }
-        () = crate::source_end::until_all_is_here(buffer_state), if use_rust_pusher => true,
+        end = crate::source_end::until_it_is_over(buffer_state), if use_rust_pusher => Some(end),
     };
 
     // Review #1 (cont): reconstruct the rust_pusher so the consumer can
@@ -308,9 +308,16 @@ pub(crate) async fn run_outage_rescue(
         s.delivery_mode = "normal".to_string();
         s.rescue_eta_secs = None;
     }
-    if ended {
+    if let Some(end) = ended {
+        // The row closes the alert of this outage without a "recovered".
+        // Played out, the endpoint says the end once more, but not when the
+        // source comes back before that.
+        if let Some(ring) = audit_ring {
+            ring.push_parts(crate::source_end::ended_row(alias, end));
+        }
         tracing::info!(
             alias,
+            end,
             "Consumer: the source ended during its outage, playing it out"
         );
         return OutageRescueOutcome::Recovered;

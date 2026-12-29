@@ -15,6 +15,7 @@ use rs_core::audit::{Action, Severity, Source};
 use rs_core::endpoint_lifecycle::ENDED_DELIVERY_MODE;
 use rs_rtmp_push::RtmpPusher;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use crate::audit_ring::{AuditRing, RingRowParts};
 use crate::buffer_state::BufferState;
@@ -85,11 +86,26 @@ pub fn reached(ended_at: Option<i64>, last_delivered: i64) -> Option<i64> {
     ended_at.filter(|&e| last_delivered >= e)
 }
 
-/// Until the source has ended and the endpoint has fetched all of it (#488).
-pub(crate) async fn until_all_is_here(buffer_state: &BufferState) {
-    let fetched = || buffer_state.highest_sent_chunk_id.load(Ordering::Relaxed);
-    while reached(buffer_state.source_end.ended_at(), fetched()).is_none() {
-        tokio::time::sleep(Duration::from_secs(1)).await;
+/// How long an end stands before an endpoint leaves its outage for it. An
+/// operator may begin anew during an outage, stop because of a mistake and
+/// begin again: the clip goes on through that, because only its own exit
+/// brings the endpoint back with a full buffer.
+const END_STANDS: Duration = Duration::from_secs(60);
+
+/// Until the source has ended for good and the endpoint has fetched all of
+/// it (#488). Returns the end.
+pub(crate) async fn until_it_is_over(buffer_state: &BufferState) -> i64 {
+    let mut seen = (None, Instant::now());
+    loop {
+        let fetched = buffer_state.highest_sent_chunk_id.load(Ordering::Relaxed);
+        let end = reached(buffer_state.source_end.ended_at(), fetched);
+        if end != seen.0 {
+            seen = (end, Instant::now());
+        }
+        match end {
+            Some(end) if seen.1.elapsed() >= END_STANDS => return end,
+            _ => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
     }
 }
 
@@ -142,7 +158,7 @@ pub(crate) async fn idle_until_resume(
     }
     let mut outcome = TailOutcome::Held;
     if let Some(p) = rust_pusher.as_mut() {
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         outcome = hold_tail(p, &tail, rx, stop_rx, alias).await;
         tracing::info!(
             alias,
