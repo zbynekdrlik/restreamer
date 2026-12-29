@@ -9,7 +9,7 @@ use common::*;
 mod av_flv;
 use av_flv::*;
 
-use rs_rtmp_push::{DrainOutcome, PushError, Session, SessionOptions};
+use rs_rtmp_push::{DrainOutcome, PushError, PusherConfig, RtmpPusher, Session, SessionOptions};
 use std::time::{Duration, Instant};
 
 fn within_one_computer() -> SessionOptions {
@@ -143,4 +143,31 @@ async fn a_silent_server_is_given_up_in_the_time_the_caller_gave() {
         assert!(waited >= Duration::from_millis(400), "{scheme}: {waited:?}");
     }
     server.abort();
+}
+
+/// The pusher's own limit reaches the TCP connection.
+#[tokio::test]
+async fn the_pusher_gives_up_the_tcp_connection_in_its_own_time() {
+    // A server whose queue is full: the kernel does not answer the next one.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut queue = Vec::new();
+    while let Ok(waiting) = tokio::time::timeout(
+        Duration::from_millis(300),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    {
+        queue.push(waiting.unwrap());
+        assert!(queue.len() < 100, "the queue does not get full");
+    }
+
+    let config = PusherConfig { timeout_ms: 300 };
+    let mut pusher = RtmpPusher::new(format!("rtmp://{addr}/live/test"), config);
+    let result = tokio::time::timeout(Duration::from_secs(5), pusher.push_flv_bytes(&[]))
+        .await
+        .expect("given up in its own time");
+    assert!(matches!(result, Err(PushError::Timeout)), "{result:?}");
 }
