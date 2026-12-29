@@ -29,6 +29,7 @@ const AUDIO_HEADER: [u8; 7] = [0xaf, 0x00, 0x12, 0x08, 0x56, 0xe5, 0x00];
 struct Intake {
     url: String,
     chunks: tokio::sync::broadcast::Receiver<ChunkInfo>,
+    sound: tokio::sync::mpsc::Receiver<rs_core::ingest_sound::SoundTag>,
     stop: tokio::sync::broadcast::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), rs_inpoint::InpointError>>,
     _dir: tempfile::TempDir,
@@ -48,10 +49,12 @@ async fn intake() -> Intake {
     let server = RtmpServer::new("127.0.0.1", port);
     let stop = server.shutdown_handle();
     let state = rs_core::models::InpointState::new();
+    let sound = state.sound().listen().unwrap();
     let task = tokio::spawn(async move { server.run_on_listener(listener, sink, state).await });
     Intake {
         url: format!("rtmp://127.0.0.1:{port}/live/house"),
         chunks,
+        sound,
         stop,
         task,
         _dir: dir,
@@ -68,6 +71,23 @@ impl Intake {
         Session::connect(&self.url, &options)
             .await
             .expect("the greeting goes through")
+    }
+
+    /// Wait until the intake has worked through the next `count` sounds of
+    /// `connection`, and so through the pictures before them. What is still
+    /// on its way through the hub (xiu) when a connection ends is lost.
+    async fn has_read(&mut self, connection: u8, count: usize) {
+        for n in 0..count {
+            loop {
+                let tag = tokio::time::timeout(Duration::from_secs(10), self.sound.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("connection {connection}: only {n} sounds came"))
+                    .expect("sound channel");
+                if tag.data[1] != 0 && tag.data.last() == Some(&connection) {
+                    break;
+                }
+            }
+        }
     }
 
     async fn next_chunk(&mut self, what: &str) -> Vec<(u8, u32, u8)> {
@@ -161,7 +181,7 @@ async fn a_publisher_back_after_an_outage_begins_at_zero_again() {
     wait_until_refused(&mut early).await;
     drop(early);
     send_pictures(&mut first, 1, 15, 10).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    intake.has_read(1, 50).await;
 
     // The outage: the connection is gone without a goodbye. Its chunk says
     // that the server has seen the end of it. The next one is let in at the
@@ -179,10 +199,8 @@ async fn a_publisher_back_after_an_outage_begins_at_zero_again() {
     };
     eprintln!("let in after {tries} refusals");
     send_pictures(&mut second, 2, 0, 25).await;
+    intake.has_read(2, 50).await;
     second.finish(Duration::from_secs(5)).await;
-
-    // Its chunk first, then the stop: a server that is stopped writes only
-    // what it has read by then (Windows, 29.12.2026: 4 pictures were missing).
     assert_one_connection(&intake.next_chunk("second connection").await, 2);
     intake.stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), &mut intake.task)
