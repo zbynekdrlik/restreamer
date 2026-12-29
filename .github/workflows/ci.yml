@@ -199,8 +199,10 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           C:\ffmpeg\ffmpeg.exe -version
+      # Every failure of a run at once: cargo stops at the first failed test
+      # program otherwise, and hides what the later ones would say.
       - name: Run tests
-        run: cargo test --workspace --verbose --locked
+        run: cargo test --workspace --verbose --locked --no-fail-fast
         env:
           SQLX_OFFLINE: true
       # The outage-continuity integration test in crates/rs-endpoint is gated
