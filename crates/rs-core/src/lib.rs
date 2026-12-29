@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod audit_throttle;
+pub mod broadcast;
 pub mod config;
 pub mod config_redact;
 pub mod custom_rtmp;

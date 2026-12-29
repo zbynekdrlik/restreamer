@@ -100,7 +100,7 @@ fn Wrong(mistake: Mistake, check: RwSignal<TextCheck>) -> impl IntoView {
         let wrong = wrong.clone();
         spawn_local(async move {
             if let Err(e) = api::ignore_mistake(&wrong).await {
-                store.push_error("dashboard".into(), format!("Nedá sa uložiť: {e}"));
+                store.action_error.set(Some(format!("Nedá sa uložiť: {e}")));
             }
             refresh(check);
         });

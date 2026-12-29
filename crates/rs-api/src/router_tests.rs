@@ -65,25 +65,30 @@ mod stream_tests {
         let events = db::list_streaming_events(&state.pool).await.unwrap();
         let id1 = events[0].id;
         let id2 = events[1].id;
+        let app = build_router(state.clone());
 
-        db::update_streaming_event_flags(&state.pool, id1, true, true)
-            .await
-            .unwrap();
+        // An event that only receives, or only sends, is in the way too.
+        for (receives, sends) in [(true, true), (true, false), (false, true)] {
+            db::update_streaming_event_flags(&state.pool, id1, receives, sends)
+                .await
+                .unwrap();
+            let request = Request::builder()
+                .method("POST")
+                .uri(format!("/api/v1/events/{id2}/start-stream"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
 
-        let app = build_router(state);
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(format!("/api/v1/events/{id2}/start-stream"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::CONFLICT);
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let why = axum::body::to_bytes(response.into_body(), 1 << 12).await;
+            assert_eq!(
+                why.unwrap(),
+                format!(
+                    "Ešte beží vysielanie „{}“. Najprv ho zastav.",
+                    events[0].name
+                )
+            );
+        }
     }
 
     #[tokio::test]

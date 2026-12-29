@@ -90,3 +90,30 @@ async fn the_client_dials_only_while_on_and_hangs_up_on_off() {
         "no redial while off"
     );
 }
+
+/// A change of the settings drops the client. It must end also while OBS is
+/// away, or it goes on telling every open page its own old state (#488).
+#[tokio::test]
+async fn a_dropped_client_ends_also_while_obs_is_away() {
+    let nobody = {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap()
+    };
+    let (_rig_tx, rig) = watch::channel(RigState::On);
+    let (ws_tx, mut events) = tokio::sync::broadcast::channel(16);
+    let config = rs_core::config::ObsConfig {
+        enabled: true,
+        ws_url: format!("ws://{nobody}"),
+        ws_password: String::new(),
+    };
+    let client = crate::obs::ObsClient::spawn(config, ws_tx, rig);
+    let first = tokio::time::timeout(BOUND, events.recv()).await.unwrap();
+    assert!(first.is_ok(), "it says that OBS is away");
+    drop(client);
+    // The channel closes when the last one that can say something is gone.
+    let gone = async { while events.recv().await.is_ok() {} };
+    assert!(
+        tokio::time::timeout(BOUND, gone).await.is_ok(),
+        "the client still runs"
+    );
+}

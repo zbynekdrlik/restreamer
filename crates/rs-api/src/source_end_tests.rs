@@ -2,7 +2,10 @@
 //! source, once every chunk is on S3; nothing else ever is.
 
 use super::*;
+use crate::broadcast_app::BroadcastClient;
 use crate::obs::ObsState;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 use wiremock::matchers::{body_json, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -13,6 +16,8 @@ fn stopped_at(at: Instant) -> Inputs {
         event_id: 7,
         obs_connected: true,
         obs_stopped_at: Some(at),
+        wanted: None,
+        delivered_since: None,
         pending_uploads: 0,
         last_sent_chunk: Some(41),
     }
@@ -112,6 +117,88 @@ fn the_obs_stop_must_match_the_disconnect() {
     }
 }
 
+/// streamer says itself that the broadcast was ended (#488): also minutes
+/// into an outage. Only an end from before says nothing about the publisher
+/// that dropped now.
+#[test]
+fn an_end_of_streamer_counts_also_long_after_the_disconnect() {
+    let t0 = epoch() + Duration::from_secs(3600);
+    for (end, due) in [
+        (t0 - MATCH_WINDOW - Duration::from_millis(1), false),
+        (t0 - MATCH_WINDOW, true),
+        (t0 + Duration::from_secs(600), true),
+    ] {
+        let mut t = Tracker::default();
+        t.publisher_connected();
+        let outage = Inputs {
+            obs_stopped_at: None,
+            wanted: Some(true),
+            ..stopped()
+        };
+        assert_eq!(t.due(t0, &outage), None);
+        assert_eq!(t.due(t0 + SETTLE, &outage), None, "an outage is no end");
+        let ended = Inputs {
+            wanted: Some(false),
+            ..stopped_at(end)
+        };
+        let now = t0 + Duration::from_secs(601);
+        assert_eq!(t.due(now, &ended).is_some(), due, "{:?}", end.max(t0) - t0);
+    }
+}
+
+/// restreamer was away when streamer's broadcast ended: the end counts when
+/// it belongs to this delivery, not to one before it.
+#[test]
+fn an_end_of_streamer_from_before_the_watch_counts_for_its_own_delivery() {
+    let t0 = epoch() + Duration::from_secs(3600);
+    let end = t0 - Duration::from_secs(300);
+    let moment = Duration::from_millis(1);
+    for (delivered_since, due) in [
+        (None, false),
+        (Some(end + moment), false),
+        (Some(end), true),
+        (Some(end - moment), true),
+    ] {
+        let mut t = Tracker::default();
+        let inputs = Inputs {
+            wanted: Some(false),
+            delivered_since,
+            ..stopped_at(end)
+        };
+        assert_eq!(t.due(t0, &inputs), None);
+        let said = t.due(t0 + SETTLE, &inputs);
+        assert_eq!(said.is_some(), due, "{delivered_since:?}");
+    }
+}
+
+/// The operator ends it and begins again before the publisher is back.
+#[test]
+fn a_broadcast_that_is_asked_for_again_has_no_end() {
+    let t0 = epoch();
+    let ended = Inputs {
+        wanted: Some(false),
+        ..stopped()
+    };
+    let again = Inputs {
+        obs_stopped_at: None,
+        wanted: Some(true),
+        ..stopped()
+    };
+    let mut t = Tracker::default();
+    t.publisher_connected();
+    assert_eq!(t.due(t0, &ended), None);
+    assert_eq!(t.due(t0 + SETTLE, &ended), Some(41));
+    assert!(t.accepted(41));
+    assert_eq!(t.due(t0 + SETTLE * 2, &again), None);
+    assert_eq!(t.due(t0 + SETTLE * 3, &again), None);
+    let ended_again = Inputs {
+        wanted: Some(false),
+        ..stopped_at(t0 + SETTLE * 4)
+    };
+    assert_eq!(t.due(t0 + SETTLE * 4, &ended_again), Some(41));
+    assert!(t.accepted(41), "another end, with a row of its own");
+}
+
 #[test]
 fn a_connected_ingest_is_never_an_end_and_starts_over() {
     let t0 = epoch();
@@ -188,7 +275,7 @@ async fn announce_posts_the_end_with_the_vps_token() {
         .expect(1)
         .mount(&vps)
         .await;
-    announce(&vps.uri(), "vps-token", 41).await.unwrap();
+    announce(&vps.uri(), "vps-token", Some(41)).await.unwrap();
 }
 
 #[tokio::test]
@@ -198,7 +285,9 @@ async fn an_old_vps_without_the_route_is_an_error() {
         .respond_with(ResponseTemplate::new(404))
         .mount(&vps)
         .await;
-    let err = announce(&vps.uri(), "vps-token", 41).await.unwrap_err();
+    let err = announce(&vps.uri(), "vps-token", Some(41))
+        .await
+        .unwrap_err();
     assert!(err.contains("404"), "{err}");
 }
 
@@ -240,7 +329,9 @@ async fn rig(obs: Option<ObsState>) -> Rig {
     let watch = SourceEndWatch {
         pool,
         inpoint: InpointState::new(),
-        obs: Arc::new(RwLock::new(obs.map(|s| Arc::new(ObsClient::with_state(s))))),
+        app: Arc::new(RwLock::new(
+            obs.map(|s| Arc::new(BroadcastClient::Fixed(s))),
+        )),
         audit_tx,
         vps_port: vps.address().port(),
         auto_stop: None,
@@ -393,4 +484,65 @@ fn a_resume_is_owed_once_per_connect_and_requeued_on_a_failed_read() {
     tracker.requeue_resume();
     assert!(tracker.take_resume(), "a re-queued resume was lost");
     assert!(!tracker.take_resume());
+}
+
+/// #488: with streamer the end comes from the state itself. An outage of its
+/// connection to us is no end; only what a person asked for is one.
+#[tokio::test]
+async fn a_wanted_end_in_streamer_is_announced_and_its_outage_is_not() {
+    use crate::streamer_test_server::{BOUND, MockStreamer, live, whole};
+    let mut streamer = MockStreamer::start().await;
+    let r = rig(None).await;
+    let mut config = rs_core::config::Config::for_testing();
+    config.broadcast.app = rs_core::broadcast::BroadcastApp::Streamer;
+    config.broadcast.streamer_url = streamer.url.clone();
+    let (ws_tx, mut events) = tokio::sync::broadcast::channel(16);
+    let (_switch, on) = tokio::sync::watch::channel(rs_core::rig::RigState::On);
+    let client = BroadcastClient::spawn(&config, ws_tx, on).unwrap();
+    *r.watch.app.write().await = Some(Arc::new(client));
+    let mut seen = async |wanted: bool, streaming: bool| {
+        let is_it = |e| matches!(e, rs_core::models::WsEvent::ObsStatus { wanted: Some(w), streaming: s, .. } if (w, s) == (wanted, streaming));
+        tokio::time::timeout(BOUND, async {
+            while !is_it(events.recv().await.unwrap()) {}
+        })
+        .await
+        .expect("streamer's state arrives");
+    };
+    Mock::given(method("POST"))
+        .and(path("/api/source"))
+        .and(body_json(serde_json::json!({ "ended_at_chunk_id": 3 })))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&r.vps)
+        .await;
+
+    let c = streamer.accept().await;
+    c.say.send(whole(1, live())).unwrap();
+    seen(true, true).await;
+    // It was live ten minutes ago: the end comes long after the outage began.
+    let mut tracker = Tracker::default();
+    let t0 = Instant::now() - Duration::from_secs(600);
+    r.watch.inpoint.set_connected(true);
+    r.watch.tick(&mut tracker, t0).await;
+    let broadcast = |rev: u64, broadcast: serde_json::Value| {
+        let set = serde_json::json!({ "broadcast": broadcast });
+        let change = serde_json::json!({ "type": "change", "rev": rev, "atMs": 0, "set": set });
+        c.say.send(change).unwrap();
+    };
+
+    // The connection to us is lost: chunks run out on the server, which
+    // shows the clip. Nothing is announced.
+    let retrying = serde_json::json!({ "on": true, "by": "companion", "state": "retrying" });
+    broadcast(2, retrying);
+    seen(true, false).await;
+    r.watch.inpoint.set_connected(false);
+    let gone = t0 + Duration::from_secs(60);
+    r.watch.tick(&mut tracker, gone).await;
+    assert_eq!(r.watch.tick(&mut tracker, gone + SETTLE).await, None);
+
+    // Minutes later it is still away, and a person ends it.
+    let end = serde_json::json!({ "on": false, "by": "page", "sinceMs": 1, "state": "off" });
+    broadcast(3, end);
+    seen(false, false).await;
+    assert_eq!(r.watch.tick(&mut tracker, Instant::now()).await, Some(3));
 }

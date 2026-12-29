@@ -24,34 +24,44 @@ pub struct StartStreamQuery {
     pub force: bool,
 }
 
+/// The status of a refused start, and why, for the operator. An empty text:
+/// the page shows the status.
+type Refusal = (StatusCode, String);
+
+fn bare(status: StatusCode) -> Refusal {
+    (status, String::new())
+}
+
 pub async fn start_stream(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<i64>,
     Query(query): Query<StartStreamQuery>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, Refusal> {
     // #463: switched off = nothing starts (no event flags, no VPS). Held for
     // the whole handler, so an off cannot land between the flags and the VPS.
     let _start_guard = state.rig.begin_delivery_start().map_err(|_| {
         tracing::warn!("start stream for event {id} refused: the service is off");
-        StatusCode::CONFLICT
+        let why = "Restreamer je práve vypnutý.".to_string();
+        (StatusCode::CONFLICT, why)
     })?;
     // Verify event exists
     let event = db::get_streaming_event_by_id(&state.pool, id)
         .await
         .map_err(|e| {
             error!("Failed to get event {id}: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
+            bare(StatusCode::INTERNAL_SERVER_ERROR)
         })?
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .ok_or_else(|| bare(StatusCode::NOT_FOUND))?;
 
     // Enforce single-event: check if any other event is active
     let all_events = db::list_streaming_events(&state.pool).await.map_err(|e| {
         error!("Failed to list events: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
+        bare(StatusCode::INTERNAL_SERVER_ERROR)
     })?;
     for evt in &all_events {
         if evt.id != id && (evt.receiving_activated || evt.delivering_activated) {
-            return Err(StatusCode::CONFLICT);
+            let why = format!("Ešte beží vysielanie „{}“. Najprv ho zastav.", evt.name);
+            return Err((StatusCode::CONFLICT, why));
         }
     }
 
@@ -63,7 +73,7 @@ pub async fn start_stream(
         .await
         .map_err(|e| {
             error!("Failed to read the delivery instance of event {id}: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
+            bare(StatusCode::INTERNAL_SERVER_ERROR)
         })?
         .filter(|inst| crate::delivery_helpers::is_delivery_or_spawning(&inst.status));
     if let Some(inst) = live {
@@ -78,7 +88,7 @@ pub async fn start_stream(
             .await
             .map_err(|e| {
                 error!("Failed to set the stream flags of event {id}: {e}");
-                StatusCode::INTERNAL_SERVER_ERROR
+                bare(StatusCode::INTERNAL_SERVER_ERROR)
             })?;
         return Ok(StatusCode::OK);
     }
@@ -88,7 +98,7 @@ pub async fn start_stream(
         .await
         .map_err(|e| {
             error!("Failed to start stream for event {id}: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
+            bare(StatusCode::INTERNAL_SERVER_ERROR)
         })?;
 
     // Clear stale chunks from prior sessions so buffer starts at 0%
@@ -149,6 +159,13 @@ pub async fn start_stream(
     // left the event activated with no VPS.
     if state.inpoint_state.ingest_skew_active() && !query.force {
         let skew_ms = state.inpoint_state.ingest_skew_ms();
+        let app = state.broadcast_app();
+        let why = format!(
+            "Zvuk a obraz {} sú rozídené o ~{} s. Reštartuj stream {}.",
+            app.from_it(),
+            (skew_ms.abs() as f64 / 1000.0).round(),
+            app.in_it()
+        );
         error!(
             event_id = id,
             skew_ms, "Refusing to start delivery VPS -- ingest A/V skew is active (#354)"
@@ -156,16 +173,12 @@ pub async fn start_stream(
         if let Err(e) = state.ws_tx.send(WsEvent::ActivityFeed {
             timestamp: chrono::Utc::now().to_rfc3339(),
             severity: "error".to_string(),
-            message: format!(
-                "Delivery VPS NOT started -- OBS audio/video sú rozídené o ~{} s. \
-                 Reštartuj stream v OBS.",
-                (skew_ms.abs() as f64 / 1000.0).round()
-            ),
+            message: format!("Delivery VPS NOT started -- {why}"),
             source: "delivery".to_string(),
         }) {
             tracing::debug!("No WS subscribers for ActivityFeed: {e}");
         }
-        return Err(StatusCode::BAD_REQUEST);
+        return Err((StatusCode::BAD_REQUEST, why));
     }
     if state.inpoint_state.ingest_skew_active() && query.force {
         rs_core::audit::record(

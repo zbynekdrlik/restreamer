@@ -222,7 +222,7 @@ impl DeliveryOrchestrator {
             instance_id,
             ended_for_secs = ended_for.as_secs(),
             trigger,
-            "source end: OBS stopped on purpose and nothing came back, stopping the \
+            "source end: the broadcast was ended on purpose and nothing came back, stopping the \
              delivery (#446)"
         );
         match self

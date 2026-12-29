@@ -6,6 +6,7 @@ pub mod av_gate;
 pub mod av_gate_driver;
 pub mod av_gate_handlers;
 pub mod av_gate_rig;
+pub mod broadcast_app;
 pub(crate) mod buffer_figure;
 pub(crate) mod cache_ttl;
 pub mod clock_skew_probe;
@@ -92,6 +93,10 @@ mod source_end_mark;
 pub mod state;
 pub mod status_summary;
 pub mod stream_handlers;
+mod streamer;
+mod streamer_state;
+#[cfg(test)]
+mod streamer_test_server;
 pub mod template_handlers;
 pub mod text_check;
 mod text_check_ai;
@@ -208,7 +213,7 @@ pub async fn serve(
             source_end::SourceEndWatch {
                 pool: state.pool.clone(),
                 inpoint: state.inpoint_state.clone(),
-                obs: Arc::clone(&state.obs_client),
+                app: Arc::clone(&state.broadcast_client),
                 audit_tx: state.audit_tx.clone(),
                 vps_port: 8000,
                 // #446: a deliberate stop that lasts the window stops the

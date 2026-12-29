@@ -25,10 +25,13 @@ pub fn IngestSkewBanner() -> impl IntoView {
         <Show when=move || active.get()>
             <div class="banner banner--critical" role="alert" data-testid="ingest-skew-banner">
                 {move || {
+                    let app = store.obs_status.get().app;
                     format!(
-                        "\u{1F534} Zvuk a obraz z OBS sú rozídené o ~{} s — reštartuj stream v OBS. \
+                        "\u{1F534} Zvuk a obraz {} sú rozídené o ~{} s — reštartuj stream {}. \
                          Kým to platí, delivery sa nedá spustiť (diváci by mali zvuk mimo obrazu).",
-                        secs.get()
+                        app.from_it(),
+                        secs.get(),
+                        app.in_it()
                     )
                 }}
             </div>

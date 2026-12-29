@@ -108,17 +108,17 @@ impl AvGateRig for AppRig {
         .await;
         match started {
             Ok(_) => {}
-            Err(StatusCode::CONFLICT) => {
+            Err((StatusCode::CONFLICT, _)) => {
                 return Err(StartEventError::Refused(
                     "another event is active".to_string(),
                 ));
             }
-            Err(StatusCode::NOT_FOUND) => {
+            Err((StatusCode::NOT_FOUND, _)) => {
                 return Err(StartEventError::Refused(format!(
                     "event {event_id} does not exist"
                 )));
             }
-            Err(status) => {
+            Err((status, _)) => {
                 return Err(StartEventError::Failed(format!(
                     "starting event {event_id} failed: HTTP {}",
                     status.as_u16()

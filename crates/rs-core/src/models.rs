@@ -306,6 +306,14 @@ pub enum WsEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stream_timecode: Option<String>,
         summary: String,
+        /// The application this is the state of (#488).
+        #[serde(default)]
+        app: crate::broadcast::BroadcastApp,
+        /// Whether the broadcast is asked for, where the application tells it
+        /// apart from `streaming` (streamer, #488): an outage is asked for
+        /// and does not go out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wanted: Option<bool>,
     },
     AuditAppended {
         id: i64,

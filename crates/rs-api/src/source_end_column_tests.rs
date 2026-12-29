@@ -38,7 +38,7 @@ async fn set_mark(r: &Rig, ago: chrono::Duration) {
 }
 
 async fn set_obs(r: &Rig, state: Option<ObsState>) {
-    *r.watch.obs.write().await = state.map(|s| Arc::new(ObsClient::with_state(s)));
+    *r.watch.app.write().await = state.map(|s| Arc::new(BroadcastClient::Fixed(s)));
 }
 
 /// OBS in `state`. A STOPPED is the operator's Stop (reached through
@@ -374,6 +374,81 @@ async fn a_reconnecting_or_unknown_obs_is_not_adopted_until_it_reports_stopped()
     r.watch.tick_at(&mut tracker, t0 + SETTLE * 4, wall1).await;
     assert_eq!(mark(&r).await.map(|m| m.at), Some(wall1));
     r.mock.verify().await;
+}
+
+/// streamer ended the broadcast while restreamer was away: the server is told
+/// and the window begins. Asked for again before the publisher is back, the
+/// end is cleared, so the delivery is not stopped under a new broadcast, and
+/// withdrawn from the server, where a gap is an outage again.
+#[tokio::test]
+async fn an_end_of_streamer_is_kept_until_it_is_asked_for_again() {
+    let r = rig(0).await;
+    let null = serde_json::json!({ "ended_at_chunk_id": null });
+    wiremock::Mock::given(wiremock::matchers::path("/api/source"))
+        .and(wiremock::matchers::body_json(&null))
+        .respond_with(wiremock::ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&r.mock)
+        .await;
+    let end = serde_json::json!({ "ended_at_chunk_id": 3 });
+    let after_the_delivery_began = Instant::now() + Duration::from_secs(10);
+    let streamer = |wanted: bool| ObsState {
+        connected: true,
+        wanted: Some(wanted),
+        stopped_deliberately: !wanted,
+        stopped_at: (!wanted).then_some(after_the_delivery_began),
+        ..ObsState::of(rs_core::broadcast::BroadcastApp::Streamer)
+    };
+    set_delivering_status(&r).await;
+    set_obs(&r, Some(streamer(false))).await;
+    let wall0 = Utc::now() + minutes(1);
+    let t0 = Instant::now() + Duration::from_secs(60);
+    let wall = |n: u32| wall0 + SETTLE * n;
+    let mut tracker = Tracker::default();
+    r.watch.tick_at(&mut tracker, t0, wall(0)).await;
+    let told = r.watch.tick_at(&mut tracker, t0 + SETTLE, wall(1)).await;
+    assert_eq!(told, Some(3));
+    assert_eq!(mark(&r).await.map(|m| m.at), Some(wall(1)));
+
+    set_obs(&r, Some(streamer(true))).await;
+    r.watch
+        .tick_at(&mut tracker, t0 + SETTLE * 2, wall(2))
+        .await;
+    assert_eq!(mark(&r).await, None);
+    for n in 3..6 {
+        r.watch
+            .tick_at(&mut tracker, t0 + SETTLE * n, wall(n))
+            .await;
+    }
+    let told = [&end, &null, &null].map(Clone::clone).to_vec();
+    assert_eq!(told_server(&r).await, told, "until the server takes it");
+
+    // Ended once more, with no new chunk in between.
+    set_obs(&r, Some(streamer(false))).await;
+    let told = r
+        .watch
+        .tick_at(&mut tracker, t0 + SETTLE * 6, wall(6))
+        .await;
+    assert_eq!(told, Some(3));
+    assert_eq!(mark(&r).await.map(|m| m.at), Some(wall(6)));
+
+    // Asked for again while restreamer was away: the row still says the end.
+    set_obs(&r, Some(streamer(true))).await;
+    let mut tracker = Tracker::default();
+    r.watch
+        .tick_at(&mut tracker, t0 + SETTLE * 7, wall(7))
+        .await;
+    assert_eq!(mark(&r).await, None);
+    let told = [&end, &null, &null, &end, &null].map(Clone::clone).to_vec();
+    assert_eq!(told_server(&r).await, told);
+}
+
+/// Everything the server was told about the end, in order.
+async fn told_server(r: &Rig) -> Vec<serde_json::Value> {
+    let requests = r.mock.received_requests().await.unwrap();
+    let ends = requests.iter().filter(|q| q.url.path() == "/api/source");
+    ends.map(|q| q.body_json().unwrap()).collect()
 }
 
 /// A publisher seen since the watch started: a later drop with OBS idle is

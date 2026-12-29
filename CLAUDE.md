@@ -71,7 +71,7 @@ Skills, open them yourself:
 
 Rules in `.claude/rules/`, loaded with matching files:
 
-- Ingest and time: av-time-model.md, av-skew-guard.md, ingest-runtime.md, process-stall-detector.md, rtmp-test-harness.md
+- Ingest and time: streamer-client.md, av-time-model.md, av-skew-guard.md, ingest-runtime.md, process-stall-detector.md, rtmp-test-harness.md
 - Delivery: hetzner-delivery-vps.md, push-death-survival.md, delivery-health-monitoring.md, output-watch.md, disk-cache-audit-bracket.md, deliberate-obs-stop.md, outage-notifier.md
 - Dashboard: leptos-ui.md, leptos-ownership.md, dashboard-status-banner.md, dashboard-status-banners.md, control-rooms.md, ui-usage-log.md
 - Access, HTTPS, config masking: access-control.md, dashboard-https.md

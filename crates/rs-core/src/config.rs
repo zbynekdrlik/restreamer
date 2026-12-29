@@ -21,6 +21,9 @@ pub struct Config {
     pub delivery: DeliveryConfig,
     #[serde(default)]
     pub obs: ObsConfig,
+    /// The application that sends the program: OBS or streamer (#488).
+    #[serde(default)]
+    pub broadcast: crate::broadcast::BroadcastConfig,
     #[serde(default)]
     pub notifications: NotificationsConfig,
     #[serde(default)]
@@ -35,6 +38,9 @@ pub struct Config {
     #[serde(default)]
     pub text_check: crate::text_check::TextCheckConfig,
 }
+
+/// The config as the settings page last saved it, shared by all who read it.
+pub type LiveConfig = std::sync::Arc<std::sync::RwLock<std::sync::Arc<Config>>>;
 
 /// YouTube A/V-gate session API (#357, `/api/v1/av-gate/session`).
 ///
@@ -674,7 +680,7 @@ impl Default for DeliveryConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -843,7 +849,7 @@ impl Config {
         if self.inpoint.skew_threshold_ms <= 0 {
             return Err("inpoint.skew_threshold_ms must be positive".to_string());
         }
-        Ok(())
+        self.broadcast.validate()
     }
 
     /// True when `s3.region` matches [`STANDARD_S3_REGION`]. A non-standard
@@ -882,6 +888,7 @@ impl Config {
                 enabled: false, // Disable in tests to avoid background connection attempts
                 ..ObsConfig::default()
             },
+            broadcast: crate::broadcast::BroadcastConfig::default(),
             notifications: NotificationsConfig::default(),
             stall_detector: StallDetectorSettings::default(),
             av_gate: AvGateConfig::default(),
@@ -909,6 +916,7 @@ impl Default for Config {
             api: ApiConfig::default(),
             delivery: DeliveryConfig::default(),
             obs: ObsConfig::default(),
+            broadcast: crate::broadcast::BroadcastConfig::default(),
             notifications: NotificationsConfig::default(),
             stall_detector: StallDetectorSettings::default(),
             av_gate: AvGateConfig::default(),

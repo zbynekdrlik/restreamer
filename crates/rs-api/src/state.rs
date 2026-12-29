@@ -5,14 +5,16 @@ use sqlx::SqlitePool;
 use tokio::sync::{broadcast, mpsc};
 
 use rs_core::audit::AuditRow;
-use rs_core::config::{Config, ObsConfig};
+use rs_core::broadcast::BroadcastApp;
+use rs_core::config::{Config, LiveConfig};
 use rs_core::log_buffer::LogBuffer;
 use rs_core::models::{InpointState, WsEvent};
 use rs_core::stable_since::StableSince;
 use rs_endpoint::metrics::UploadMetrics;
 
+use crate::broadcast_app::{BroadcastClient, SharedClient};
 use crate::delivery::DeliveryOrchestrator;
-use crate::obs::ObsClient;
+use crate::obs::ObsState;
 
 /// Cached delivery metrics from the last broadcast loop poll.
 /// Updated every 2 seconds by the delivery broadcast loop.
@@ -32,7 +34,7 @@ pub struct AppState {
     pub config: Arc<Config>,
     /// Mutable config reference that can be swapped by patch_config.
     /// Handlers that need the latest config after a patch should read from this.
-    pub config_live: Arc<std::sync::RwLock<Arc<Config>>>,
+    pub config_live: LiveConfig,
     pub ws_tx: broadcast::Sender<WsEvent>,
     pub config_path: Option<PathBuf>,
     pub log_buffer: LogBuffer,
@@ -49,8 +51,9 @@ pub struct AppState {
     /// Cached delivery status from the last broadcast loop poll.
     /// Allows instant initial load without hitting the VPS.
     pub cached_delivery: Arc<std::sync::RwLock<CachedDeliveryStatus>>,
-    /// OBS WebSocket client. Wrapped in RwLock to allow dynamic restart on config change.
-    pub obs_client: Arc<tokio::sync::RwLock<Option<Arc<ObsClient>>>>,
+    /// The client of the application that sends the program, OBS or streamer.
+    /// Wrapped in RwLock to allow dynamic restart on config change.
+    pub broadcast_client: SharedClient,
     /// Test hook: when true, S3 uploads are paused (simulates network outage).
     pub s3_upload_blocked: Arc<std::sync::atomic::AtomicBool>,
     /// Serializes S3 mutation operations (delete-event and clear-s3) so
@@ -158,15 +161,7 @@ impl AppState {
                 .with_disk_critical(Arc::clone(&disk_critical))
         });
         let rig = Arc::new(rs_core::rig::RigSwitch::new(rig_state));
-        let obs_client = if config.obs.enabled {
-            Some(Arc::new(ObsClient::spawn(
-                config.obs.clone(),
-                ws_tx.clone(),
-                rig.subscribe(),
-            )))
-        } else {
-            None
-        };
+        let client = BroadcastClient::spawn(&config, ws_tx.clone(), rig.subscribe());
         let config = Arc::new(config);
         let inpoint_state = InpointState::new();
         if let Some(orch) = &delivery {
@@ -186,7 +181,7 @@ impl AppState {
             inpoint_state,
             delivery_orchestrator: delivery.map(Arc::new),
             cached_delivery: Arc::new(std::sync::RwLock::new(CachedDeliveryStatus::default())),
-            obs_client: Arc::new(tokio::sync::RwLock::new(obs_client)),
+            broadcast_client: Arc::new(tokio::sync::RwLock::new(client.map(Arc::new))),
             s3_upload_blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             s3_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             upload_metrics: Arc::new(UploadMetrics::default()),
@@ -266,20 +261,23 @@ impl AppState {
         self
     }
 
-    /// Restart or stop the OBS WebSocket client based on new config.
-    /// Dropping the old client closes the command channel, which causes
-    /// the connection loop to exit cleanly.
-    pub async fn restart_obs_client(&self, obs_config: &ObsConfig) {
-        let mut guard = self.obs_client.write().await;
-        // Drop old client first (closes cmd channel → loop exits)
+    /// The application that sends the program in this house (#488).
+    pub fn broadcast_app(&self) -> BroadcastApp {
+        let config = self.config_live.read().unwrap_or_else(|p| p.into_inner());
+        config.broadcast.app
+    }
+
+    /// Put in the client that `config` asks for. Dropping the old one ends
+    /// its connection.
+    pub async fn restart_broadcast_client(&self, config: &Config) {
+        let mut guard = self.broadcast_client.write().await;
         *guard = None;
-        if obs_config.enabled {
-            *guard = Some(Arc::new(ObsClient::spawn(
-                obs_config.clone(),
-                self.ws_tx.clone(),
-                self.rig.subscribe(),
-            )));
-        }
+        // An open page learns at once whose state it shows from now on, also
+        // when there is no client that would say it.
+        let nothing = ObsState::of(config.broadcast.app);
+        let _ = self.ws_tx.send(nothing.to_ws_event());
+        *guard =
+            BroadcastClient::spawn(config, self.ws_tx.clone(), self.rig.subscribe()).map(Arc::new);
     }
 
     pub fn with_restart_channels(
