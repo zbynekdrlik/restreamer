@@ -126,6 +126,15 @@ pub enum ObsCommand {
 pub struct ObsClient {
     state: Arc<RwLock<ObsState>>,
     cmd_tx: mpsc::Sender<ObsCommand>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// The connection ends with its client, also while OBS is away and the loop
+/// only waits for the next attempt (#488).
+impl Drop for ObsClient {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl ObsClient {
@@ -141,11 +150,15 @@ impl ObsClient {
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
 
         let state_clone = Arc::clone(&state);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             obs_connection_loop(config, state_clone, ws_tx, cmd_rx, rig).await;
         });
 
-        Self { state, cmd_tx }
+        Self {
+            state,
+            cmd_tx,
+            task,
+        }
     }
 
     /// A client that only holds `state` (no connection): tests of code that
@@ -156,6 +169,7 @@ impl ObsClient {
         Self {
             state: Arc::new(RwLock::new(state)),
             cmd_tx,
+            task: tokio::spawn(async {}),
         }
     }
 
