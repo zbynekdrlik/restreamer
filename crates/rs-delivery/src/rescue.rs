@@ -154,8 +154,9 @@ pub async fn run_rescue_loop(
 pub enum OutageRescueOutcome {
     /// Stop signal fired while in rescue — consumer should return.
     Stop,
-    /// Rescue exited (refill complete or — in current scoped fix — never).
-    /// Consumer should reset its FLV normalizer and resume normal delivery.
+    /// Rescue exited: the buffer is refilled, or the source ended for good
+    /// and what is left of it is queued (#488). Consumer should reset its FLV
+    /// normalizer and resume normal delivery.
     Recovered,
 }
 
@@ -263,7 +264,7 @@ pub(crate) async fn run_outage_rescue(
     tail: Vec<Vec<u8>>,
 ) -> OutageRescueOutcome {
     let rescue_started = std::time::Instant::now();
-    let should_stop = push_outage(
+    let push = push_outage(
         alias,
         rescue_video_url,
         service_type,
@@ -276,11 +277,19 @@ pub(crate) async fn run_outage_rescue(
         proc,
         rust_pusher,
         tail,
-    )
-    .await;
-    if should_stop {
-        return OutageRescueOutcome::Stop;
-    }
+    );
+    // #488: the broadcast was ended during the outage and all of it is here:
+    // nothing will come back, so the clip has nothing to wait for. Only a
+    // rust endpoint knows the end; ffmpeg would only begin the clip anew.
+    let ended = tokio::select! {
+        should_stop = push => {
+            if should_stop {
+                return OutageRescueOutcome::Stop;
+            }
+            false
+        }
+        () = crate::source_end::until_all_is_here(buffer_state), if use_rust_pusher => true,
+    };
 
     // Review #1 (cont): reconstruct the rust_pusher so the consumer can
     // resume normal-delivery writes against a fresh `Session`
@@ -298,6 +307,13 @@ pub(crate) async fn run_outage_rescue(
         let mut s = stats.lock().await;
         s.delivery_mode = "normal".to_string();
         s.rescue_eta_secs = None;
+    }
+    if ended {
+        tracing::info!(
+            alias,
+            "Consumer: the source ended during its outage, playing it out"
+        );
+        return OutageRescueOutcome::Recovered;
     }
     let gap = rescue_started.elapsed().as_secs();
     crate::rescue_audit::emit_recovered(audit_ring, alias, gap);

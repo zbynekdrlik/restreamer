@@ -7,7 +7,9 @@
 //! alert. A chunk after the end (OBS published again; the sequence goes on
 //! per event) clears it, and the endpoints open a fresh publish.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use rs_core::audit::{Action, Severity, Source};
 use rs_core::endpoint_lifecycle::ENDED_DELIVERY_MODE;
@@ -15,6 +17,7 @@ use rs_rtmp_push::RtmpPusher;
 use tokio::sync::{mpsc, watch};
 
 use crate::audit_ring::{AuditRing, RingRowParts};
+use crate::buffer_state::BufferState;
 use crate::endpoint_stats::Stats;
 use crate::endpoint_task::PrefetchedChunk;
 use crate::pushable::{PushTarget, Pushable, build_endpoint_pusher};
@@ -80,6 +83,14 @@ impl SourceEnd {
 /// The end an endpoint that delivered `last_delivered` has played out to.
 pub fn reached(ended_at: Option<i64>, last_delivered: i64) -> Option<i64> {
     ended_at.filter(|&e| last_delivered >= e)
+}
+
+/// Until the source has ended and the endpoint has fetched all of it (#488).
+pub(crate) async fn until_all_is_here(buffer_state: &BufferState) {
+    let fetched = || buffer_state.highest_sent_chunk_id.load(Ordering::Relaxed);
+    while reached(buffer_state.source_end.ended_at(), fetched()).is_none() {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 }
 
 /// Whether `chunk_id` lies past the end of the source: a producer miss there
