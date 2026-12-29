@@ -27,9 +27,9 @@ use tokio::sync::broadcast;
 use crate::state::AppState;
 use crate::text_check_ai::{API_URL, Checker, MODEL, Problem};
 
-/// 2 API units per sign-in each time: with the 9 of stream-snv about 1 700 a
-/// day of 10,000.
-const TICK: Duration = Duration::from_secs(15 * 60);
+/// 15 minutes. 2 API units per sign-in each time: with the 9 of stream-snv
+/// about 1 700 a day of 10,000.
+const TICK: Duration = Duration::from_secs(900);
 
 /// Units of the day this check leaves alone: the health of a running broadcast
 /// is read from the same budget and comes first.
