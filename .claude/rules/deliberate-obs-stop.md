@@ -4,6 +4,7 @@ paths:
   - "crates/rs-api/src/obs.rs"
   - "crates/rs-delivery/src/source_end*.rs"
   - "crates/rs-delivery/src/api_source*.rs"
+  - "crates/rs-delivery/src/rescue.rs"
   - "crates/rs-delivery/src/fast_keepalive_escalation.rs"
   - "crates/rs-delivery/src/endpoint_producer.rs"
 ---
@@ -87,6 +88,13 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
    - A buffered endpoint resumes at the live edge with no cushion. Nothing
      rebuilds it within the event: the push never runs slower than real time
      (#424). Rescue used to hold it about 120 s first.
+
+5. **An end during an outage** (#488: the internet was away when the operator stopped, so the
+   last chunks and the announcement come late). `run_outage_rescue` leaves the clip, or the
+   silence, as soon as the endpoint has fetched everything up to the end
+   (`source_end::until_all_is_here`): too few chunks may be left to count as a refill, so the
+   clip would run until the auto-stop. It writes no `rescue_recovered`, nothing came back. An
+   ffmpeg endpoint knows no end and keeps its clip.
 
 ## Auto-stop after the end (#446, owner decision 6.12.2026)
 
