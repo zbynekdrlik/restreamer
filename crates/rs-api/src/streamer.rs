@@ -153,11 +153,9 @@ async fn keep_listening(
     let url = format!("{}/api/v1/ws", base.replacen("http", "ws", 1));
     let mut said = String::new();
     loop {
-        if *rig.borrow() == RigState::Off {
-            info!("streamer: service switched off, not connecting until it is on");
-            if !wait_for_state(&mut rig, RigState::On).await {
-                return;
-            }
+        // No attempt at all while the service is switched off.
+        if !wait_for_state(&mut rig, RigState::On).await {
+            return;
         }
         let mut off = rig.clone();
         let why = tokio::select! {
