@@ -167,6 +167,8 @@ pub(crate) struct YtState {
     pub reusable: AtomicBool,
     /// Popped per `liveStreams?id=` call; the last entry repeats.
     pub stream_status: StdMutex<VecDeque<String>>,
+    /// How often the status of the stream was read.
+    pub status_reads: AtomicU32,
     pub life: StdMutex<String>,
     /// The life cycle a successful `transition live` lands in.
     pub live_lands_as: StdMutex<String>,
@@ -188,6 +190,7 @@ impl Default for YtState {
             stream_title: StdMutex::new("e2e rtmp".to_string()),
             reusable: AtomicBool::new(true),
             stream_status: StdMutex::new(VecDeque::from(["active".to_string()])),
+            status_reads: AtomicU32::new(0),
             life: StdMutex::new("ready".to_string()),
             live_lands_as: StdMutex::new("live".to_string()),
             video: StdMutex::new("succeeded".to_string()),
@@ -267,6 +270,7 @@ pub(crate) async fn fake_youtube(state: Arc<YtState>) -> MockServer {
             if st.fails("stream") {
                 return api_error("backendError");
             }
+            st.status_reads.fetch_add(1, Ordering::SeqCst);
             let status = next(&st.stream_status);
             ResponseTemplate::new(200)
                 .set_body_json(json!({"items": [{"status": {"streamStatus": status}}]}))
