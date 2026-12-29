@@ -369,3 +369,111 @@ async fn an_outage_without_the_clip_is_silent_and_recovers() {
     let _ = stop_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
 }
+
+/// The source ends while its outage lasts: the internet was away when the
+/// operator stopped, or streamer had lost its connection to us (#488).
+async fn an_end_during_an_outage(clip: bool) {
+    tokio::time::pause();
+    let ring = AuditRing::new(2000);
+    let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
+    let bs = Arc::new(BufferState::new());
+    bs.outage_clip.store(clip, Ordering::Relaxed);
+    let available = Arc::new(AtomicI64::new(3));
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(endpoint_loop(
+        GrowingFetcher {
+            available: Arc::clone(&available),
+            hole: None,
+        },
+        MockProcessFactory::new(),
+        rust_endpoint("yt", false),
+        1,
+        0,
+        stop_rx,
+        stats.clone(),
+        None,
+        Arc::clone(&bs),
+        Some(Arc::clone(&ring)),
+    ));
+    assert!(
+        until(|| actions(&ring).contains(&Action::RescueActivated)).await,
+        "{:?}",
+        actions(&ring)
+    );
+
+    // Its last two chunks are not here yet: the outage goes on.
+    assert!(bs.source_end.announce(5));
+    for _ in 0..300 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    let shown = if clip { "rescue" } else { "silent" };
+    assert_eq!(stats.lock().await.delivery_mode, shown);
+
+    // Too few to count as a source that is back, but there will be no more.
+    available.store(5, Ordering::Relaxed);
+    assert!(
+        until(|| actions(&ring).contains(&Action::EndpointSourceEnded)).await,
+        "the clip goes on after the end: {:?}",
+        actions(&ring)
+    );
+    assert_eq!(stats.lock().await.delivery_mode, "ended");
+    assert!(
+        !actions(&ring).contains(&Action::RescueRecovered),
+        "nothing came back, so nobody is told so"
+    );
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+}
+
+#[tokio::test]
+async fn an_end_during_an_outage_ends_the_clip() {
+    an_end_during_an_outage(true).await;
+}
+
+#[tokio::test]
+async fn an_end_during_a_silent_outage_ends_it() {
+    an_end_during_an_outage(false).await;
+}
+
+/// The old ffmpeg output knows no end, it would only begin the clip anew.
+#[tokio::test]
+async fn an_output_through_ffmpeg_keeps_its_clip() {
+    tokio::time::pause();
+    let ring = AuditRing::new(2000);
+    let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
+    let bs = Arc::new(BufferState::new());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let handle = tokio::spawn(endpoint_loop(
+        GrowingFetcher {
+            available: Arc::new(AtomicI64::new(3)),
+            hole: None,
+        },
+        MockProcessFactory::new(),
+        EndpointConfig {
+            pusher: PusherKind::Ffmpeg,
+            ..rust_endpoint("old", false)
+        },
+        1,
+        0,
+        stop_rx,
+        stats.clone(),
+        None,
+        Arc::clone(&bs),
+        Some(Arc::clone(&ring)),
+    ));
+    assert!(until(|| actions(&ring).contains(&Action::RescueActivated)).await);
+    assert!(bs.source_end.announce(3));
+    for _ in 0..600 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(stats.lock().await.delivery_mode, "rescue");
+    let rescues = actions(&ring);
+    let rescues = rescues.iter().filter(|a| **a == Action::RescueActivated);
+    assert_eq!(rescues.count(), 1, "the same clip, never begun anew");
+
+    let _ = stop_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+}
