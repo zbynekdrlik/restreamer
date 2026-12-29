@@ -18,7 +18,7 @@ It is one Rust workspace: `crates/` (13 crates), `src-tauri/` (the desktop app) 
 
 ## Limits that hold for every change
 
-- **OBS on both boxes belongs to camera-box.** Restreamer may start and stop streaming and read the state, nothing else (owner, 30.8.2026). Report OBS problems to camera-box.
+- **OBS on both boxes belongs to camera-box**, the project called `mediabox` since 29.12.2026 (repo `zbynekdrlik/mediabox`, peer name `mediabox`; our texts, job and file names keep the old word). Restreamer may start and stop streaming and read the state, nothing else (owner, 30.8.2026). Report OBS problems to camera-box.
 - **The dashboard window is always there for the operator:** a normal window in the user's session, maximised, never closed or hidden. On Linux it is the user unit `restreamer`, on Windows the scheduled task `RestreamerGUI`. Never run production with `--headless`.
 - **The API is reachable from the internet through a tunnel**, so a request from `127.0.0.1` is not proof of a local caller. `crates/rs-api/src/access.rs` guards every route; do not add your own check.
 - **Every new `Config` field needs an entry in `CONFIG_INVENTORY`**, masked unless it clearly is no credential; a test fails without it. Credentials have leaked through the config API before.

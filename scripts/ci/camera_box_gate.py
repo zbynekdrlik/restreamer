@@ -29,7 +29,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
-CAMERA_BOX = "zbynekdrlik/camera-box"
+# The project camera-box is called mediabox since 29.12.2026; job, file and secret names here keep the old word.
+CAMERA_BOX = "zbynekdrlik/mediabox"
 WORKFLOW = "full-path-e2e.yml"
 ARTIFACT = "recording-e2e-full-path"
 # camera-box's job concludes on the rig too, so a failure can still carry a real verdict.

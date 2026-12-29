@@ -63,7 +63,7 @@ What to do:
 
 1. Read the failure line; do not touch OBS.
 2. Tell camera-box: a comment on the restreamer ticket that hit it plus a camera-box ticket
-   (cross-repo: `gh issue create -R zbynekdrlik/camera-box` from the supervisor), naming the
+   (cross-repo: `gh issue create -R zbynekdrlik/mediabox` from the supervisor), naming the
    exact `<what>` and the run URL.
 3. Re-run the failed job (`gh run rerun <id> --failed`) once camera-box reports the rig is back in
    TEST mode, or work on something else meanwhile.
