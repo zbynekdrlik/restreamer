@@ -6,8 +6,8 @@ license.workspace = true
 
 [dependencies]
 rtmp = { workspace = true }
-bytesio = "0.3"
-xflv = "0.4"
+bytesio = "=0.3.4"
+xflv = "=0.4.4"
 tokio = { workspace = true, features = ["full"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }

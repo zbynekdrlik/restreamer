@@ -76,9 +76,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Hashing
 md-5 = "0.10"
 
-# RTMP (xiu ecosystem)
+# RTMP (xiu ecosystem). `rtmp` is exact, as `bytesio` and `xflv` are in
+# rs-rtmp-push: streamer takes that crate as a git dependency (#489), our
+# Cargo.lock does not travel with it, and rtmp 0.6.7 has another API.
 streamhub = "0.2"
-rtmp = "0.6"
+rtmp = "=0.6.5"
 
 # Logging bridge (xiu crates use `log`, we use `tracing`)
 log = "0.4"
