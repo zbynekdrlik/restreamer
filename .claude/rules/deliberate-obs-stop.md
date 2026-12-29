@@ -91,10 +91,13 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
 
 5. **An end during an outage** (#488: the internet was away when the operator stopped, so the
    last chunks and the announcement come late). `run_outage_rescue` leaves the clip, or the
-   silence, as soon as the endpoint has fetched everything up to the end
-   (`source_end::until_all_is_here`): too few chunks may be left to count as a refill, so the
-   clip would run until the auto-stop. It writes no `rescue_recovered`, nothing came back. An
-   ffmpeg endpoint knows no end and keeps its clip.
+   silence, once the end has stood for a minute and the endpoint has fetched everything up to
+   it (`source_end::until_it_is_over`): too few chunks may be left to count as a refill, so the
+   clip would run until the auto-stop. The minute is for a false start (begun anew, stopped at
+   once, begun again): only the clip's own exit brings the full buffer back. It writes
+   `endpoint_source_ended` on leaving, not `rescue_recovered`: nothing came back, but the alert
+   of this outage must close, or the next one counts as a repeat. An ffmpeg endpoint knows no
+   end and keeps its clip.
 
 ## Auto-stop after the end (#446, owner decision 6.12.2026)
 

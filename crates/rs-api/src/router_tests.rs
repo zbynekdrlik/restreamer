@@ -84,6 +84,14 @@ mod stream_tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::CONFLICT);
+        let why = axum::body::to_bytes(response.into_body(), 1 << 12).await;
+        assert_eq!(
+            why.unwrap(),
+            format!(
+                "Ešte beží vysielanie „{}“. Najprv ho zastav.",
+                events[0].name
+            )
+        );
     }
 
     #[tokio::test]

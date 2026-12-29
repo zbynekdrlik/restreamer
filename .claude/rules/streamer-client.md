@@ -19,7 +19,8 @@ What is missing in its API becomes a ticket there.
 - **Its end needs no disconnect at the same time**, unlike a stop of OBS (`source_end.rs`,
   `Inputs::wanted`): a person may end it minutes into an outage, or while restreamer is away. It
   is refused only when it is older than the publisher that dropped, or than the delivery. Asked
-  for again before the publisher is back, the stored end is cleared.
+  for again before the publisher is back, the stored end is cleared and the server is told
+  `{"ended_at_chunk_id": null}` until it takes it: a gap is an outage again.
 - **Names decide what streamer allows.** `restreamer-page` (a press on our page) must stand among
   the people in streamer's settings (`--people`), everything else goes on as `restreamer-ci`, a
   tool: it begins and ends a broadcast only with TEST on the air.

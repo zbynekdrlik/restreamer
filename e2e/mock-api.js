@@ -416,7 +416,7 @@ app.post("/api/v1/events/:id/start-stream", (req, res) => {
     (e) => e.id !== id && (e.receiving_activated || e.delivering_activated),
   );
   if (conflict) {
-    return res.status(409).json({ error: "another event is active" });
+    return res.status(409).send(`Ešte beží vysielanie „${conflict.name}“. Najprv ho zastav.`);
   }
   // #354: mirrors the REAL backend's ingest-skew gate on this same endpoint
   // (stream_handlers::start_stream) -- the operator dashboard's Start

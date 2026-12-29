@@ -65,6 +65,28 @@ async fn the_announced_end_reaches_the_events_endpoints() {
 }
 
 #[tokio::test]
+async fn an_end_is_withdrawn_only_by_an_explicit_null() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (state, cache) = initialised(tmp.path()).await;
+    let end = serde_json::json!({ "ended_at_chunk_id": 5 });
+    post(Arc::clone(&state), end).await;
+
+    // axum answers a body that does not fit in plain text.
+    let req = Request::post("/api/source")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from("{}"))
+        .unwrap();
+    let resp = crate::api::router(Arc::clone(&state)).oneshot(req).await;
+    assert_eq!(resp.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(cache.source_end.ended_at(), Some(5));
+
+    let (status, _) = post(state, serde_json::json!({ "ended_at_chunk_id": null })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cache.source_end.ended_at(), None);
+}
+
+#[tokio::test]
 async fn an_announcement_the_source_already_outran_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let (state, cache) = initialised(tmp.path()).await;

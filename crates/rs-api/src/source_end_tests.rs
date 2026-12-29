@@ -275,7 +275,7 @@ async fn announce_posts_the_end_with_the_vps_token() {
         .expect(1)
         .mount(&vps)
         .await;
-    announce(&vps.uri(), "vps-token", 41).await.unwrap();
+    announce(&vps.uri(), "vps-token", Some(41)).await.unwrap();
 }
 
 #[tokio::test]
@@ -285,7 +285,9 @@ async fn an_old_vps_without_the_route_is_an_error() {
         .respond_with(ResponseTemplate::new(404))
         .mount(&vps)
         .await;
-    let err = announce(&vps.uri(), "vps-token", 41).await.unwrap_err();
+    let err = announce(&vps.uri(), "vps-token", Some(41))
+        .await
+        .unwrap_err();
     assert!(err.contains("404"), "{err}");
 }
 

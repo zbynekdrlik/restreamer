@@ -102,6 +102,17 @@ test("what streamer refuses stands on the page until the next press", async ({ p
   await expect.poll(async () => (await commands(request)).length).toBe(3);
 });
 
+test("a refused start of the delivery says why", async ({ page }) => {
+  allowed.push(/Failed to load resource.*409/);
+  // Another person began another event a moment ago.
+  const body = "Ešte beží vysielanie „Skúška“. Najprv ho zastav.";
+  await page.route("**/events/1/start-stream", (route) => route.fulfill({ status: 409, body }));
+  await page.goto("/");
+  await page.getByTestId("event-selector").selectOption("1");
+  await page.getByTestId("start-delivering").click();
+  await expect(page.getByTestId("action-error")).toContainText(`Spustenie sa nepodarilo: ${body}`);
+});
+
 test("OBS stays as it was", async ({ page, request }) => {
   await page.goto("/");
   await waitForWsClient(page, request);

@@ -68,6 +68,9 @@ struct Announce {
     /// (the websocket is gone at the announcing tick) still stopped on purpose.
     deliberate_seen: bool,
     announced: Option<i64>,
+    /// The broadcast is asked for again (streamer, #488), and the VPS still
+    /// holds the end: told every tick until it knows.
+    withdraw: bool,
 }
 
 /// The source end an instance's row is to hold (#446).
@@ -113,6 +116,7 @@ impl Tracker {
         self.stop.disconnected_since = None;
         self.stop.deliberate_seen = false;
         self.stop.announced = None;
+        self.stop.withdraw = false;
     }
 
     /// No publisher is connected (the next connect is a new one).
@@ -192,7 +196,7 @@ impl Tracker {
         s.deliberate_seen |= i.obs_connected && stop_caused_it;
         if i.wanted == Some(true) {
             s.deliberate_seen = false;
-            s.announced = None;
+            s.withdraw |= s.announced.take().is_some();
         }
         if now.saturating_duration_since(since) < SETTLE
             || !s.deliberate_seen
@@ -207,13 +211,19 @@ impl Tracker {
     /// The VPS accepted `chunk` as the end. Returns whether this is the
     /// first announcement of this stop (the one that is recorded).
     pub fn accepted(&mut self, chunk: i64) -> bool {
+        self.stop.withdraw = false;
         self.stop.announced.replace(chunk).is_none()
     }
 }
 
-/// `POST {vps}/api/source {ended_at_chunk_id}`. An old VPS without the route
+/// `POST {vps}/api/source {ended_at_chunk_id}`; `None` withdraws the end. An
+/// old VPS without the route
 /// answers 404: it keeps the pre-#408 behaviour, and the error is logged.
-pub async fn announce(vps_base_url: &str, auth_token: &str, ended_at: i64) -> Result<(), String> {
+pub async fn announce(
+    vps_base_url: &str,
+    auth_token: &str,
+    ended_at: Option<i64>,
+) -> Result<(), String> {
     let resp = reqwest::Client::new()
         .post(format!("{vps_base_url}/api/source"))
         .bearer_auth(auth_token)
@@ -332,14 +342,27 @@ impl SourceEndWatch {
                 mark = self.reconcile_mark(tracker, instance.id).await.ok()?;
             }
         }
-        if mark.is_some() && obs.wanted == Some(true) {
-            info!(
-                event = event.id,
-                instance = instance.id,
-                "source end: the broadcast is asked for again, clearing the end"
-            );
-            tracker.want(event.id, instance.id, None);
-            mark = self.reconcile_mark(tracker, instance.id).await.ok()?;
+        let base = format!("http://{}:{}", instance.ipv4, self.vps_port);
+        if obs.wanted == Some(true) {
+            if mark.is_some() {
+                info!(
+                    event = event.id,
+                    instance = instance.id,
+                    "source end: the broadcast is asked for again, clearing the end"
+                );
+                tracker.stop.withdraw = true;
+                tracker.want(event.id, instance.id, None);
+                mark = self.reconcile_mark(tracker, instance.id).await.ok()?;
+            }
+            if tracker.stop.withdraw {
+                match announce(&base, &instance.auth_token, None).await {
+                    Ok(()) => tracker.stop.withdraw = false,
+                    Err(e) => warn!(
+                        event = event.id,
+                        "source end: withdrawing it from the VPS failed: {e}"
+                    ),
+                }
+            }
         }
         if mark.is_none()
             && self.auto_stop.is_some()
@@ -367,8 +390,7 @@ impl SourceEndWatch {
             }
         }
         let ended_at = due?;
-        let base = format!("http://{}:{}", instance.ipv4, self.vps_port);
-        if let Err(e) = announce(&base, &instance.auth_token, ended_at).await {
+        if let Err(e) = announce(&base, &instance.auth_token, Some(ended_at)).await {
             warn!(
                 event = event.id,
                 ended_at, "source end: announcing to the VPS failed: {e}"

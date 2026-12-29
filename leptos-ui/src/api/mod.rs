@@ -311,7 +311,7 @@ async fn http_post(path: &str) -> Result<(), String> {
         .await
         .map_err(|e| format!("HTTP error: {e}"))?;
     if !resp.ok() {
-        return Err(format!("HTTP {}", resp.status()));
+        return Err(refusal(&resp).await);
     }
     Ok(())
 }

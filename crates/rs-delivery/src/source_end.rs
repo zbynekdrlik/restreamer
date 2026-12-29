@@ -65,6 +65,12 @@ impl SourceEnd {
         true
     }
 
+    /// The broadcast is asked for again before a chunk of it is here
+    /// (streamer, #488): the source has no end, so a gap is an outage.
+    pub fn withdraw(&self) {
+        self.lock().ended_at = None;
+    }
+
     /// The announced last chunk, while the source is stopped.
     pub fn ended_at(&self) -> Option<i64> {
         self.lock().ended_at
