@@ -29,7 +29,7 @@ impl UploadFault {
     }
 
     /// Whether this chunk is the one to hold. Exactly one is.
-    pub(crate) fn take_hold(&self) -> bool {
+    pub fn take_hold(&self) -> bool {
         self.hold_next.swap(false, Ordering::Relaxed)
     }
 }

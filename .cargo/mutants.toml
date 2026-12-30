@@ -88,6 +88,8 @@ exclude_re = [
     "connect_and_run",
     # #408: the 2 s loop around the tested `SourceEndWatch::tick`.
     "SourceEndWatch::run",
+    # #459: the 2 s loop around the tested `ChunkDirectWatch::tick`.
+    "ChunkDirectWatch::run",
     # #368: std::fs::File is unbuffered, so DailyLogFile's flush (a
     # delegation to File::flush, a no-op) has only the equivalent mutant
     # `Ok(())`.

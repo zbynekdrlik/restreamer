@@ -196,3 +196,26 @@ async fn an_older_server_is_left_alone() {
     r.uploaded(1).await;
     assert_eq!(r.watch.tick(LATER_MS).await, Vec::<i64>::new());
 }
+
+/// The faults the CI tests make reach the uploader's own flags.
+#[tokio::test]
+async fn the_test_hooks_set_the_faults_of_the_uploader() {
+    use axum::extract::State;
+    use axum::http::StatusCode;
+
+    let fault = std::sync::Arc::new(rs_endpoint::upload_fault::UploadFault::default());
+    let pool = db::create_memory_pool().await.unwrap();
+    db::run_migrations(&pool).await.unwrap();
+    let (ws_tx, _) = tokio::sync::broadcast::channel(16);
+    let (audit_tx, _audit_rx) = tokio::sync::mpsc::channel(16);
+    let state = crate::state::AppState::new(pool, Default::default(), ws_tx, audit_tx)
+        .with_upload_fault(std::sync::Arc::clone(&fault));
+
+    let done = crate::handlers::test_s3_block(State(state.clone())).await;
+    assert_eq!((done, fault.is_blocked()), (StatusCode::OK, true));
+    let done = crate::handlers::test_s3_unblock(State(state.clone())).await;
+    assert_eq!((done, fault.is_blocked()), (StatusCode::OK, false));
+    assert!(!fault.take_hold());
+    let done = crate::handlers::test_s3_hold_next(State(state)).await;
+    assert_eq!((done, fault.take_hold()), (StatusCode::OK, true));
+}

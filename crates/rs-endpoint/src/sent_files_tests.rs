@@ -24,6 +24,17 @@ async fn a_chunk_that_was_never_here_is_not_found() {
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
 }
 
+/// A disk that cannot be read is told as such, not as a chunk that is gone.
+#[tokio::test]
+async fn another_error_of_the_disk_is_not_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    // A folder cannot be read like a file, and a file is no folder.
+    let err = read(dir.path()).await.unwrap_err();
+    assert_ne!(err.kind(), io::ErrorKind::NotFound);
+    std::fs::write(dir.path().join(DIR), "").unwrap();
+    assert!(sweep(dir.path(), SystemTime::now()).await.is_err());
+}
+
 #[tokio::test]
 async fn the_sweep_deletes_only_what_was_uploaded_long_enough_ago() {
     let dir = tempfile::tempdir().unwrap();
