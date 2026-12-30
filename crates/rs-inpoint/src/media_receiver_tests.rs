@@ -151,10 +151,10 @@ async fn publish_during_stall_is_not_lost_and_next_republish_joins_immediately()
     // start_new_session() clears the ingest-skew latch, which makes the
     // re-anchor observable from outside the receiver.
     let sink = Arc::new(FlvChunkSink::new_null().with_ingest_state(state.clone(), 2_000));
-    let receiver = MediaReceiver::new(event_rx, hub_tx, sink, state.clone());
+    let mut receiver = MediaReceiver::new(event_rx, hub_tx, sink, state.clone());
     let (slot, mut log_rx) = spawn_programmable_hub(hub_rx);
     let id = test_identifier();
-    let _run = tokio::spawn(receiver.run());
+    let _run = tokio::spawn(async move { receiver.run().await });
 
     // P1: first publisher, one frame, then it stalls (process freeze).
     let tx1 = publish(&slot, &event_tx, &id);
@@ -209,7 +209,7 @@ async fn lagged_broadcast_does_not_end_run() {
     let _wd = watchdog("lagged_broadcast_does_not_end_run");
     let (event_tx, event_rx) = tokio::sync::broadcast::channel(16);
     let (hub_tx, hub_rx) = tokio::sync::mpsc::unbounded_channel();
-    let receiver = MediaReceiver::new(
+    let mut receiver = MediaReceiver::new(
         event_rx,
         hub_tx,
         Arc::new(FlvChunkSink::new_null()),
@@ -217,7 +217,7 @@ async fn lagged_broadcast_does_not_end_run() {
     );
     let (slot, mut log_rx) = spawn_programmable_hub(hub_rx);
     let id = test_identifier();
-    let run = tokio::spawn(receiver.run());
+    let run = tokio::spawn(async move { receiver.run().await });
 
     // Overflow the 16-slot broadcast ring before the receiver reads once.
     for i in 0..40 {
@@ -255,9 +255,9 @@ fn running_receiver(
 ) {
     let (event_tx, event_rx) = tokio::sync::broadcast::channel(16);
     let (hub_tx, hub_rx) = tokio::sync::mpsc::unbounded_channel();
-    let receiver = MediaReceiver::new(event_rx, hub_tx, sink, state);
+    let mut receiver = MediaReceiver::new(event_rx, hub_tx, sink, state);
     let (slot, log_rx) = spawn_programmable_hub(hub_rx);
-    tokio::spawn(receiver.run());
+    tokio::spawn(async move { receiver.run().await });
     (event_tx, slot, log_rx)
 }
 
@@ -331,7 +331,7 @@ async fn unanswered_subscribe_times_out_and_is_retried() {
     let _wd = watchdog("unanswered_subscribe_times_out_and_is_retried");
     let (event_tx, event_rx) = tokio::sync::broadcast::channel(16);
     let (hub_tx, mut hub_rx) = tokio::sync::mpsc::unbounded_channel();
-    let receiver = MediaReceiver::new(
+    let mut receiver = MediaReceiver::new(
         event_rx,
         hub_tx,
         Arc::new(FlvChunkSink::new_null()),
@@ -349,7 +349,7 @@ async fn unanswered_subscribe_times_out_and_is_retried() {
             }
         }
     });
-    tokio::spawn(receiver.run());
+    tokio::spawn(async move { receiver.run().await });
 
     event_tx
         .send(BroadcastEvent::Publish {
@@ -421,14 +421,14 @@ async fn closed_hub_channel_ends_run_with_error() {
     let state = InpointState::new();
     let (event_tx, event_rx) = tokio::sync::broadcast::channel(16);
     let (hub_tx, hub_rx) = tokio::sync::mpsc::unbounded_channel();
-    let receiver = MediaReceiver::new(
+    let mut receiver = MediaReceiver::new(
         event_rx,
         hub_tx,
         Arc::new(FlvChunkSink::new_null()),
         state.clone(),
     );
     let (slot, mut log_rx) = spawn_programmable_hub(hub_rx);
-    let run = tokio::spawn(receiver.run());
+    let run = tokio::spawn(async move { receiver.run().await });
 
     let tx = publish(&slot, &event_tx, &test_identifier());
     next_accepted(&mut log_rx, Duration::from_secs(5))
@@ -591,13 +591,13 @@ async fn unreachable_hub_is_retried_then_given_up() {
     let (event_tx, event_rx) = tokio::sync::broadcast::channel(16);
     let (hub_tx, hub_rx) = tokio::sync::mpsc::unbounded_channel();
     drop(hub_rx);
-    let receiver = MediaReceiver::new(
+    let mut receiver = MediaReceiver::new(
         event_rx,
         hub_tx,
         Arc::new(FlvChunkSink::new_null()),
         state.clone(),
     );
-    tokio::spawn(receiver.run());
+    tokio::spawn(async move { receiver.run().await });
     event_tx
         .send(BroadcastEvent::Publish {
             identifier: test_identifier(),
@@ -621,14 +621,14 @@ async fn a_stalled_subscription_is_unsubscribed_from_the_hub() {
     let _wd = watchdog("a_stalled_subscription_is_unsubscribed_from_the_hub");
     let (event_tx, event_rx) = tokio::sync::broadcast::channel(16);
     let (hub_tx, hub_rx) = tokio::sync::mpsc::unbounded_channel();
-    let receiver = MediaReceiver::new(
+    let mut receiver = MediaReceiver::new(
         event_rx,
         hub_tx,
         Arc::new(FlvChunkSink::new_null()),
         InpointState::new(),
     );
     let (slot, mut log_rx, mut unsubscribed) = spawn_recording_hub(hub_rx);
-    tokio::spawn(receiver.run());
+    tokio::spawn(async move { receiver.run().await });
 
     let tx = publish(&slot, &event_tx, &test_identifier());
     let first = next_accepted(&mut log_rx, Duration::from_secs(5))

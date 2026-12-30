@@ -279,7 +279,7 @@ impl MediaReceiver {
 
     /// Run the media receiver loop until the hub's broadcast channel closes,
     /// which is returned as an error so the RTMP server is restarted.
-    pub async fn run(mut self) -> Result<(), InpointError> {
+    pub async fn run(&mut self) -> Result<(), InpointError> {
         info!("Media receiver started, waiting for RTMP publishers");
 
         loop {
@@ -799,7 +799,7 @@ impl MediaReceiver {
 
     /// End the current published-stream session: mark the inpoint
     /// disconnected and audit it. No-op without a session.
-    async fn end_session(&mut self, reason: &'static str) {
+    pub(crate) async fn end_session(&mut self, reason: &'static str) {
         let Some(s) = self.session.take() else {
             return;
         };

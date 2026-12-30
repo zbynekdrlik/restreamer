@@ -53,6 +53,12 @@ app-wide runtime, two ~5-7 s stalls on 2026-10-04 cost 416 frames.
   then hung forever, and `stop_shuts_the_ingest_runtime_down` timed out
   about 1 run in 12 on dev2. Never subscribe to a stop signal lazily inside
   a task that someone else spawns and then awaits.
+- **The sessions end with the server that accepted them (#491).** Each runs in
+  its own task and ends when the `watch` sender in `serve` is dropped. They
+  used to live on: the publisher sent into a hub that was gone, saw no error
+  and never came to the next server, while `is_connected()` stayed true. No
+  `JoinSet`: an abort drops the session on the ingest thread (see
+  `retire_session`).
 - `RtmpServer::serve`'s own `flush()` runs on the ingest runtime when the
   server stops. The loop's `flush()` afterwards (main runtime) finds the
   buffer empty.
