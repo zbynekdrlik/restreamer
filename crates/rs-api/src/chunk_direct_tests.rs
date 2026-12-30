@@ -196,6 +196,41 @@ async fn a_chunk_two_others_passed_is_still_on_its_way() {
     assert_eq!(r.watch.tick(LATER_MS).await, vec![1]);
 }
 
+/// OBS stops, so there are no three later chunks: one is enough when the
+/// upload has hung for 20 s.
+#[tokio::test]
+async fn the_last_chunks_before_a_stop_do_not_wait_for_later_ones() {
+    let mut r = rig().await;
+    let (row, _) = r.chunk(1).await;
+    db::record_upload_attempt(&r.watch.pool, row, UPLOADED_MS)
+        .await
+        .unwrap();
+    r.server_misses(&[1]).await;
+    r.server_takes(1).await;
+    let hung = UPLOADED_MS + 20_000;
+    assert_eq!(
+        r.watch.tick(hung).await,
+        Vec::<i64>::new(),
+        "nothing passed it, the line may be down"
+    );
+    r.uploaded(2).await;
+    assert_eq!(r.watch.tick(hung - 1).await, Vec::<i64>::new());
+    assert_eq!(r.watch.tick(hung).await, vec![1]);
+}
+
+/// Its upload was given up, so nobody else brings it.
+#[tokio::test]
+async fn a_chunk_the_storage_refused_goes_to_the_server_at_once() {
+    let mut r = rig().await;
+    let (row, _) = r.chunk(1).await;
+    db::mark_upload_permanently_failed(&r.watch.pool, row)
+        .await
+        .unwrap();
+    r.server_misses(&[1]).await;
+    r.server_takes(1).await;
+    assert_eq!(r.watch.tick(UPLOADED_MS).await, vec![1]);
+}
+
 #[tokio::test]
 async fn a_line_too_weak_for_the_chunk_gets_a_pause() {
     let mut r = rig().await;
