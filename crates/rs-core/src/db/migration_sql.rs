@@ -274,3 +274,16 @@ CREATE TABLE IF NOT EXISTS rig_state (
     changed_at  TEXT    NOT NULL
 );
 "#;
+
+/// V35 (#83): the grammar check's results, one row per text, and the words
+/// the operator put aside (`db::text_check`).
+pub(crate) const MIGRATION_V35_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS text_checks (
+    text_hash   TEXT    PRIMARY KEY,
+    mistakes    TEXT    NOT NULL,
+    checked_ms  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS text_check_ignored (
+    wrong       TEXT    PRIMARY KEY
+);
+"#;

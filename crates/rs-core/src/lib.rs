@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod audit_throttle;
+pub mod broadcast;
 pub mod config;
 pub mod config_redact;
 pub mod custom_rtmp;
@@ -17,4 +18,5 @@ pub mod notify;
 pub mod paths;
 pub mod rig;
 pub mod stable_since;
+pub mod text_check;
 pub mod ui_usage;

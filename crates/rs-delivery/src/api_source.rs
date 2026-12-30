@@ -14,7 +14,9 @@ use crate::AppState;
 
 #[derive(Debug, Deserialize)]
 pub struct SourceEndRequest {
-    pub ended_at_chunk_id: i64,
+    /// `null`: the broadcast is asked for again, the end no longer holds.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub ended_at_chunk_id: Option<i64>,
 }
 
 /// 200 `{ended_at_chunk_id}`: every endpoint of the event will stop after
@@ -30,9 +32,17 @@ pub async fn announce_source_end(
             Json(serde_json::json!({ "error": "no_event" })),
         );
     };
-    if !cache.source_end.announce(req.ended_at_chunk_id) {
+    let Some(ended_at) = req.ended_at_chunk_id else {
+        cache.source_end.withdraw();
+        tracing::info!("source asked for again: its end no longer holds");
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ended_at_chunk_id": null })),
+        );
+    };
+    if !cache.source_end.announce(ended_at) {
         tracing::warn!(
-            ended_at = req.ended_at_chunk_id,
+            ended_at,
             "source end refused: a later chunk was already fetched"
         );
         return (
@@ -41,12 +51,12 @@ pub async fn announce_source_end(
         );
     }
     tracing::info!(
-        ended_at = req.ended_at_chunk_id,
+        ended_at,
         "source ended on purpose: endpoints play out to this chunk"
     );
     (
         StatusCode::OK,
-        Json(serde_json::json!({ "ended_at_chunk_id": req.ended_at_chunk_id })),
+        Json(serde_json::json!({ "ended_at_chunk_id": ended_at })),
     )
 }
 

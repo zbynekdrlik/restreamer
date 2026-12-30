@@ -20,6 +20,11 @@ concurrency:
   group: rust-ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # The bucket of Config::default(): the boxes read it, CI writes into it.
+  # crates/rs-core/tests/install_script_defaults.rs holds both together (#482).
+  S3_BUCKET: restreamer-live-fsn1
+
 jobs:
   version-check:
     name: Version check
@@ -194,8 +199,10 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           C:\ffmpeg\ffmpeg.exe -version
+      # Every failure of a run at once: cargo stops at the first failed test
+      # program otherwise, and hides what the later ones would say.
       - name: Run tests
-        run: cargo test --workspace --verbose --locked
+        run: cargo test --workspace --verbose --locked --no-fail-fast
         env:
           SQLX_OFFLINE: true
       # The outage-continuity integration test in crates/rs-endpoint is gated
@@ -472,12 +479,27 @@ jobs:
           # Ignore list is read automatically from the committed .cargo/audit.toml
           # (validated by the "Validate audit.toml" step above) -- see that file
           # for the reason + dependency + expiry behind each ignored RUSTSEC ID.
-          for i in 1 2 3; do
-            cargo audit && exit 0
-            echo "Attempt $i failed, retrying in 10s..."
-            sleep 10
+          # Every lock in the repo: the app is built from src-tauri/Cargo.lock
+          # and the page from leptos-ui/Cargo.lock, not from the root one (#371).
+          mapfile -t locks < <(git ls-files '*Cargo.lock')
+          [ "${#locks[@]}" -ge 3 ] || { echo "ERROR: expected the 3 lock files, found: ${locks[*]}"; exit 1; }
+          failed=()
+          for lock in "${locks[@]}"; do
+            echo "::group::cargo audit $lock"
+            ok=
+            for i in 1 2 3; do
+              if cargo audit --file "$lock"; then ok=1; break; fi
+              echo "Attempt $i failed, retrying in 10s..."
+              sleep 10
+            done
+            echo "::endgroup::"
+            [ -n "$ok" ] || failed+=("$lock")
           done
-          exit 1
+          if [ "${#failed[@]}" -gt 0 ]; then
+            echo "ERROR: cargo audit failed for: ${failed[*]}"
+            exit 1
+          fi
+          echo "OK: audited ${locks[*]}"
 
   build-tauri:
     name: Build Tauri app
@@ -579,8 +601,6 @@ jobs:
           SQLX_OFFLINE: true
           BUILD_VERSION: ${{ env.BUILD_VERSION }}
           BUILD_TIMESTAMP: ${{ env.BUILD_TIMESTAMP }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       - name: Upload Tauri installer
         uses: actions/upload-artifact@v4
         with:
@@ -652,8 +672,6 @@ jobs:
         run: cd src-tauri && cargo tauri build --bundles deb
         env:
           SQLX_OFFLINE: true
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       # src-tauri is outside the workspace, so the workspace test jobs never
       # ran its unit tests; a tray-icon overflow sat red unnoticed (#393).
       - name: "src-tauri unit tests (#393)"
@@ -696,7 +714,7 @@ jobs:
       # #323: stream-pp's upgrade timer installs only a .deb whose minisign
       # signature verifies with the updater key compiled into the app. Sign it
       # like the release does, and verify it with that very binary, so a
-      # secret that does not match tauri.conf.json fails here, not on the box.
+      # secret that does not match UPDATER_PUBKEY fails here, not on the box.
       - name: "Sign the .deb and verify it with the app's own key (#323)"
         run: |
           deb=$(ls src-tauri/target/release/bundle/deb/*.deb | head -1)
@@ -803,42 +821,18 @@ jobs:
           AWS_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
         run: |
-          # Migrated from nbg1 -> fsn1 on 2026-05-30. nbg1 was returning
-          # sustained 504s under Restreamer's concurrent PUT/DELETE/LIST
-          # load (aws-cli sequential 800 PUTs at 3.7/s hit 0 5xx; rust-s3
-          # under our actual load hit 30+ 504s per 14 min window). The
-          # bucket name change (restreamer-chunks -> restreamer-chunks-fsn1)
-          # is forced because Hetzner Object Storage buckets are
-          # region-bound -- creating restreamer-chunks in fsn1 collides
-          # with nothing in the project namespace and gives us a clean
-          # workload that has not been throttled by Hetzner's "we will be
-          # reducing the available write limitations for some existing
-          # buckets on NBG1" announcement.
+          # fsn1, not nbg1: nbg1 returned sustained 504s under Restreamer's
+          # concurrent PUT/DELETE/LIST load (30+ per 14 min, 2026-05-30).
           pip install awscli
           VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
           # Versioned immutable key — the ONLY source the client of this
           # build will request. Key name pins the version: concurrent runs
           # of different versions can never race (2026-06-11 incident).
           aws s3 cp target/release/rs-delivery \
-            "s3://restreamer-chunks-fsn1/rs-delivery-${VERSION}" \
+            "s3://${S3_BUCKET}/rs-delivery-${VERSION}" \
             --endpoint-url https://fsn1.your-objectstorage.com \
             --region fsn1 \
             --acl public-read
-          # Legacy mutable key for clients <=0.22.7 still deployed during
-          # the transition (they read `rs-delivery` + sidecar). Remove once
-          # all boxes run >=0.22.8 — tracked in #246.
-          aws s3 cp target/release/rs-delivery \
-            s3://restreamer-chunks-fsn1/rs-delivery \
-            --endpoint-url https://fsn1.your-objectstorage.com \
-            --region fsn1 \
-            --acl public-read
-          echo -n "$VERSION" > rs-delivery.version
-          aws s3 cp rs-delivery.version \
-            s3://restreamer-chunks-fsn1/rs-delivery.version \
-            --endpoint-url https://fsn1.your-objectstorage.com \
-            --region fsn1 \
-            --acl public-read \
-            --content-type text/plain
 
   file-size:
     name: File size check
@@ -1188,11 +1182,11 @@ jobs:
           fi
 
           echo "OK: e2e-gate depends on both E2E test jobs."
-      - name: "Verify the camera-box release gate wiring (#357)"
+      - name: "Verify the wiring of the release test gate (#357, #486)"
         run: |
           python3 -c 'import yaml' 2>/dev/null || pip install pyyaml
-          python3 scripts/ci/verify_camera_box_gate.py
-          python3 scripts/ci/verify_camera_box_gate.py --self-test
+          python3 scripts/ci/verify_release_test_gate.py
+          python3 scripts/ci/verify_release_test_gate.py --self-test
       - name: Verify auto-release depends on e2e-gate (not just rust-ci-gate)
         run: |
           WORKFLOW_FILE=".github/workflows/ci.yml"
@@ -1929,27 +1923,14 @@ jobs:
         run: python tests/ci/test_rig_lease_hold.py
       - name: "Run the job-owner /proc walk under a fake Runner.Worker (#349, #417)"
         run: python tests/ci/test_job_owner.py
-      - name: "Run the camera-box release gate on fixtures and a fake gh (#357)"
-        run: python tests/ci/test_camera_box_gate.py
+      - name: "Run the release test gate on fixtures and a fake gh (#357, #486)"
+        run: python tests/ci/test_release_test_gate.py
       - name: "Run the ingest fault gate on log + audit fixtures (#469)"
         run: python tests/ci/test_ingest_fault_gate.py
       - name: "Run the ingest fault pwsh helper against a mock host + VPS (#469)"
         run: python tests/ci/test_ingest_fault_ps.py
       - name: "The e2e YouTube key is a variable one (#476)"
         run: python tests/ci/test_e2e_youtube_key.py
-
-  camera-box-token-check:
-    name: Camera-box token check (#357)
-    # #357: CAMERA_BOX_ACTIONS_TOKEN is used only at the end of a main run. This finds a
-    # lost or expired token on dev, ~2 h earlier, and starts nothing on camera-box.
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - name: Prove the token may dispatch camera-box workflows
-        env:
-          GH_TOKEN: ${{ secrets.CAMERA_BOX_ACTIONS_TOKEN }}
-        run: python3 scripts/ci/camera_box_gate.py token-check
 
   rust-ci-gate:
     name: Rust CI Gate
@@ -1969,7 +1950,6 @@ jobs:
         test-integrity,
         frontend-e2e,
         mutation-plan,
-        camera-box-token-check,
         mutation-testing,
         obs-scripts-test,
       ]
@@ -1992,7 +1972,6 @@ jobs:
           echo "mutation-plan:  ${{ needs.mutation-plan.result }}"
           echo "mutation-testing: ${{ needs.mutation-testing.result }}"
           echo "obs-scripts-test: ${{ needs.obs-scripts-test.result }}"
-          echo "camera-box-token-check: ${{ needs.camera-box-token-check.result }}"
 
           FAILED=0
 
@@ -2042,8 +2021,7 @@ jobs:
             "secret-scan:${{ needs.secret-scan.result }}" \
             "test-integrity:${{ needs.test-integrity.result }}" \
             "frontend-e2e:${{ needs.frontend-e2e.result }}" \
-            "obs-scripts-test:${{ needs.obs-scripts-test.result }}" \
-            "camera-box-token-check:${{ needs.camera-box-token-check.result }}"; do
+            "obs-scripts-test:${{ needs.obs-scripts-test.result }}"; do
             name="${job_result%%:*}"
             result="${job_result##*:}"
             if [[ "$result" != "success" ]]; then
@@ -3428,7 +3406,6 @@ jobs:
           # Overwrite CI-owned fields only — do not touch the rest.
           $config.hetzner | Add-Member -NotePropertyName "api_token" -NotePropertyValue $env:HETZNER_API_TOKEN -Force
           $config.hetzner | Add-Member -NotePropertyName "location" -NotePropertyValue "fsn1" -Force
-          $config.hetzner | Add-Member -NotePropertyName "default_server_type" -NotePropertyValue "cpx22" -Force
           $config.hetzner | Add-Member -NotePropertyName "snapshot_label" -NotePropertyValue "rs-delivery" -Force
           $config.hetzner | Add-Member -NotePropertyName "ssh_key_name" -NotePropertyValue "restreamer-ci" -Force
           $json = $config | ConvertTo-Json -Depth 10
@@ -6119,8 +6096,7 @@ jobs:
           })
           Write-Host "expected to send nothing: [$($silent -join ', ')]; auto-stop lines in the host log: $($autoStop.Count)"
           if ($silent.Count -eq 0 -and $autoStop.Count -eq 0) { throw "FAILED (#455): no YouTube endpoint attached, the silent outage would not be tested" }
-          # Phase 1 ends as soon as the last endpoint shows "rescue", which its
-          # keepalive freeze already does 6 s before the outage starts. Wait for
+          # Phase 1 also ends on an endpoint that is only "recovering". Wait for
           # "silent", then let the 12 s tail end and 15 s of silence pass.
           $silentDeadline = (Get-Date).AddSeconds(60)
           do {
@@ -6802,7 +6778,6 @@ jobs:
           }
           $config.hetzner | Add-Member -NotePropertyName "api_token" -NotePropertyValue $env:HETZNER_API_TOKEN -Force
           $config.hetzner | Add-Member -NotePropertyName "location" -NotePropertyValue "fsn1" -Force
-          $config.hetzner | Add-Member -NotePropertyName "default_server_type" -NotePropertyValue "cpx22" -Force
           $config.hetzner | Add-Member -NotePropertyName "snapshot_label" -NotePropertyValue "rs-delivery" -Force
           $config.hetzner | Add-Member -NotePropertyName "ssh_key_name" -NotePropertyValue "restreamer-ci" -Force
           $json = $config | ConvertTo-Json -Depth 10
@@ -7706,14 +7681,16 @@ jobs:
           Stop-ProgramAudioWatchdog
           Assert-NoProgramAudioBreach
 
-  camera-box-release-gate:
-    name: Camera-box YouTube measurement
-    # #357 (owner decision 28.10.2026): only camera-box's full-path E2E measures what YouTube
-    # recorded, so every release waits for its verdict. Contract: camera-box issue 1404.
-    # Main push only. It needs all three stream-lan jobs because camera-box takes the rig
-    # lease itself: none of ours may hold it. A hosted runner, so no box runner idles here.
+  release-test-gate:
+    name: Release test with YouTube
+    # #357 (owner decision 28.10.2026): every release waits for what YouTube really recorded.
+    # Since #486 dcontroller's release test of the rig measures it, on the version our deploy
+    # just put on stream.lan. Contract: dcontroller's rig/README.md, "For a release of another
+    # project".
+    # Main push only. It needs all three stream-lan jobs because the test takes the rig lease
+    # itself: none of ours may hold it. A hosted runner, so no box runner idles here.
     # In stream-lan-box all the same: a dev deploy during the wait would be the build that
-    # camera-box measures, and this main version would then be tagged unmeasured.
+    # the test measures, and this main version would then be tagged unmeasured.
     concurrency:
       group: stream-lan-box
       queue: max
@@ -7721,25 +7698,35 @@ jobs:
     needs: [e2e-streaming-test, e2e-obs-youtube-test, e2e-fb-push-stream-lan]
     if: always() && github.ref == 'refs/heads/main' && github.event_name == 'push' && needs.e2e-streaming-test.result == 'success' && needs.e2e-obs-youtube-test.result == 'success' && needs.e2e-fb-push-stream-lan.result == 'success'
     runs-on: ubuntu-latest
-    # camera-box: up to 105 min of job, and up to one more such job ahead of it on the
-    # hardware concurrency group. The script's own deadline is 225 min.
+    # Up to 120 min of wait for a free rig, about 50 min of test. The script's own deadline
+    # is 225 min.
     timeout-minutes: 235
+    # Holds START_DCONTROLLER_TOKEN and lets only main in (airuleset issue 1608). The token
+    # lives for an hour, so it starts the test and nothing else.
+    environment: start-runs
+    permissions:
+      contents: read
+      actions: read
     outputs:
       verdict: ${{ steps.measure.outputs.verdict }}
-    env:
-      CHUNKS: s3://restreamer-chunks-fsn1/95da874e-6b06-41e5-99db-6f47a459c48b/E2E-Test/
     steps:
       - uses: actions/checkout@v4
+      - name: Start the release test
+        id: start
+        env:
+          GH_TOKEN: ${{ secrets.START_DCONTROLLER_TOKEN }}
+        run: |
+          VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
+          echo "CALLER=restreamer@${VERSION}" >> "$GITHUB_ENV"
+          python3 scripts/ci/release_test_gate.py start --caller "restreamer@${VERSION}"
       - name: Measure this version on YouTube
         id: measure
         env:
-          GH_TOKEN: ${{ secrets.CAMERA_BOX_ACTIONS_TOKEN }}
-          # The camera-box ref to measure from; unset = the script's default.
-          CAMERA_BOX_REF: ${{ vars.CAMERA_BOX_REF }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION=$(grep '^version' Cargo.toml | head -1 | cut -d'"' -f2)
-          python3 scripts/ci/camera_box_gate.py measure \
-            --caller "restreamer@${VERSION}" \
+          python3 scripts/ci/release_test_gate.py measure \
+            --run-id "${{ steps.start.outputs.run_id }}" \
+            --caller "$CALLER" \
             --out "$RUNNER_TEMP/measurement"
       # #357 + #424: the next delivery of this event wipes the prefix, so a red run's chunks
       # are copied right away, as the only record of what was pushed.
@@ -7750,9 +7737,10 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
+          CHUNKS="s3://${S3_BUCKET}/95da874e-6b06-41e5-99db-6f47a459c48b/E2E-Test/"
           pip install awscli
           mkdir -p "$RUNNER_TEMP/evidence/chunks"
-          cp "$RUNNER_TEMP"/measurement/verdict-*.json "$RUNNER_TEMP/evidence/"
+          cp "$RUNNER_TEMP/measurement/report.json" "$RUNNER_TEMP/evidence/"
           aws s3 cp "$CHUNKS" "$RUNNER_TEMP/evidence/chunks/" --recursive \
             --exclude '*' --include '*.bin' \
             --endpoint-url https://fsn1.your-objectstorage.com --region fsn1 --only-show-errors
@@ -7766,17 +7754,17 @@ jobs:
         if: failure() && steps.measure.outputs.verdict == 'red'
         uses: actions/upload-artifact@v4
         with:
-          name: camera-box-red-chunks
+          name: release-test-red-chunks
           path: ${{ runner.temp }}/evidence
           if-no-files-found: error
           retention-days: 14
 
-  camera-box-red-evidence:
-    name: Camera-box red run delivery log
+  release-test-red-evidence:
+    name: Release test red run delivery log
     # #357: the rest of the red run's evidence. The log lives on the box, which is why this is
     # its own job. Read-only: no OBS, no rig, no delivery.
-    needs: [camera-box-release-gate]
-    if: always() && needs.camera-box-release-gate.outputs.verdict == 'red'
+    needs: [release-test-gate]
+    if: always() && needs.release-test-gate.outputs.verdict == 'red'
     concurrency:
       group: stream-lan-box
       queue: max
@@ -7795,7 +7783,7 @@ jobs:
       - name: Keep the delivery log
         uses: actions/upload-artifact@v4
         with:
-          name: camera-box-red-delivery-log
+          name: release-test-red-delivery-log
           path: ${{ runner.temp }}/evidence
           if-no-files-found: error
           retention-days: 14
@@ -7803,7 +7791,7 @@ jobs:
   e2e-gate:
     name: E2E Gate
     if: always()
-    needs: [rust-ci-gate, e2e-streaming-test, e2e-obs-youtube-test, e2e-fb-push-stream-lan, camera-box-release-gate]
+    needs: [rust-ci-gate, e2e-streaming-test, e2e-obs-youtube-test, e2e-fb-push-stream-lan, release-test-gate]
     runs-on: ubuntu-latest
     steps:
       - name: Verify all checks passed
@@ -7814,7 +7802,7 @@ jobs:
           echo "e2e-streaming-test:    ${{ needs.e2e-streaming-test.result }}"
           echo "e2e-obs-youtube-test:  ${{ needs.e2e-obs-youtube-test.result }}"
           echo "e2e-fb-push-stream-lan:  ${{ needs.e2e-fb-push-stream-lan.result }}"
-          echo "camera-box-release-gate: ${{ needs.camera-box-release-gate.result }}"
+          echo "release-test-gate:     ${{ needs.release-test-gate.result }}"
 
           # Gate must always pass
           if [[ "${{ needs.rust-ci-gate.result }}" != "success" ]]; then
@@ -7840,8 +7828,8 @@ jobs:
               exit 1
             fi
             # #357: on the main push, what YouTube recorded has to pass too.
-            if [[ "${{ github.ref }}" == "refs/heads/main" && "${{ github.event_name }}" == "push" && "${{ needs.camera-box-release-gate.result }}" != "success" ]]; then
-              echo "FAIL: camera-box YouTube measurement did not succeed (result: ${{ needs.camera-box-release-gate.result }})"
+            if [[ "${{ github.ref }}" == "refs/heads/main" && "${{ github.event_name }}" == "push" && "${{ needs.release-test-gate.result }}" != "success" ]]; then
+              echo "FAIL: the release test with YouTube did not succeed (result: ${{ needs.release-test-gate.result }})"
               exit 1
             fi
             echo "All E2E tests passed!"

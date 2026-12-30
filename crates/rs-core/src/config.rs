@@ -21,6 +21,9 @@ pub struct Config {
     pub delivery: DeliveryConfig,
     #[serde(default)]
     pub obs: ObsConfig,
+    /// The application that sends the program: OBS or streamer (#488).
+    #[serde(default)]
+    pub broadcast: crate::broadcast::BroadcastConfig,
     #[serde(default)]
     pub notifications: NotificationsConfig,
     #[serde(default)]
@@ -31,7 +34,13 @@ pub struct Config {
     /// `/etc/mediabox/machine.json`.
     #[serde(default)]
     pub rig: crate::rig::RigConfig,
+    /// The grammar check of the texts on YouTube (#83).
+    #[serde(default)]
+    pub text_check: crate::text_check::TextCheckConfig,
 }
+
+/// The config as the settings page last saved it, shared by all who read it.
+pub type LiveConfig = std::sync::Arc<std::sync::RwLock<std::sync::Arc<Config>>>;
 
 /// YouTube A/V-gate session API (#357, `/api/v1/av-gate/session`).
 ///
@@ -411,8 +420,8 @@ pub struct InpointConfig {
     /// Ingest A/V-skew operator-alert threshold (ms). When the source (OBS)
     /// feeds video/audio desynced past this for the debounce window, the
     /// dashboard raises a red "restart OBS" banner and `Start Delivering` is
-    /// gated (#354). Deliberately BELOW the pusher's 4000 ms recovery kill so
-    /// the operator is warned BEFORE endpoints start skew-killing.
+    /// gated (#354). Deliberately BELOW the pusher's 4000 ms report limit, so
+    /// the operator hears of it here first.
     #[serde(default = "default_skew_threshold_ms")]
     pub skew_threshold_ms: i64,
 }
@@ -671,7 +680,7 @@ impl Default for DeliveryConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObsConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -840,7 +849,7 @@ impl Config {
         if self.inpoint.skew_threshold_ms <= 0 {
             return Err("inpoint.skew_threshold_ms must be positive".to_string());
         }
-        Ok(())
+        self.broadcast.validate()
     }
 
     /// True when `s3.region` matches [`STANDARD_S3_REGION`]. A non-standard
@@ -879,10 +888,12 @@ impl Config {
                 enabled: false, // Disable in tests to avoid background connection attempts
                 ..ObsConfig::default()
             },
+            broadcast: crate::broadcast::BroadcastConfig::default(),
             notifications: NotificationsConfig::default(),
             stall_detector: StallDetectorSettings::default(),
             av_gate: AvGateConfig::default(),
             rig: crate::rig::RigConfig::default(),
+            text_check: crate::text_check::TextCheckConfig::default(),
         }
     }
 }
@@ -892,7 +903,7 @@ impl Default for Config {
         Self {
             client_uuid: String::new(),
             s3: S3Config {
-                bucket: "restreamer-chunks-fsn1".to_string(),
+                bucket: "restreamer-live-fsn1".to_string(),
                 region: "fsn1".to_string(),
                 endpoint: "https://fsn1.your-objectstorage.com".to_string(),
                 access_key_id: String::new(),
@@ -905,10 +916,12 @@ impl Default for Config {
             api: ApiConfig::default(),
             delivery: DeliveryConfig::default(),
             obs: ObsConfig::default(),
+            broadcast: crate::broadcast::BroadcastConfig::default(),
             notifications: NotificationsConfig::default(),
             stall_detector: StallDetectorSettings::default(),
             av_gate: AvGateConfig::default(),
             rig: crate::rig::RigConfig::default(),
+            text_check: crate::text_check::TextCheckConfig::default(),
         }
     }
 }

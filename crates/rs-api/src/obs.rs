@@ -12,6 +12,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use tracing::{debug, error, info, warn};
 
+use rs_core::broadcast::BroadcastApp;
 use rs_core::config::ObsConfig;
 use rs_core::models::WsEvent;
 use rs_core::rig::RigState;
@@ -26,8 +27,9 @@ mod op {
     pub const REQUEST_RESPONSE: u8 = 7;
 }
 
-/// Current OBS state, updated by the WebSocket listener.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+/// What the application that sends the program says about itself: OBS here,
+/// or streamer (#488, `streamer_state.rs`).
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObsState {
     pub connected: bool,
     pub streaming: bool,
@@ -49,19 +51,28 @@ pub struct ObsState {
     /// about another publisher dropping now (CI's ffmpeg publisher).
     #[serde(skip)]
     pub stopped_at: Option<std::time::Instant>,
+    /// The application this is the state of (#488).
+    #[serde(default)]
+    pub app: BroadcastApp,
+    /// Whether the broadcast is asked for. Only streamer tells it apart from
+    /// `streaming` (#488): an outage is asked for and does not go out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<bool>,
 }
 
 impl ObsState {
+    /// Nothing is known of `app` yet.
+    pub fn of(app: BroadcastApp) -> Self {
+        Self {
+            app,
+            ..Self::default()
+        }
+    }
+
     /// OBS is gone (websocket lost, or OBS exiting): nothing it reported
     /// holds any more, a deliberate stop included (#408).
     pub fn mark_disconnected(&mut self) {
-        self.connected = false;
-        self.streaming = false;
-        self.recording = false;
-        self.stream_timecode = None;
-        self.output_state = None;
-        self.stopped_deliberately = false;
-        self.stopped_at = None;
+        *self = Self::of(self.app);
     }
 
     /// OBS says for sure that the operator stopped its stream output (#446):
@@ -111,6 +122,8 @@ impl ObsState {
             recording: self.recording,
             stream_timecode: self.stream_timecode.clone(),
             summary: self.summary(),
+            app: self.app,
+            wanted: self.wanted,
         }
     }
 }
@@ -126,6 +139,15 @@ pub enum ObsCommand {
 pub struct ObsClient {
     state: Arc<RwLock<ObsState>>,
     cmd_tx: mpsc::Sender<ObsCommand>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+/// The connection ends with its client, also while OBS is away and the loop
+/// only waits for the next attempt (#488).
+impl Drop for ObsClient {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl ObsClient {
@@ -141,21 +163,14 @@ impl ObsClient {
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
 
         let state_clone = Arc::clone(&state);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             obs_connection_loop(config, state_clone, ws_tx, cmd_rx, rig).await;
         });
 
-        Self { state, cmd_tx }
-    }
-
-    /// A client that only holds `state` (no connection): tests of code that
-    /// reads OBS status (#408).
-    #[cfg(test)]
-    pub fn with_state(state: ObsState) -> Self {
-        let (cmd_tx, _cmd_rx) = mpsc::channel(1);
         Self {
-            state: Arc::new(RwLock::new(state)),
+            state,
             cmd_tx,
+            task,
         }
     }
 
@@ -625,6 +640,7 @@ mod tests {
                 recording,
                 stream_timecode,
                 summary,
+                ..
             } => {
                 assert!(connected);
                 assert!(streaming);

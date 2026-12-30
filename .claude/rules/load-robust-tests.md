@@ -53,6 +53,12 @@ main run 39270735842). A drain then silently left a chunk out.
   silence" loop is a speed assertion in disguise.
 - A chunk from `flush()` is already in the channel when `flush` returns
   (`write_and_notify` is awaited), so only `spawn_write` chunks were racy.
+- **Before a test ends a connection, wait until the intake has read it all.**
+  xiu's hub drops the frames still queued in it when a stream ends (an
+  unbiased `select!` against its exit signal), and a stopped server flushes
+  only what it has read. Linux hid both, Windows failed every time
+  (29.12.2026). Witness: `InpointState::sound().listen()`, see `has_read` in
+  `rs-inpoint/tests/live_publisher_e2e.rs`.
 - Proof recipe (never committed): a sleep before the spawned write fails
   the old tests and passes the new ones; a `pending()` write fails the new ones
   at the bound.

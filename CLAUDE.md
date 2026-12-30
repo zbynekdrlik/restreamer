@@ -18,7 +18,7 @@ It is one Rust workspace: `crates/` (13 crates), `src-tauri/` (the desktop app) 
 
 ## Limits that hold for every change
 
-- **OBS on both boxes belongs to camera-box.** Restreamer may start and stop streaming and read the state, nothing else (owner, 30.8.2026). Report OBS problems to camera-box.
+- **OBS on both boxes belongs to camera-box**, the project called `mediabox` since 29.12.2026 (repo `zbynekdrlik/mediabox`, peer name `mediabox`; older texts keep the old word). Restreamer may start and stop streaming and read the state, nothing else (owner, 30.8.2026). Report OBS problems to camera-box.
 - **The dashboard window is always there for the operator:** a normal window in the user's session, maximised, never closed or hidden. On Linux it is the user unit `restreamer`, on Windows the scheduled task `RestreamerGUI`. Never run production with `--headless`.
 - **The API is reachable from the internet through a tunnel**, so a request from `127.0.0.1` is not proof of a local caller. `crates/rs-api/src/access.rs` guards every route; do not add your own check.
 - **Every new `Config` field needs an entry in `CONFIG_INVENTORY`**, masked unless it clearly is no credential; a test fails without it. Credentials have leaked through the config API before.
@@ -51,7 +51,7 @@ One push to `dev` or `main` runs the whole pipeline: about two hours, with a dep
 - If two runs do collide, cancel the less important one, keep the release run, and clean up: end the E2E event, delete a leftover Hetzner server.
 - A run that ignores `gh run cancel` for two minutes: `gh api repos/zbynekdrlik/restreamer/actions/runs/<id>/force-cancel -X POST`. This skips the clean-up steps, so before the next E2E check that no event is active and no server is left. Restreamer itself may stay frozen for up to 75 seconds.
 
-After the merge to `main` come the E2E tests, the measurement by camera-box, the tag `restreamer-vX.Y.Z` and the release.
+After the merge to `main` come the E2E tests, the release test of the rig at dcontroller, the tag `restreamer-vX.Y.Z` and the release.
 
 ## Deploy
 
@@ -71,12 +71,12 @@ Skills, open them yourself:
 
 Rules in `.claude/rules/`, loaded with matching files:
 
-- Ingest and time: av-time-model.md, av-skew-guard.md, ingest-runtime.md, process-stall-detector.md, rtmp-test-harness.md
+- Ingest and time: streamer-client.md, av-time-model.md, av-skew-guard.md, ingest-runtime.md, process-stall-detector.md, rtmp-test-harness.md
 - Delivery: hetzner-delivery-vps.md, push-death-survival.md, delivery-health-monitoring.md, output-watch.md, disk-cache-audit-bracket.md, deliberate-obs-stop.md, outage-notifier.md
 - Dashboard: leptos-ui.md, leptos-ownership.md, dashboard-status-banner.md, dashboard-status-banners.md, control-rooms.md, ui-usage-log.md
 - Access, HTTPS, config masking: access-control.md, dashboard-https.md
 - Installation: linux-build.md, installer-script.md, log-retention.md, migrations.md
-- CI: stream-obs-ci.md, camera-box-release-gate.md, ci-mutation-gate.md, rig-contract.md
+- CI: stream-obs-ci.md, release-test-gate.md, ci-mutation-gate.md, rig-contract.md
 - E2E: e2e-local-run.md, e2e-browser-log.md, e2e-ws-broadcast.md, e2e-fast-endpoint.md, e2e-delivery-modes.md, youtube-av-measurement.md, youtube-picture-check.md
 - Rust code and tests: rust-crate-hygiene.md, mutation-killable-code.md, load-robust-tests.md
 - Older CLAUDE.md text: `.claude/rules-reference/claude-md-2026-12.md`

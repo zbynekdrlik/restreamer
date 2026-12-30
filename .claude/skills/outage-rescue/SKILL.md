@@ -41,7 +41,7 @@ Defined in `crates/rs-core/src/endpoint_lifecycle.rs`, computed host-side in `de
 - **Buffering/Rescue/Recovering** = BLUE ("protected, recovering, no action needed")
 - **Attention** = RED ONLY for auth/key-reject, disk-critical, or poison chunk
 
-A survivable outage shows BLUE, never RED. Calm `OutageBanner` replaces the red wall. Actionable `last_error` only reds when `!alive` (stale-error guard).
+A survivable outage shows BLUE, never RED. Calm `OutageBanner` replaces the red wall and says per output what viewers get (`leptos-ui/src/outage.rs`, #263). No answer from the server is seen only as a missing `DeliveryStatus` while `PipelineState` keeps coming; ~40 s of that is normal (#288), so the page speaks from 60 s on. Actionable `last_error` only reds when `!alive` (stale-error guard).
 
 ### disk_critical Safety Valve
 

@@ -40,6 +40,8 @@ pub mod metrics;
 pub mod ui_usage;
 
 pub mod rig_state;
+
+pub mod text_check;
 pub use ui_usage::{insert_ui_usage_batch, prune_ui_usage, ui_usage_summary_rows};
 
 #[cfg(test)]

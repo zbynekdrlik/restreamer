@@ -26,8 +26,8 @@ pub struct EndpointStats {
     /// Per-endpoint ring buffer of recent ffmpeg restarts. Capped at
     /// RESTART_HISTORY_CAP — oldest dropped first.
     pub restart_history: std::collections::VecDeque<FfmpegRestartRecord>,
-    /// Current delivery mode: "normal", "warmup", "rescue", "recovering",
-    /// "ended" (#408) or "refused" (#192). Never "refilling" since #424: the
+    /// Current delivery mode: "normal", "warmup", "waiting" (a late chunk,
+    /// #263), "rescue", "silent" (#455), "recovering", "ended" (#408) or "refused" (#192). Never "refilling" since #424: the
     /// stream always goes out at real time (YouTube flags a slower ingest).
     pub delivery_mode: String,
     /// ETA in seconds until rescue mode ends (warmup or buffer refill).

@@ -149,8 +149,7 @@ baseline-relative, so none of them saw it.
   feeds the u32 ts it actually sends.
   Edges become `AvInvariantViolated` / `AvInvariantRestored` audit rows:
   ingest through `ingest_report.rs`, push through
-  `RtmpPusher::take_av_invariant_events` -> `Pushable` ->
-  `endpoint_audit::emit_av_invariant_event`. Both are notifier onset /
+  `RtmpPusher::take_av_events` -> `Pushable` -> `endpoint_audit::emit_av_event`. Both are notifier onset /
   recovery (Discord), and the ingest one also raises the #354 banner.
 - **Relative (`SkewTracker`, `ingest_skew.rs`, #257/#354/#359):** baseline
   first chunk. They catch a source-side DRIFT. A constant offset from chunk 0

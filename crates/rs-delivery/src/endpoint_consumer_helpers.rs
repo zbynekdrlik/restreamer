@@ -151,11 +151,10 @@ pub(super) async fn handle_rust_push(
             "rtmp_push: SLOW push_flv_bytes (>=2.5s) -- chunk supply or TCP backpressure"
         );
     }
-    // #367: audit every absolute A/V invariant edge this push recorded.
-    // Drained on success AND error: the chunk-end evaluation queues a
-    // violation before the skew guard may fail the same chunk.
-    for event in pusher.take_av_invariant_events() {
-        endpoint_audit::emit_av_invariant_event(audit_ring, alias, &event);
+    // #367, #369: audit every edge the A/V guards recorded, also when the
+    // push failed.
+    for event in pusher.take_av_events() {
+        endpoint_audit::emit_av_event(audit_ring, alias, &event);
     }
     // #368: carry the session's latest upstream Acknowledgement into the
     // telemetry BEFORE an error arm snapshots it (and before close() drops

@@ -1,34 +1,80 @@
-//! Calm, single banner shown when any endpoint is in a survivable
-//! auto-recovery state (Buffering/Rescue/Recovering). Replaces the wall of
-//! red cards: the operator sees "protected, recovering, no action needed".
+//! The outage banner (#263): which outputs are affected, what they send
+//! meanwhile and when the broadcast returns, whether the delivery server
+//! answers, and for 30 s that it is over. Calm on purpose: the state heals by
+//! itself, red stays for what needs the operator. The wording is in
+//! [`crate::outage`].
 
-use crate::store::{DashboardStore, EndpointLifecycle};
+use crate::outage::{Notice, all_sending, in_outage, notice};
+use crate::store::DashboardStore;
+use gloo_timers::callback::Timeout;
 use leptos::prelude::*;
+
+const RESTORED_SHOWN_MS: u32 = 30_000;
 
 #[component]
 pub fn OutageBanner() -> impl IntoView {
     let store = use_context::<DashboardStore>().expect("DashboardStore in context");
-    let delivery = store.delivery;
-
-    let recovering = Memo::new(move |_| {
-        delivery.get().endpoints.iter().any(|e| {
-            matches!(
-                e.lifecycle,
-                EndpointLifecycle::Buffering
-                    | EndpointLifecycle::Rescue
-                    | EndpointLifecycle::Recovering
-            )
-        })
+    let shown = Memo::new(move |_| {
+        store
+            .delivery
+            .with(|d| notice(d, store.server_silent_secs.get()))
     });
-    // Only show when NO endpoint needs attention (attention has its own red).
-    // Uses the shared predicate so the calm banner's suppression and the
-    // app-level glow (#73) can never disagree about "what is red".
-    let any_attention = Memo::new(move |_| crate::store::any_attention(&delivery.get()));
+
+    let restored = RwSignal::new(false);
+    // Parked in the owner's arena, so it is cancelled with the component (#343).
+    let timer = StoredValue::new_local(None::<Timeout>);
+    Effect::new(move |was_out: Option<bool>| {
+        let was_out = was_out == Some(true);
+        let out = shown.with(|n| in_outage(n, was_out));
+        if shown.with(|n| *n != Notice::None) {
+            restored.set(false);
+        } else if was_out && store.delivery.with_untracked(all_sending) {
+            restored.set(true);
+            timer.set_value(Some(Timeout::new(RESTORED_SHOWN_MS, move || {
+                restored.try_set(false);
+            })));
+        }
+        out
+    });
 
     view! {
-        <Show when=move || recovering.get() && !any_attention.get()>
-            <div class="banner banner--recovering" role="status">
-                {"\u{1F6E1} Upstream outage detected \u{2014} all endpoints protected, recovering automatically. No action needed."}
+        {move || match shown.get() {
+            Notice::None => None,
+            Notice::Waiting(text) => Some(
+                view! {
+                    <div class="banner banner--recovering" role="status">
+                        {text}
+                    </div>
+                }
+                .into_any(),
+            ),
+            Notice::Outage { headline, lines } => Some(
+                view! {
+                    <div class="banner banner--recovering" role="status">
+                        {headline}
+                        <ul class="banner__lines">
+                            {lines.into_iter().map(|l| view! { <li>{l}</li> }).collect_view()}
+                        </ul>
+                    </div>
+                }
+                .into_any(),
+            ),
+            Notice::ServerSilent(text) => Some(
+                view! {
+                    <div
+                        class="banner banner--warn"
+                        role="status"
+                        data-testid="server-silent-banner"
+                    >
+                        {text}
+                    </div>
+                }
+                .into_any(),
+            ),
+        }}
+        <Show when=move || restored.get()>
+            <div class="banner banner--restored" role="status">
+                "Výpadok skončil, všetky výstupy opäť vysielajú."
             </div>
         </Show>
     }

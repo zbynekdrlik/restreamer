@@ -48,7 +48,7 @@ jobs:
       - name: Require the green gates on this commit
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/ci/camera_box_gate.py release-check --repo "$GITHUB_REPOSITORY" --sha "$(git rev-parse HEAD)"
+        run: python3 scripts/ci/release_test_gate.py release-check --repo "$GITHUB_REPOSITORY" --sha "$(git rev-parse HEAD)"
 
   build-delivery:
     name: Build delivery binary (Linux)
@@ -153,8 +153,6 @@ jobs:
           SQLX_OFFLINE: true
           BUILD_VERSION: ${{ env.BUILD_VERSION }}
           BUILD_TIMESTAMP: ${{ env.BUILD_TIMESTAMP }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       - uses: actions/upload-artifact@v4
         with:
           name: tauri-installer
@@ -209,8 +207,6 @@ jobs:
         run: cd src-tauri && cargo tauri build --bundles deb
         env:
           SQLX_OFFLINE: true
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
       # #323: stream-pp's upgrade timer installs only a .deb whose .sig
       # verifies with the updater key compiled into the app.
       - name: "Sign the .deb and verify it with the app's own key (#323)"

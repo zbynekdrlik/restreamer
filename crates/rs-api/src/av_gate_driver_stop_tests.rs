@@ -52,14 +52,24 @@ async fn the_stop_completes_only_after_youtube_saw_the_ingest_end_and_the_archiv
     let mut h = Harness::with(
         FakeRig::default(),
         AvGateTimings {
-            ingest_end_timeout: Duration::from_secs(5),
-            archive_settle: Duration::from_millis(80),
+            ingest_end_timeout: Duration::from_secs(20),
+            archive_settle: Duration::from_secs(1),
             ..timings()
         },
     )
     .await;
     h.ready_session("s1").await;
+    let reads = h.yt_state.status_reads.load(Ordering::SeqCst);
     assert!(h.ctx.registry.request_stop("s1"));
+    // The driver's clock runs once it asks YouTube: a loaded machine takes a
+    // while to get there, so the 120 ms count from its first question.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while h.yt_state.status_reads.load(Ordering::SeqCst) == reads {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the stop asks YouTube for the stream's status");
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert_eq!(
         h.yt_state.transitions(),
@@ -71,7 +81,7 @@ async fn the_stop_completes_only_after_youtube_saw_the_ingest_end_and_the_archiv
     assert_eq!(
         h.yt_state.transitions(),
         vec!["live"],
-        "the ingest end is seen, but the archive settle (80 ms) is not over"
+        "the ingest end is seen, but the archive settle (1 s) is not over"
     );
     h.wait_state("s1", SessionState::Done).await;
     assert_eq!(h.yt_state.transitions(), vec!["live", "complete"]);
@@ -296,14 +306,16 @@ async fn a_ready_session_with_no_stop_is_reaped_at_the_idle_timeout() {
     let mut h = Harness::with(
         FakeRig::default(),
         AvGateTimings {
-            idle_timeout: Duration::from_millis(250),
+            // The start counts too: with 250 ms a loaded machine was reaped
+            // before it was ready.
+            idle_timeout: Duration::from_secs(3),
             ..timings()
         },
     )
     .await;
     h.ready_session("s1").await;
     let row = h.wait_state("s1", SessionState::Failed).await;
-    assert_eq!(reason(&row), "idle timeout: no stop within 0 s");
+    assert_eq!(reason(&row), "idle timeout: no stop within 3 s");
     assert_eq!(h.yt_state.transitions(), vec!["live", "complete"]);
     assert!(h.rig.called(&format!("stop:{EVENT}")));
     assert!(h.rig.called(&format!("servers:{EVENT}")));

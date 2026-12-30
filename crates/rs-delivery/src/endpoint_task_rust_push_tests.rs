@@ -299,7 +299,7 @@ mod close_on_error {
         events: Vec<&'static str>,
         reconnects: u32,
         /// #367: A/V invariant guard edges the mock "recorded" while pushing.
-        av_events: Vec<rs_rtmp_push::AvInvariantEvent>,
+        av_events: Vec<rs_rtmp_push::AvEvent>,
         /// #449: the wire span the mock's latest push "put on the wire".
         attempt_span: Option<rs_rtmp_push::WireSpan>,
         /// #449: every push pends forever (the write-timeout arm).
@@ -348,7 +348,7 @@ mod close_on_error {
             self.close().await
         }
 
-        fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+        fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
             std::mem::take(&mut self.av_events)
         }
 
@@ -543,18 +543,17 @@ mod close_on_error {
 
     /// #367 (push half of the absolute A/V invariant guard): every guard
     /// edge the pusher recorded is drained after the push and audited with
-    /// the endpoint alias -- on the success path AND when the push failed
-    /// (a violation is queued before the skew guard may fail the chunk).
+    /// the endpoint alias -- on the success path AND when the push failed.
     #[tokio::test(start_paused = true)]
     async fn pusher_av_invariant_edges_are_audited_on_success_and_error() {
         use rs_core::audit::{Action, Severity, Source};
-        use rs_rtmp_push::{AvInvariantEvent, AvInvariantViolation};
-        let violation = AvInvariantEvent::Violated(AvInvariantViolation {
+        use rs_rtmp_push::{AvEvent, AvInvariantEvent, AvInvariantViolation};
+        let violation = AvEvent::Invariant(AvInvariantEvent::Violated(AvInvariantViolation {
             a_rel_ms: 3_300,
             v_rel_ms: 4_000,
             delta_ms: -700,
-        });
-        for result in [Ok(()), Err(PushError::AvSkewExceeded { skew_ms: 4_500 })] {
+        }));
+        for result in [Ok(()), Err(PushError::Timeout)] {
             let mut pusher = MockPusher::with_results(vec![result]);
             pusher.av_events = vec![violation];
             let ring = crate::audit_ring::AuditRing::new(64);

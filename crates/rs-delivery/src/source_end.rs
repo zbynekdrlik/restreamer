@@ -7,14 +7,18 @@
 //! alert. A chunk after the end (OBS published again; the sequence goes on
 //! per event) clears it, and the endpoints open a fresh publish.
 
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use rs_core::audit::{Action, Severity, Source};
 use rs_core::endpoint_lifecycle::ENDED_DELIVERY_MODE;
 use rs_rtmp_push::RtmpPusher;
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use crate::audit_ring::{AuditRing, RingRowParts};
+use crate::buffer_state::BufferState;
 use crate::endpoint_stats::Stats;
 use crate::endpoint_task::PrefetchedChunk;
 use crate::pushable::{PushTarget, Pushable, build_endpoint_pusher};
@@ -61,6 +65,12 @@ impl SourceEnd {
         true
     }
 
+    /// The broadcast is asked for again before a chunk of it is here
+    /// (streamer, #488): the source has no end, so a gap is an outage.
+    pub fn withdraw(&self) {
+        self.lock().ended_at = None;
+    }
+
     /// The announced last chunk, while the source is stopped.
     pub fn ended_at(&self) -> Option<i64> {
         self.lock().ended_at
@@ -80,6 +90,29 @@ impl SourceEnd {
 /// The end an endpoint that delivered `last_delivered` has played out to.
 pub fn reached(ended_at: Option<i64>, last_delivered: i64) -> Option<i64> {
     ended_at.filter(|&e| last_delivered >= e)
+}
+
+/// How long an end stands before an endpoint leaves its outage for it. An
+/// operator may begin anew during an outage, stop because of a mistake and
+/// begin again: the clip goes on through that, because only its own exit
+/// brings the endpoint back with a full buffer.
+const END_STANDS: Duration = Duration::from_secs(60);
+
+/// Until the source has ended for good and the endpoint has fetched all of
+/// it (#488). Returns the end.
+pub(crate) async fn until_it_is_over(buffer_state: &BufferState) -> i64 {
+    let mut seen = (None, Instant::now());
+    loop {
+        let fetched = buffer_state.highest_sent_chunk_id.load(Ordering::Relaxed);
+        let end = reached(buffer_state.source_end.ended_at(), fetched);
+        if end != seen.0 {
+            seen = (end, Instant::now());
+        }
+        match end {
+            Some(end) if seen.1.elapsed() >= END_STANDS => return end,
+            _ => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
 }
 
 /// Whether `chunk_id` lies past the end of the source: a producer miss there
@@ -131,7 +164,7 @@ pub(crate) async fn idle_until_resume(
     }
     let mut outcome = TailOutcome::Held;
     if let Some(p) = rust_pusher.as_mut() {
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         outcome = hold_tail(p, &tail, rx, stop_rx, alias).await;
         tracing::info!(
             alias,

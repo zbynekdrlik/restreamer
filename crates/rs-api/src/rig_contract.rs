@@ -22,6 +22,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 
+use rs_core::broadcast::BroadcastApp;
 use rs_core::db::rig_state;
 use rs_core::models::{ServiceStatus, StreamingEvent};
 use rs_core::rig::{OffRefused, RigMachine, RigState};
@@ -66,21 +67,34 @@ pub struct ContractStatus {
     pub ingest_listening: Option<bool>,
     /// Service field (#473): a real event (not `E2E-`) receives or delivers.
     pub event_live: bool,
-    /// Service fields (#473): stream OBS's outputs, as restreamer's OBS
-    /// client last read them (absent without an OBS connection).
+    /// Service fields (#473): the outputs of the stream's OBS, or of
+    /// streamer (#488), as restreamer last read them (absent without a
+    /// connection).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub obs_streaming: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub obs_recording: Option<bool>,
 }
 
-/// What restreamer's OBS client knows about stream OBS (#473).
+/// What restreamer knows about the application that sends the program: the
+/// stream's OBS (#473) or streamer (#488).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ObsFacts {
+    pub app: BroadcastApp,
     pub connected: bool,
     pub streaming: bool,
     pub recording: bool,
     pub stopped_deliberately: bool,
+}
+
+impl ObsFacts {
+    /// The application in a problem's text.
+    fn name(&self) -> &'static str {
+        match self.app {
+            BroadcastApp::Obs => "stream OBS",
+            BroadcastApp::Streamer => "streamer",
+        }
+    }
 }
 
 /// The event whose program must be on air: receiving or delivering, and
@@ -93,7 +107,9 @@ pub fn live_event(event: Option<&StreamingEvent>) -> Option<&StreamingEvent> {
 }
 
 /// #473 (dcontroller#294): during an event the stream PC must be streaming
-/// AND recording. Each miss is a `bad` problem naming the event; outside an
+/// AND recording. streamer records by a rule of its own, not from the
+/// beginning of a broadcast to its end, and says itself when it cannot
+/// (#488). Each miss is a `bad` problem naming the event; outside an
 /// event nothing is judged. `obs` is `None` when restreamer has no OBS
 /// client.
 pub fn judge_event(event: Option<&StreamingEvent>, obs: Option<&ObsFacts>) -> Vec<String> {
@@ -106,8 +122,9 @@ pub fn judge_event(event: Option<&StreamingEvent>, obs: Option<&ObsFacts>) -> Ve
             "event \"{name}\": restreamer has no OBS connection configured, so it cannot check streaming and recording"
         )];
     };
+    let app = obs.name();
     if !obs.connected {
-        return vec![format!("event \"{name}\": stream OBS does not answer")];
+        return vec![format!("event \"{name}\": {app} does not answer")];
     }
     let mut problems = Vec::new();
     if !obs.streaming {
@@ -116,12 +133,10 @@ pub fn judge_event(event: Option<&StreamingEvent>, obs: Option<&ObsFacts>) -> Ve
         } else {
             ""
         };
-        problems.push(format!(
-            "event \"{name}\": stream OBS is not streaming{why}"
-        ));
+        problems.push(format!("event \"{name}\": {app} is not streaming{why}"));
     }
-    if !obs.recording {
-        problems.push(format!("event \"{name}\": stream OBS is not recording"));
+    if !obs.recording && obs.app == BroadcastApp::Obs {
+        problems.push(format!("event \"{name}\": {app} is not recording"));
     }
     problems
 }
@@ -147,8 +162,9 @@ impl ArrivalWatch {
         obs: Option<&ObsFacts>,
         now: Instant,
     ) -> Option<String> {
-        let sending = obs.is_some_and(|o| o.connected && o.streaming);
-        let Some(event) = live_event(event).filter(|e| e.receiving_activated && sending) else {
+        let sending = obs.filter(|o| o.connected && o.streaming);
+        let event = live_event(event).filter(|e| e.receiving_activated);
+        let (Some(event), Some(obs)) = (event, sending) else {
             self.seen = None;
             return None;
         };
@@ -162,8 +178,9 @@ impl ArrivalWatch {
         let still = now.duration_since(since);
         (still >= STANDSTILL).then(|| {
             format!(
-                "event \"{}\": stream OBS says it streams, but nothing has arrived for {} s",
+                "event \"{}\": {} says it streams, but nothing has arrived for {} s",
                 event.name,
+                obs.name(),
                 still.as_secs()
             )
         })
@@ -231,10 +248,11 @@ pub(crate) async fn contract_status(state: &AppState) -> Result<ContractStatus, 
     let extra: Vec<String> = resolved.problem.into_iter().collect();
     let (mut health, mut problems) = judge(&status, &extra);
     // #473: the stream PC's own job during an event.
-    let obs = match state.obs_client.read().await.as_ref() {
+    let obs = match state.broadcast_client.read().await.as_ref() {
         Some(client) => {
             let s = client.get_status().await;
             Some(ObsFacts {
+                app: s.app,
                 connected: s.connected,
                 streaming: s.streaming,
                 recording: s.recording,

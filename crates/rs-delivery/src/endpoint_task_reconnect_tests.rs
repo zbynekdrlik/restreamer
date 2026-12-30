@@ -41,7 +41,7 @@ impl Pushable for Acked {
         self.close().await
     }
 
-    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+    fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
         Vec::new()
     }
 
@@ -71,7 +71,7 @@ impl Pushable for Canned {
         self.close().await
     }
 
-    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+    fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
         Vec::new()
     }
 }

@@ -9,7 +9,9 @@ for 30 more minutes, and Start then refused to touch OBS). So:
 
   * the first check records the job's deadline in GITHUB_ENV;
   * a later check waits for the holder, but never past that deadline;
-  * the deadline bounds only the wait: a free rig is used at any time.
+  * the deadline bounds only the wait: a free rig is used at any time;
+  * only the machines our jobs use count (28.12.2026: a hold on resolume-snv alone stopped
+    the job for up to 30 minutes, because the script read the lease's overall state).
 
 `pwsh` on Linux -- what the stream boxes run since 2026-10 (#417); Windows
 PowerShell 5.1 (`powershell`) on Windows; or the interpreter named by $OBS_TEST_PWSH.
@@ -25,6 +27,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -39,15 +42,23 @@ def held(ttl_s: int) -> dict:
     return {"schema": 1, "held": True, "stale": False, "heartbeat_age_s": 1, "ttl_s": ttl_s, "holder": HOLDER}
 
 
-class MockLease:
-    """Serves `held` until `free_after_s` seconds have passed, then FREE (never, when None)."""
+OURS = "strih-snv,stream-snv"          # what our acquire declares
 
-    def __init__(self, body: dict, free_after_s: float | None) -> None:
+
+class MockLease:
+    """Serves `held` until `free_after_s` seconds have passed, then FREE (never, when None).
+
+    `elsewhere`: the holder has only machines our jobs do not use, so a read scoped to ours
+    (`?resources=`, dcontroller's rig-lease-server.py) is free and the overall one is held."""
+
+    def __init__(self, body: dict, free_after_s: float | None, elsewhere: bool = False) -> None:
         start = time.monotonic()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802 (http.server API)
-                freed = free_after_s is not None and time.monotonic() - start >= free_after_s
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                freed = (free_after_s is not None and time.monotonic() - start >= free_after_s
+                         or elsewhere and query.get("resources") == [OURS])
                 payload = json.dumps(FREE if freed else body).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -74,6 +85,7 @@ class Case:
     max_s: float                       # the run must finish within this (a wait past the deadline fails)
     min_s: float = 0.0                 # ... and not before this (the holder was waited for)
     free_after_s: float | None = None
+    elsewhere: bool = False            # the holder has none of our machines
     env: dict = field(default_factory=dict)
     inherited_deadline_in_s: float | None = None   # a deadline an earlier check of the job recorded
     expect_recorded_in_s: float | None = None      # the deadline this run must record (None: records nothing)
@@ -90,6 +102,8 @@ CASES = [
          inherited_deadline_in_s=-30),
     Case("second check, deadline already past, rig held: proceeds at once", held(1800),
          "wait budget exhausted", 15, inherited_deadline_in_s=-30),
+    Case("another project holds only a machine we do not use: proceeds at once", held(1800), "rig FREE", 15,
+         elsewhere=True, env={"RIG_LEASE_BUDGET_S": "30"}, expect_recorded_in_s=30),
     Case("first check, rig held: waits only its own budget", held(1800), "wait budget exhausted", 25, min_s=3,
          env={"RIG_LEASE_BUDGET_S": "4"}, expect_recorded_in_s=4),
 ]
@@ -112,7 +126,7 @@ def recorded(path: Path) -> list[float]:
 
 def run_case(case: Case) -> list[str]:
     problems: list[str] = []
-    lease = MockLease(case.lease, case.free_after_s)
+    lease = MockLease(case.lease, case.free_after_s, case.elsewhere)
     try:
         with tempfile.TemporaryDirectory() as tmp_s:
             env_file = Path(tmp_s) / "github_env"

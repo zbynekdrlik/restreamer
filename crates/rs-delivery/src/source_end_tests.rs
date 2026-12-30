@@ -210,3 +210,20 @@ async fn a_closed_channel_while_ended_ends_the_wait() {
         "no pusher is built for a source that never came back"
     );
 }
+
+/// Stopped, begun and stopped again between two looks: the minute belongs to
+/// the last end, not to the first one.
+#[tokio::test(start_paused = true)]
+async fn a_new_end_stands_for_its_own_minute() {
+    let secs = |n| Duration::from_secs(n);
+    let bs = BufferState::new();
+    bs.highest_sent_chunk_id.store(8, Ordering::Relaxed);
+    assert!(bs.source_end.announce(5));
+    let over = until_it_is_over(&bs);
+    tokio::pin!(over);
+
+    assert!(tokio::time::timeout(secs(50), &mut over).await.is_err());
+    assert!(bs.source_end.announce(8));
+    assert!(tokio::time::timeout(secs(50), &mut over).await.is_err());
+    assert_eq!(tokio::time::timeout(secs(20), over).await, Ok(8));
+}

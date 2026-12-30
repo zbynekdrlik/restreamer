@@ -1,7 +1,7 @@
 //! Ingest A/V-skew gate tests for POST /delivery/start (#354).
 // #354 — the ingest A/V-skew gate on POST /delivery/start: while the source
 // (OBS) is desynced past the operator threshold, refuse to spin up a paid VPS
-// (every endpoint would skew-kill in a loop) — UNLESS the operator explicitly
+// (viewers would hear the sound beside the picture) — UNLESS the operator explicitly
 // forces it. The gate sits AFTER the rtmp-stable gate, so these tests make
 // the ingest LOOK stable (rtmp_stable_since well past the threshold) and then
 // toggle the ingest-skew latch.
@@ -18,9 +18,12 @@ use tokio::sync::{broadcast, mpsc};
 use tower::ServiceExt;
 
 async fn stable_state() -> AppState {
+    stable_state_with(Config::for_testing()).await
+}
+
+async fn stable_state_with(config: Config) -> AppState {
     let pool = db::create_memory_pool().await.unwrap();
     db::run_migrations(&pool).await.unwrap();
-    let config = Config::for_testing();
     let (ws_tx, _) = broadcast::channel::<WsEvent>(16);
     let state = AppState::new_for_tests(pool, config, ws_tx);
     // Ingest has been publishing well past the rtmp-stable threshold, so
@@ -83,6 +86,27 @@ async fn start_delivery_rejects_when_ingest_skew_active() {
     assert!(
         reason.contains("OBS"),
         "reason must name the source (OBS): {reason}"
+    );
+}
+
+/// #488: the remedy is in the application this house has.
+#[tokio::test]
+async fn the_reason_names_streamer_where_the_program_comes_from_it() {
+    let mut config = Config::for_testing();
+    config.broadcast.app = rs_core::broadcast::BroadcastApp::Streamer;
+    let state = stable_state_with(config).await;
+    state.inpoint_state.set_ingest_skew_active(true);
+    state.inpoint_state.set_ingest_skew_ms(25_470);
+    let resp = build_router(state)
+        .oneshot(start_req(serde_json::json!({"event_id": 1})))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let json = body_to_json(resp.into_body()).await;
+    assert_eq!(
+        json["reason"],
+        "Zvuk a obraz zo streamera sú rozídené o ~25 s — reštartuj stream v streameri pred \
+         spustením delivery."
     );
 }
 

@@ -238,15 +238,17 @@ fn pusher_reports_a_constructed_wire_invariant_violation_once() {
     p.evaluate_av_invariant();
     p.evaluate_av_invariant(); // still violated: no second event
     assert_eq!(
-        p.take_av_invariant_events(),
-        vec![AvInvariantEvent::Violated(AvInvariantViolation {
-            a_rel_ms: 3_300,
-            v_rel_ms: 4_000,
-            delta_ms: -700,
-        })]
+        p.take_av_events(),
+        vec![AvEvent::Invariant(AvInvariantEvent::Violated(
+            AvInvariantViolation {
+                a_rel_ms: 3_300,
+                v_rel_ms: 4_000,
+                delta_ms: -700,
+            }
+        ))]
     );
     assert!(
-        p.take_av_invariant_events().is_empty(),
+        p.take_av_events().is_empty(),
         "taking the events drains the queue"
     );
     assert_eq!(p.av_invariant_violation_count(), 1);
@@ -527,4 +529,26 @@ fn the_fault_hook_is_the_one_that_was_set() {
     let hook = crate::FaultHook::new();
     pusher.set_fault_hook(hook.clone());
     assert!(pusher.fault_hook().is_some_and(|h| h.same_hook(&hook)));
+}
+
+/// #369: a skew of the content is queued once when it starts and once when it
+/// ends, next to the #367 edges, and never touches the session.
+#[test]
+fn a_skew_of_the_content_is_queued_and_the_session_stays() {
+    let mut p = RtmpPusher::new("rtmp://x:1935/a/b".into(), PusherConfig::default());
+    p.state.connected = true;
+    for (n, lead) in (1..).zip([0, 4_500, 4_500, 4_500, 4_500, 0, 0]) {
+        p.skew.observe_audio(n * 10_000);
+        p.skew.observe_video(n * 10_000 + lead);
+        p.evaluate_skew();
+    }
+    assert_eq!(
+        p.take_av_events(),
+        [
+            AvEvent::SkewExceeded { skew_ms: 4_500 },
+            AvEvent::SkewCleared { skew_ms: 0 },
+        ]
+    );
+    assert!(p.state.connected);
+    assert!(p.take_av_events().is_empty(), "taken once");
 }

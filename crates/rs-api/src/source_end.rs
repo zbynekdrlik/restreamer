@@ -15,7 +15,6 @@
 //! delivery whose end lasted the auto-stop window
 //! (`source_end_auto_stop.rs`).
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -23,10 +22,9 @@ use rs_core::audit::{Action, AuditRow, Severity, Source};
 use rs_core::db::{self, SourceEndMark};
 use rs_core::models::InpointState;
 use sqlx::SqlitePool;
-use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-use crate::obs::ObsClient;
+use crate::broadcast_app::SharedClient;
 use crate::source_end_auto_stop::{HANDOFF_GRACE, ended_for, ended_for_due};
 
 /// How long the ingest must be gone before the end is announced: the
@@ -51,6 +49,11 @@ pub struct Inputs {
     pub obs_connected: bool,
     /// When OBS stopped on purpose, if it did (`ObsState::stopped_at`).
     pub obs_stopped_at: Option<Instant>,
+    /// Whether the broadcast is asked for, where the application says it
+    /// (streamer, #488; `ObsState::wanted`).
+    pub wanted: Option<bool>,
+    /// Since when the event's delivery instance exists.
+    pub delivered_since: Option<Instant>,
     pub pending_uploads: i64,
     pub last_sent_chunk: Option<i64>,
 }
@@ -65,6 +68,9 @@ struct Announce {
     /// (the websocket is gone at the announcing tick) still stopped on purpose.
     deliberate_seen: bool,
     announced: Option<i64>,
+    /// The broadcast is asked for again (streamer, #488), and the VPS still
+    /// holds the end: told every tick until it knows.
+    withdraw: bool,
 }
 
 /// The source end an instance's row is to hold (#446).
@@ -110,6 +116,7 @@ impl Tracker {
         self.stop.disconnected_since = None;
         self.stop.deliberate_seen = false;
         self.stop.announced = None;
+        self.stop.withdraw = false;
     }
 
     /// No publisher is connected (the next connect is a new one).
@@ -163,6 +170,11 @@ impl Tracker {
     /// that disconnect, and every chunk of the event is on S3. The end is
     /// the last uploaded chunk; it is announced again when a late chunk
     /// raised it.
+    ///
+    /// streamer says itself what is asked for (#488), so its end counts also
+    /// when it came during an outage, long after the disconnect. Before any
+    /// publisher was seen (restreamer started anew) it counts when it is
+    /// younger than the delivery. Asked for again is no end.
     pub fn due(&mut self, now: Instant, i: &Inputs) -> Option<i64> {
         let s = &mut self.stop;
         if s.event_id != Some(i.event_id) {
@@ -172,12 +184,20 @@ impl Tracker {
             };
         }
         let since = *s.disconnected_since.get_or_insert(now);
-        let obs_stop_caused_it = i.obs_stopped_at.is_some_and(|at| {
-            at.saturating_duration_since(since)
-                .max(since.saturating_duration_since(at))
-                <= MATCH_WINDOW
+        let stop_caused_it = i.obs_stopped_at.is_some_and(|at| {
+            let late = at.saturating_duration_since(since);
+            let early = since.saturating_duration_since(at);
+            match i.wanted {
+                Some(_) if self.publisher_seen => early <= MATCH_WINDOW,
+                Some(_) => i.delivered_since.is_some_and(|began| began <= at),
+                None => late.max(early) <= MATCH_WINDOW,
+            }
         });
-        s.deliberate_seen |= i.obs_connected && obs_stop_caused_it;
+        s.deliberate_seen |= i.obs_connected && stop_caused_it;
+        if i.wanted == Some(true) {
+            s.deliberate_seen = false;
+            s.withdraw |= s.announced.take().is_some();
+        }
         if now.saturating_duration_since(since) < SETTLE
             || !s.deliberate_seen
             || i.pending_uploads > 0
@@ -191,13 +211,19 @@ impl Tracker {
     /// The VPS accepted `chunk` as the end. Returns whether this is the
     /// first announcement of this stop (the one that is recorded).
     pub fn accepted(&mut self, chunk: i64) -> bool {
+        self.stop.withdraw = false;
         self.stop.announced.replace(chunk).is_none()
     }
 }
 
-/// `POST {vps}/api/source {ended_at_chunk_id}`. An old VPS without the route
+/// `POST {vps}/api/source {ended_at_chunk_id}`; `None` withdraws the end. An
+/// old VPS without the route
 /// answers 404: it keeps the pre-#408 behaviour, and the error is logged.
-pub async fn announce(vps_base_url: &str, auth_token: &str, ended_at: i64) -> Result<(), String> {
+pub async fn announce(
+    vps_base_url: &str,
+    auth_token: &str,
+    ended_at: Option<i64>,
+) -> Result<(), String> {
     let resp = reqwest::Client::new()
         .post(format!("{vps_base_url}/api/source"))
         .bearer_auth(auth_token)
@@ -217,7 +243,7 @@ pub async fn announce(vps_base_url: &str, auth_token: &str, ended_at: i64) -> Re
 pub struct SourceEndWatch {
     pub pool: SqlitePool,
     pub inpoint: InpointState,
-    pub obs: Arc<RwLock<Option<Arc<ObsClient>>>>,
+    pub app: SharedClient,
     pub audit_tx: tokio::sync::mpsc::Sender<AuditRow>,
     /// rs-delivery's port (8000); tests point it at a mock VPS.
     pub vps_port: u16,
@@ -271,14 +297,23 @@ impl SourceEndWatch {
             .ok()
             .flatten()
             .filter(|e| e.delivering_activated)?;
-        let obs = match self.obs.read().await.clone() {
+        let obs = match self.app.read().await.clone() {
             Some(client) => client.get_status().await,
             None => crate::obs::ObsState::default(),
         };
+        let instance = db::get_delivery_instance_by_event(&self.pool, event.id)
+            .await
+            .ok()
+            .flatten();
+        let delivered_for = instance
+            .as_ref()
+            .and_then(|i| rs_core::long_stream::elapsed_secs(&i.created_at, wall));
         let inputs = Inputs {
             event_id: event.id,
             obs_connected: obs.connected,
             obs_stopped_at: obs.stopped_at.filter(|_| obs.stopped_deliberately),
+            wanted: obs.wanted,
+            delivered_since: delivered_for.and_then(|s| now.checked_sub(Duration::from_secs(s))),
             // A failed read counts as "still uploading": never announce early.
             pending_uploads: db::get_pending_chunk_count_for_event(&self.pool, event.id)
                 .await
@@ -289,10 +324,7 @@ impl SourceEndWatch {
                 .flatten(),
         };
         let due = tracker.due(now, &inputs);
-        let instance = db::get_delivery_instance_by_event(&self.pool, event.id)
-            .await
-            .ok()
-            .flatten()?;
+        let instance = instance?;
         // #446: the row's source end, healed toward the desired state. A
         // read error skips the tick (never stop on a guess).
         let mut mark = self.reconcile_mark(tracker, instance.id).await.ok()?;
@@ -308,6 +340,28 @@ impl SourceEndWatch {
                 );
                 tracker.want(event.id, instance.id, None);
                 mark = self.reconcile_mark(tracker, instance.id).await.ok()?;
+            }
+        }
+        let base = format!("http://{}:{}", instance.ipv4, self.vps_port);
+        if obs.wanted == Some(true) {
+            if mark.is_some() {
+                info!(
+                    event = event.id,
+                    instance = instance.id,
+                    "source end: the broadcast is asked for again, clearing the end"
+                );
+                tracker.stop.withdraw = true;
+                tracker.want(event.id, instance.id, None);
+                mark = self.reconcile_mark(tracker, instance.id).await.ok()?;
+            }
+            if tracker.stop.withdraw {
+                match announce(&base, &instance.auth_token, None).await {
+                    Ok(()) => tracker.stop.withdraw = false,
+                    Err(e) => warn!(
+                        event = event.id,
+                        "source end: withdrawing it from the VPS failed: {e}"
+                    ),
+                }
             }
         }
         if mark.is_none()
@@ -336,8 +390,7 @@ impl SourceEndWatch {
             }
         }
         let ended_at = due?;
-        let base = format!("http://{}:{}", instance.ipv4, self.vps_port);
-        if let Err(e) = announce(&base, &instance.auth_token, ended_at).await {
+        if let Err(e) = announce(&base, &instance.auth_token, Some(ended_at)).await {
             warn!(
                 event = event.id,
                 ended_at, "source end: announcing to the VPS failed: {e}"
@@ -346,7 +399,8 @@ impl SourceEndWatch {
         }
         info!(
             event = event.id,
-            ended_at, "source end: OBS stopped on purpose, endpoints play out to chunk {ended_at}"
+            ended_at,
+            "source end: the broadcast was ended on purpose, endpoints play out to chunk {ended_at}"
         );
         if tracker.accepted(ended_at) {
             // #446: the first acceptance starts the window, unless the row

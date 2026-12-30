@@ -543,6 +543,9 @@ mod tests {
         ("av_gate.oauth_file", false),
         ("av_gate.processing_timeout_secs", false),
         ("av_gate.stream_title", false),
+        // #488: which application sends, and where streamer answers.
+        ("broadcast.app", false),
+        ("broadcast.streamer_url", false),
         ("client_uuid", false),
         ("delivery.delivery_delay_secs", false),
         ("delivery.long_stream_warn_secs", false),
@@ -586,6 +589,8 @@ mod tests {
         ("stall_detector.record_threshold_ms", false),
         ("stall_detector.severe_threshold_ms", false),
         ("stall_detector.tick_late_threshold_ms", false),
+        // #83: the OpenRouter key.
+        ("text_check.api_key", true),
         ("youtube.client_id", false),
         ("youtube.client_secret", true),
         ("youtube.device_flow.client_id", false),
@@ -660,6 +665,7 @@ mod tests {
         config.notifications.discord_webhook_url = "https://discord.test/h".into();
         config.notifications.discord_channel_id = "123".into();
         config.obs.ws_password = "fake-g".into();
+        config.text_check.api_key = "fake-h".into();
         config.api.https_domain = Some("example.test".into());
         config.api.acme.hostname = Some("box.example.test".into());
 

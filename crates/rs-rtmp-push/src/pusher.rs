@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::av_event::AvEvent;
 use crate::av_invariant::{AvInvariantEvent, AvInvariantGuard};
 use crate::session::Session;
-use crate::skew::{SkewDecision, SkewTracker};
+use crate::skew::{MAX_AV_SKEW_MS, SkewEvent, SkewTracker};
 use crate::state::Track;
 use crate::{PushError, PusherConfig, PusherState};
 
@@ -22,9 +23,9 @@ pub struct RtmpPusher {
     /// the latest audio/video tags must equal their content (chunk)
     /// relation. Fed with the u32 ts ACTUALLY written to the wire.
     av_guard: AvInvariantGuard,
-    /// Guard edges not yet taken by the consumer (which turns them into
-    /// `AvInvariantViolated` / `AvInvariantRestored` audit rows).
-    av_events: Vec<AvInvariantEvent>,
+    /// Edges of both guards not yet taken by the consumer, which turns them
+    /// into audit rows.
+    av_events: Vec<AvEvent>,
     /// #424: the wire span of the last SUCCESSFUL `push_flv_bytes` (cleared
     /// when a push starts), for the VPS per-chunk push log.
     last_wire_span: Option<crate::WireSpan>,
@@ -193,7 +194,7 @@ impl RtmpPusher {
             config,
             state: PusherState::default(),
             session: None,
-            skew: SkewTracker::default(),
+            skew: SkewTracker::new(MAX_AV_SKEW_MS),
             av_guard: AvInvariantGuard::default(),
             av_events: Vec::new(),
             last_wire_span: None,
@@ -257,12 +258,6 @@ impl RtmpPusher {
         self.skew.last_skew_ms()
     }
 
-    /// Times this pusher has tripped the A/V-skew guard and forced a recovery
-    /// reconnect (issue #257). Companion to `reconnect_count` for alerting.
-    pub fn av_skew_trip_count(&self) -> u32 {
-        self.skew.trip_count()
-    }
-
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -282,9 +277,9 @@ impl RtmpPusher {
         self.session.as_ref().map_or(0, Session::pings_answered)
     }
 
-    /// Drain the A/V invariant guard edges recorded since the last call
-    /// (#367). The consumer audits each one.
-    pub fn take_av_invariant_events(&mut self) -> Vec<AvInvariantEvent> {
+    /// Drain the edges both A/V guards recorded since the last call (#367,
+    /// #369). The consumer audits each one.
+    pub fn take_av_events(&mut self) -> Vec<AvEvent> {
         std::mem::take(&mut self.av_events)
     }
 
@@ -475,7 +470,33 @@ impl RtmpPusher {
                 "rtmp_push: A/V invariant restored -- wire relation equals content relation (#367)"
             ),
         }
-        self.av_events.push(event);
+        self.av_events.push(AvEvent::Invariant(event));
+    }
+
+    /// Chunk-end evaluation of the content's own skew (#257): log an edge and
+    /// queue it for the consumer's audit row. It never touches the session,
+    /// because a reconnect keeps the relation of the two tracks (#369).
+    fn evaluate_skew(&mut self) {
+        let edge = self.skew.evaluate_chunk();
+        let skew_ms = self.skew.last_skew_ms();
+        match edge {
+            Some(SkewEvent::Detected) => {
+                tracing::warn!(
+                    skew_ms,
+                    limit_ms = MAX_AV_SKEW_MS,
+                    "rtmp_push: A/V SKEW in the content -- reported, the session goes on (#369)"
+                );
+                self.av_events.push(AvEvent::SkewExceeded { skew_ms });
+            }
+            Some(SkewEvent::Cleared) => {
+                tracing::info!(
+                    skew_ms,
+                    "rtmp_push: the A/V skew in the content is gone (#369)"
+                );
+                self.av_events.push(AvEvent::SkewCleared { skew_ms });
+            }
+            None => {}
+        }
     }
 
     /// Per-session state reset after a fresh RTMP connect.
@@ -505,9 +526,6 @@ impl RtmpPusher {
         // of one track with a new-mapping sample of the other.
         self.av_guard.begin_new_transform();
         // The relative skew detector measures from the new session (#257).
-        // Since #367 a reconnect no longer changes the wire A/V relation (it
-        // is the content's by construction), so this resets the baseline; it
-        // does not "fix" a content-side STEP.
         self.skew.reset_tracks();
     }
 
@@ -597,9 +615,13 @@ impl RtmpPusher {
         if self.session.is_none() {
             let is_reconnect = self.state.last_output_ts_ms > 0;
             self.peer_addr = None;
-            let connect_result = Session::connect(
+            let options = crate::SessionOptions {
+                tcp_timeout: Duration::from_millis(self.config.timeout_ms),
+                ..Default::default()
+            };
+            let connect_result = Session::connect_traced(
                 &self.url,
-                self.config.timeout_ms,
+                &options,
                 &mut self.peer_addr,
                 self.fault.as_ref(),
             )
@@ -766,37 +788,11 @@ impl RtmpPusher {
         let pacing_residual_ms = target_ms.saturating_sub(actual_ms);
         let regression_reanchor_count = self.state.regression_reanchor_count;
 
-        // #367: the absolute (no-baseline) invariant -- evaluated first so a
-        // violation is queued for audit even when the skew guard trips below.
+        // Both A/V guards only report: #367 what the pipeline put between the
+        // tracks, #257 a drift that came with the content.
         self.evaluate_av_invariant();
-        // Issue #257 — cross-track A/V-skew guard (relative to its baseline;
-        // it watches for a source-side DRIFT). A sustained over-threshold
-        // skew trips a CLEAN reconnect: drop the session and return
-        // AvSkewExceeded so the consumer force-closes. Strict 1× — recovery
-        // is ONLY a reconnect, never a speed-up. Debounced + rate-limited
-        // inside SkewTracker so a persistent upstream skew cannot thrash
-        // reconnects.
-        let skew_decision = self.skew.evaluate_chunk(actual_ms);
+        self.evaluate_skew();
         let av_skew_ms = self.skew.last_skew_ms();
-        if skew_decision == SkewDecision::TripRecovery {
-            tracing::error!(
-                av_skew_ms,
-                max_av_skew_ms = crate::skew::MAX_AV_SKEW_MS,
-                // #359: which regime tripped — Normal (4000 ms threshold) or the
-                // DriftHold hard cap (SKEW_HOLD_MAX_MS) — so this line and the
-                // SkewTracker's own trip log agree on the acting threshold.
-                mode = ?self.skew.mode(),
-                a_out = max_audio_output_ts,
-                v_out = max_video_output_ts,
-                trip_count = self.skew.trip_count(),
-                "rtmp_push: A/V SKEW EXCEEDED -- forcing clean reconnect to re-anchor both tracks (#257)"
-            );
-            self.state.connected = false;
-            self.session = None;
-            return Err(PushError::AvSkewExceeded {
-                skew_ms: av_skew_ms,
-            });
-        }
 
         // Issue #171 — chunk-end rate cap. Caps push rate at
         // CATCHUP_FACTOR_PCT/100 × real-time so a post-RemoteClosed

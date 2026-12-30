@@ -69,10 +69,9 @@ paths:
     (the app is down; the release may fix it); a timeout, an HTTP error, or a refusal
     while the GUI runs (another `api.port`/`api.bind`) is an error. The status
     request has its own 10 s bound;
-  - it installs only a `.deb` whose `.deb.sig` verifies with `UPDATER_PUBKEY` (pinned to
-    `tauri.conf.json`'s updater pubkey by a test) AND whose signed comment names that
-    exact file (`file:Restreamer_<v>_amd64.deb`): a renamed old package cannot pose as
-    a newer release;
+  - it installs only a `.deb` whose `.deb.sig` verifies with `UPDATER_PUBKEY` AND whose signed
+    comment names that exact file (`file:Restreamer_<v>_amd64.deb`): a renamed old
+    package cannot pose as a newer release;
   - it installs with `apt-get install -y -f --no-remove` (a new Depends gets
     installed; `-f` repairs a hand `dpkg -i` that left the package unpacked, which
     otherwise blocks every later apt install; `--no-remove` never removes another
@@ -84,6 +83,12 @@ paths:
     timer starts again at the next boot. On 25.10 a session ran `disable --now` plus a
     transient `systemd-run --on-calendar` re-enable; the box rebooted, the transient unit
     was gone, and stream-pp sat on 0.29.57 with the timer off until 27.10 (#323).
+
+  - **After every release read this on stream-pp.** An event the crew did not Stop holds the
+    update for good: the auto-stop after the program (#446) ends only the delivery and leaves
+    `receiving_activated` on. Seen 8.12. and 28.12.2026. The owner keeps the idle rule (#452):
+    with no publisher connected, `POST /api/v1/events/<id>/deactivate`, and the next check
+    installs it.
 
   Read it with `journalctl -u restreamer-upgrade` (one line per check) and
   `systemctl list-timers restreamer-upgrade.timer`. The release signs the `.deb` with

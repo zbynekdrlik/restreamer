@@ -136,8 +136,7 @@ app-wide runtime, two ~5-7 s stalls on 2026-10-04 cost 416 frames.
   deploy step. Both unregister and re-register the task every run.
   `install_script_defaults.rs` pins both.
 - `apply_process_priority` at `ServiceCore` startup raises a process still
-  below Normal (a task registered before #368, e.g. a box upgraded by the
-  in-app updater) and switches EcoQoS throttling off. It NEVER raises above
+  below Normal (a task registered before #368) and switches EcoQoS throttling off. It NEVER raises above
   Normal: stream OBS runs BelowNormal (camera-box's domain).
 - Task priority 7 also sets memory priority 2 (LOW) and I/O priority 1
   (Low) (measured on stream.lan, #368 issuecomment-6012351712), so startup

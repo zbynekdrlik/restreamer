@@ -103,7 +103,7 @@ impl Pushable for SequencedPusher {
         self.close().await
     }
 
-    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+    fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
         // This mock does not model the #367 invariant guard.
         Vec::new()
     }

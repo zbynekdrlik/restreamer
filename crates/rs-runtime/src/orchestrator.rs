@@ -310,7 +310,8 @@ impl ServiceCore {
             // #261: build the Discord outage notifier from config. Returns None
             // (disabled) when the operator has not set a webhook URL, so the
             // writer runs unchanged until notifications are configured.
-            let notifier = rs_core::notify::OutageNotifier::from_config(&self.config.notifications);
+            let notifier = rs_core::notify::OutageNotifier::from_config(&self.config.notifications)
+                .map(|n| n.naming(Arc::clone(&api_state.config_live)));
             tokio::spawn(async move {
                 rs_core::audit::audit_writer_task(pool, ws_tx, audit_rx, notifier).await;
             });
@@ -391,6 +392,7 @@ impl ServiceCore {
         let boot_av_gate_state = api_state.clone();
         let output_watch_state = api_state.clone();
         let outage_clip_pool = api_state.pool.clone();
+        let text_check_state = api_state.clone();
         let (actual_addr, api_handle) = rs_api::serve(api_state, api_addr).await?;
         info!("API server running on {actual_addr}");
 
@@ -480,6 +482,12 @@ impl ServiceCore {
         // #455: tell the VPS which YouTube broadcasts need the outage clip.
         tokio::spawn(rs_api::outage_clip::run_outage_clip(
             outage_clip_pool,
+            shutdown.subscribe(),
+        ));
+
+        // #83: grammar mistakes in the texts of our broadcasts.
+        tokio::spawn(rs_api::text_check::run_text_check(
+            text_check_state,
             shutdown.subscribe(),
         ));
 

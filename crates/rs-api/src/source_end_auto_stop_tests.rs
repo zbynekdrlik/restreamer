@@ -17,9 +17,10 @@ use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::*;
+use crate::broadcast_app::BroadcastClient;
 use crate::delivery::DeliveryOrchestrator;
 use crate::delivery_log_capture::LogCaptureEnv;
-use crate::obs::{ObsClient, ObsState};
+use crate::obs::ObsState;
 use crate::source_end::{SETTLE, SourceEndWatch, Tracker};
 
 const HETZNER_ID: i64 = 9396;
@@ -115,7 +116,7 @@ async fn rig(deletes: u64) -> Rig {
     let watch = SourceEndWatch {
         pool,
         inpoint: InpointState::new(),
-        obs: Arc::new(RwLock::new(Some(Arc::new(ObsClient::with_state(obs))))),
+        app: Arc::new(RwLock::new(Some(Arc::new(BroadcastClient::Fixed(obs))))),
         audit_tx,
         vps_port: mock.address().port(),
         auto_stop: Some(AutoStop {
@@ -504,7 +505,7 @@ fn wall(t: Instant) -> chrono::DateTime<chrono::Utc> {
 async fn a_resumed_stop_is_not_read_back_at_a_later_outage() {
     let mut r = rig(0).await;
     persist_end(&r.watch.pool, r.instance_id, 40).await;
-    *r.watch.obs.write().await = None;
+    *r.watch.app.write().await = None;
     let mut tracker = Tracker::default();
     let t0 = Instant::now();
 

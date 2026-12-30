@@ -160,9 +160,9 @@ them here.
   "client_uuid": "95da874e-6b06-41e5-99db-6f47a459c48b",
   "manager_url": "https://restreamer.newlevel.media",
   "s3": {
-    "bucket": "restreamer-chunks",
-    "region": "eu-central-1",
-    "endpoint": "https://eu-central-1.linodeobjects.com",
+    "bucket": "restreamer-live-fsn1",
+    "region": "fsn1",
+    "endpoint": "https://fsn1.your-objectstorage.com",
     "access_key_id": "<S3 access key — live value in C:\\ProgramData\\Restreamer\\config.json on stream.lan; the value historically committed here was a stale, dead Linode-era key>",
     "secret_access_key": "<S3 secret key — same as above>"
   },
@@ -388,7 +388,7 @@ The fast-endpoint / delivery logic runs in **`rs-delivery`** (Linux binary on th
 2. **Build the Linux binary**: `cargo build --release -p rs-delivery`, plus `cargo clippy -p rs-delivery --all-targets -- -D warnings` + `cargo test -p rs-delivery --lib`.
 3. **glibc MUST match the VPS**: VPS image is `ubuntu-24.04` (glibc 2.39) — see `delivery.rs` `create_server("ubuntu-24.04")`. Build on a 24.04 host (dev2 is one) → `objdump -T rs-delivery | grep GLIBC` max must be ≤ 2.39. A newer-glibc binary crashes on VPS boot.
 4. **Transfer the binary to stream-snv through its MCP** (#422): `remoteos-call linux-stream-snv put rs-delivery /tmp/rs-delivery-<ver>`. ssh/scp to the box is break-glass only. **Always re-verify sha256 on the box** (`remoteos-call linux-stream-snv Shell 'sha256sum /tmp/rs-delivery-<ver>'`): an internet blip once truncated a transfer silently to 1 MB with exit 0; re-send until the box sha matches the built binary's sha.
-5. **Upload to S3 FROM the box** (creds stay local, never echoed): read `~/.config/restreamer/config.json` `.s3` (endpoint `fsn1.your-objectstorage.com`, bucket `restreamer-chunks-fsn1`, access/secret key), set `AWS_*` env, `aws --endpoint-url <ep>` is present on the box. **Back up first**: `aws s3 cp s3://<b>/rs-delivery-<ver> s3://<b>/rs-delivery-<ver>.release-backup-preNNN`. Then overwrite the versioned key the client requests: `aws s3api put-object --key rs-delivery-<ver> --body <file> --acl public-read --content-type application/octet-stream` (public-read = cloud-init fetches anonymously).
+5. **Upload to S3 FROM the box** (creds stay local, never echoed): read `~/.config/restreamer/config.json` `.s3` (endpoint `fsn1.your-objectstorage.com`, bucket `restreamer-live-fsn1`, access/secret key), set `AWS_*` env, `aws --endpoint-url <ep>` is present on the box. **Back up first**: `aws s3 cp s3://<b>/rs-delivery-<ver> s3://<b>/rs-delivery-<ver>.release-backup-preNNN`. Then overwrite the versioned key the client requests: `aws s3api put-object --key rs-delivery-<ver> --body <file> --acl public-read --content-type application/octet-stream` (public-read = cloud-init fetches anonymously).
 6. **Verify via anonymous GET** (exactly cloud-init's path): `curl -sS <ep>/<b>/rs-delivery-<ver> | sha256sum` → sha256 must equal the built binary.
 7. **Effect + caveats**: takes effect on the NEXT `Start Delivering` (fresh VPS); the running stream + stream.lan exe are untouched. Keep the patched binary reporting the SAME version (don't bump) so the post-boot lockstep gate (`delivery_binary.rs versions_match`) passes. This DEVIATES from the immutable-versioned-object design — track it and replace with a proper CI-built `+1` release; then the backup key can be deleted. Full functional proof only comes when the next round spins a VPS.
 

@@ -42,7 +42,7 @@ impl crate::pushable::Pushable for Rec {
         0
     }
 
-    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+    fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
         Vec::new()
     }
 }

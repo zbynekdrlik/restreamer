@@ -394,8 +394,8 @@ struct EndpointStatusEntry {
     /// the moment of death, lifetime, reason, stderr tail, and the
     /// backoff applied before the next spawn.
     restart_history: Vec<crate::endpoint_task::FfmpegRestartRecord>,
-    /// Current delivery mode: "normal", "warmup", "rescue",
-    /// "silent" (#455), "recovering".
+    /// Current delivery mode: "normal", "warmup", "waiting" (#263),
+    /// "rescue", "silent" (#455), "recovering".
     delivery_mode: String,
     /// ETA in seconds until rescue mode ends (warmup or buffer refill).
     #[serde(skip_serializing_if = "Option::is_none")]

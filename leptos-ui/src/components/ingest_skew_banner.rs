@@ -1,11 +1,9 @@
 //! Dedicated banner for ingest-side A/V desync at the SOURCE (OBS) (#354).
 //!
 //! When OBS feeds video and audio desynced past `inpoint.skew_threshold_ms`,
-//! every delivery endpoint skew-kills in a loop and the audience sees a frozen
-//! / stuttering stream. The old dashboard only showed a generic "upstream
-//! outage" banner and per-endpoint reconnect counters — nothing named the
-//! cause or the remedy. This banner does both, in plain Slovak, so the
-//! operator restarts OBS immediately instead of diagnosing by luck.
+//! the audience hears the sound beside the picture. This banner names the
+//! cause and the remedy in plain Slovak, so the operator restarts OBS
+//! immediately instead of diagnosing by luck.
 //!
 //! Driven by `store.ingest_skew_active` (latched over-threshold flag) +
 //! `store.ingest_skew_ms` (the live skew, for the "~N s" number), both
@@ -27,10 +25,13 @@ pub fn IngestSkewBanner() -> impl IntoView {
         <Show when=move || active.get()>
             <div class="banner banner--critical" role="alert" data-testid="ingest-skew-banner">
                 {move || {
+                    let app = store.obs_status.get().app;
                     format!(
-                        "\u{1F534} Zvuk a obraz z OBS sú rozídené o ~{} s — reštartuj stream v OBS. \
-                         Kým to platí, delivery sa nedá spustiť (každý cieľ by spadol).",
-                        secs.get()
+                        "\u{1F534} Zvuk a obraz {} sú rozídené o ~{} s — reštartuj stream {}. \
+                         Kým to platí, delivery sa nedá spustiť (diváci by mali zvuk mimo obrazu).",
+                        app.from_it(),
+                        secs.get(),
+                        app.in_it()
                     )
                 }}
             </div>

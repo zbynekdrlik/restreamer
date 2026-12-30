@@ -10,6 +10,7 @@ pub mod manage;
 pub mod oauth;
 pub mod quota;
 pub mod streams;
+pub mod texts;
 
 #[derive(Debug, Error)]
 pub enum YouTubeError {

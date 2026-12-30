@@ -51,6 +51,16 @@ app.use(express.static(distDir));
 let oauthGrants = {};
 let oauthRows = []; // persisted rows returned by GET /api/v1/youtube/oauths
 let oauthSuggestByEndpoint = {}; // #199: { endpointId: {oauth_id, owners, probed_ok} }
+// #83: what GET /api/v1/text-check answers; a box without the key checks nothing.
+const textCheckOff = {
+  enabled: false,
+  checked_at: null,
+  problem: null,
+  unread: [],
+  checked: 0,
+  broadcasts: [],
+};
+let textCheck = textCheckOff;
 
 // Scenario selection — set by `POST /api/v1/_test/scenario` before page.goto.
 // Supported values:
@@ -406,7 +416,7 @@ app.post("/api/v1/events/:id/start-stream", (req, res) => {
     (e) => e.id !== id && (e.receiving_activated || e.delivering_activated),
   );
   if (conflict) {
-    return res.status(409).json({ error: "another event is active" });
+    return res.status(409).send(`Ešte beží vysielanie „${conflict.name}“. Najprv ho zastav.`);
   }
   // #354: mirrors the REAL backend's ingest-skew gate on this same endpoint
   // (stream_handlers::start_stream) -- the operator dashboard's Start
@@ -1301,6 +1311,22 @@ app.post("/api/v1/_test/oauth-device-grant", (req, res) => {
   res.json({ ok: true });
 });
 
+// #83: the grammar check. A spec sets the answer with _test/text-check; a word
+// put aside disappears from it, as on the server.
+app.get("/api/v1/text-check", (_req, res) => res.json(textCheck));
+app.post("/api/v1/text-check/ignored", (req, res) => {
+  const wrong = req.body.wrong.toLowerCase();
+  const broadcasts = textCheck.broadcasts
+    .map((b) => ({ ...b, mistakes: b.mistakes.filter((m) => m.wrong.toLowerCase() !== wrong) }))
+    .filter((b) => b.mistakes.length > 0);
+  textCheck = { ...textCheck, broadcasts };
+  res.status(204).end();
+});
+app.post("/api/v1/_test/text-check", (req, res) => {
+  textCheck = { ...textCheckOff, enabled: true, ...req.body };
+  res.json({ ok: true });
+});
+
 // Diagnostics: pacing time-series (empty series for all E2E tests — no real
 // chunks exist in the mock, but the endpoint must return a valid response so
 // the panel renders without errors).
@@ -1397,8 +1423,44 @@ app.post("/api/v1/_test/ui-usage-reset", (_req, res) => {
 });
 
 // Test-only: reset all mock data to initial state between tests
+// #488: the two buttons of the application that sends the program. The mock
+// keeps who asked for what, and refuses when a test says so.
+let broadcastCommands = [];
+let broadcastRefusal = null; // { status, text }
+let config = null;
+const initialConfig = {
+  broadcast: { app: "obs", streamer_url: "http://127.0.0.1:8785" },
+  obs: { enabled: true, ws_url: "ws://127.0.0.1:4455", ws_password: "" },
+};
+for (const [command, on] of [["start-stream", true], ["stop-stream", false]]) {
+  app.post(`/api/v1/obs/${command}`, (req, res) => {
+    broadcastCommands.push({ on, by: req.headers["x-client"] ?? null });
+    if (broadcastRefusal) {
+      return res.status(broadcastRefusal.status).send(broadcastRefusal.text);
+    }
+    res.sendStatus(200);
+  });
+}
+app.get("/api/v1/_test/broadcast-commands", (_req, res) => res.json(broadcastCommands));
+app.post("/api/v1/_test/broadcast-refusal", (req, res) => {
+  broadcastRefusal = req.body;
+  res.json({ ok: true });
+});
+app.get("/api/v1/config", (_req, res) => res.json(config ?? initialConfig));
+app.patch("/api/v1/config", (req, res) => {
+  const { app: application, streamer_url: url = "" } = req.body.broadcast ?? {};
+  if (application === "streamer" && !url.startsWith("http://")) {
+    return res.status(400).send("broadcast.streamer_url must begin with http://");
+  }
+  config = { ...(config ?? initialConfig), ...req.body };
+  res.json(config);
+});
+
 app.post("/api/v1/__reset", (_req, res) => {
   uiUsagePosts = [];
+  broadcastCommands = [];
+  broadcastRefusal = null;
+  config = null;
   events = JSON.parse(JSON.stringify(initialEvents));
   endpoints = JSON.parse(JSON.stringify(initialEndpoints));
   templates = JSON.parse(JSON.stringify(initialTemplates));
@@ -1412,6 +1474,7 @@ app.post("/api/v1/__reset", (_req, res) => {
   oauthGrants = {};
   oauthRows = [];
   oauthSuggestByEndpoint = {};
+  textCheck = textCheckOff;
   lastDestroyByEvent = {};
   changeKeyOps = [];
   controlRooms = { event: null, destinations: [] };

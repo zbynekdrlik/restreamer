@@ -590,14 +590,14 @@ async fn a_restarted_obs_client_follows_the_switch() {
     state.rig.begin_off().unwrap().commit();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    state
-        .restart_obs_client(&rs_core::config::ObsConfig {
-            enabled: true,
-            ws_url: format!("ws://127.0.0.1:{port}"),
-            ws_password: String::new(),
-        })
-        .await;
-    assert!(state.obs_client.read().await.is_some());
+    let mut config = Config::for_testing();
+    config.obs = rs_core::config::ObsConfig {
+        enabled: true,
+        ws_url: format!("ws://127.0.0.1:{port}"),
+        ws_password: String::new(),
+    };
+    state.restart_broadcast_client(&config).await;
+    assert!(state.broadcast_client.read().await.is_some());
     let wait = std::time::Duration::from_millis(300);
     assert!(
         tokio::time::timeout(wait, listener.accept()).await.is_err(),
@@ -626,6 +626,7 @@ fn event(name: &str, receiving: bool, delivering: bool) -> StreamingEvent {
 }
 
 const ON_AIR: ObsFacts = ObsFacts {
+    app: BroadcastApp::Obs,
     connected: true,
     streaming: true,
     recording: true,
@@ -708,7 +709,8 @@ fn receiving_or_delivering_is_an_event_and_e2e_or_idle_is_not() {
 }
 
 async fn with_obs(state: &AppState, obs: Option<crate::obs::ObsState>) {
-    *state.obs_client.write().await = obs.map(|s| Arc::new(crate::obs::ObsClient::with_state(s)));
+    *state.broadcast_client.write().await =
+        obs.map(|s| Arc::new(crate::broadcast_app::BroadcastClient::Fixed(s)));
 }
 
 #[tokio::test]
@@ -857,4 +859,78 @@ async fn the_status_is_bad_while_nothing_arrives_from_a_streaming_obs() {
         problem.contains("nothing has arrived for 21 s"),
         "{problem}"
     );
+}
+
+// --- #488: the house's program comes from streamer --------------------------
+
+const STREAMER_ON_AIR: ObsFacts = ObsFacts {
+    app: BroadcastApp::Streamer,
+    ..ON_AIR
+};
+
+#[test]
+fn during_an_event_streamer_is_judged_by_its_own_name() {
+    let ev = event("Nedeľa", true, true);
+    let judged = |facts: ObsFacts| judge_event(Some(&ev), Some(&facts));
+    assert_eq!(judged(STREAMER_ON_AIR), Vec::<String>::new());
+    // It records by a rule of its own and says itself when it cannot.
+    let no_recording = ObsFacts {
+        recording: false,
+        ..STREAMER_ON_AIR
+    };
+    assert_eq!(judged(no_recording), Vec::<String>::new());
+    let outage = ObsFacts {
+        streaming: false,
+        ..no_recording
+    };
+    assert_eq!(
+        judged(outage),
+        [r#"event "Nedeľa": streamer is not streaming"#]
+    );
+    assert_eq!(
+        judged(ObsFacts {
+            stopped_deliberately: true,
+            ..outage
+        }),
+        [r#"event "Nedeľa": streamer is not streaming (stopped on purpose)"#]
+    );
+    assert_eq!(
+        judged(ObsFacts {
+            connected: false,
+            ..outage
+        }),
+        [r#"event "Nedeľa": streamer does not answer"#]
+    );
+}
+
+#[test]
+fn nothing_that_arrives_from_streamer_is_its_problem() {
+    let ev = event("Nedeľa", true, true);
+    let mut watch = ArrivalWatch::default();
+    let t0 = Instant::now();
+    let facts = Some(&STREAMER_ON_AIR);
+    assert_eq!(watch.judge(Some(&ev), facts, t0), None);
+    assert_eq!(
+        watch.judge(Some(&ev), facts, t0 + STANDSTILL).unwrap(),
+        r#"event "Nedeľa": streamer says it streams, but nothing has arrived for 20 s"#
+    );
+}
+
+#[tokio::test]
+async fn the_status_names_streamer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _audit) = state_in(dir.path(), Config::for_testing()).await;
+    let connected = crate::obs::ObsState {
+        connected: true,
+        ..crate::obs::ObsState::of(BroadcastApp::Streamer)
+    };
+    with_obs(&state, Some(connected)).await;
+    add_event(&state, "Nedeľa", true, false).await;
+    let (_, body) = get_status(&state).await;
+    assert_eq!(body["health"], "bad", "{body}");
+    assert_eq!(
+        body["problems"],
+        serde_json::json!([r#"event "Nedeľa": streamer is not streaming"#])
+    );
+    assert_eq!(body["obs_streaming"], false);
 }

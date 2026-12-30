@@ -63,6 +63,11 @@ async fn start_stream_rejects_when_ingest_skew_active() {
         StatusCode::BAD_REQUEST,
         "the REAL start-stream endpoint must be blocked by the ingest-skew gate"
     );
+    let why = axum::body::to_bytes(resp.into_body(), 1 << 12).await;
+    assert_eq!(
+        why.unwrap(),
+        "Zvuk a obraz z OBS sú rozídené o ~25 s. Reštartuj stream v OBS."
+    );
 
     // `start_stream` sets receiving/delivering_activated BEFORE the VPS-gate
     // check runs (matching the pre-existing Hetzner-not-configured

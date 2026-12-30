@@ -25,7 +25,7 @@ members = [
 exclude = ["src-tauri", "leptos-ui", "vendor/rtmp"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/zbynekdrlik/restreamer"
@@ -45,7 +45,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 tokio-rustls = "0.26"
 webpki-roots = "0.26"
 rcgen = "0.13"
-tower = "0.5"
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "trace", "fs"] }
 
 # Database
@@ -76,9 +76,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 # Hashing
 md-5 = "0.10"
 
-# RTMP (xiu ecosystem)
+# RTMP (xiu ecosystem). `rtmp` is exact, as `bytesio` and `xflv` are in
+# rs-rtmp-push: streamer takes that crate as a git dependency (#489), our
+# Cargo.lock does not travel with it, and rtmp 0.6.7 has another API.
 streamhub = "0.2"
-rtmp = "0.6"
+rtmp = "=0.6.5"
 
 # Logging bridge (xiu crates use `log`, we use `tracing`)
 log = "0.4"

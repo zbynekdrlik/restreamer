@@ -4,7 +4,6 @@ mod native_dialog;
 mod state;
 mod tray;
 mod tray_icons;
-mod updater;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -132,7 +131,6 @@ pub fn run() {
 
     if let Err(e) = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -268,9 +266,6 @@ pub fn run() {
             // #393: the window is visible from the start; load the dashboard
             // once the embedded server answers.
             dashboard_load::load_when_ready(app.handle());
-
-            // Start update checker
-            updater::start_update_checker(app.handle());
 
             Ok(())
         })

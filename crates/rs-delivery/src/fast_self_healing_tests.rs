@@ -523,7 +523,7 @@ mod fast_upload_gap_regression {
             self.close().await
         }
 
-        fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+        fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
             // This mock does not model the #367 invariant guard.
             Vec::new()
         }
@@ -608,6 +608,9 @@ mod fast_upload_gap_regression {
                  video): {recorded:?}"
             );
         }
+
+        // #263: no clip runs yet, so the dashboard must not say it does.
+        assert_eq!(stats.lock().await.delivery_mode, "waiting");
 
         // Phase 2 — keep the gap open WELL past the old 10s rescue threshold.
         // The keepalive must STILL push only the freeze chunk: a long gap is a

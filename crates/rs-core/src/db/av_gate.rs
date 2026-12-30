@@ -5,6 +5,8 @@
 //! transition (`save`). After a crash, the boot reconcile reads the rows that
 //! never reached a terminal state (`list_unfinished`) and tears them down.
 
+use std::collections::HashSet;
+
 use crate::error::Result;
 use sqlx::Row;
 use sqlx::sqlite::SqlitePool;
@@ -205,6 +207,17 @@ pub async fn quota_units_since(pool: &SqlitePool, since: &str) -> Result<i64> {
     .fetch_one(pool)
     .await?;
     Ok(total)
+}
+
+/// The YouTube broadcasts our own measurement made (#83: their texts are ours,
+/// not a channel's).
+pub async fn test_broadcast_ids(pool: &SqlitePool) -> Result<HashSet<String>> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT broadcast_id FROM av_gate_sessions WHERE broadcast_id IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
 }
 
 #[cfg(test)]

@@ -102,13 +102,6 @@ pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
         true,
         None::<&str>,
     )?;
-    let check_updates = MenuItem::with_id(
-        app,
-        "check_updates",
-        "Check for Updates...",
-        true,
-        None::<&str>,
-    )?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
 
     let menu = MenuBuilder::new(app)
@@ -126,7 +119,6 @@ pub fn setup_tray(app: &App) -> Result<(), Box<dyn std::error::Error>> {
         .item(&view_logs)
         .item(&clear_chunks)
         .separator()
-        .item(&check_updates)
         .item(&quit)
         .build()?;
 
@@ -306,12 +298,6 @@ fn handle_menu_event(app: &AppHandle<Wry>, event_id: &str) {
                     .arg(&log)
                     .spawn();
             }
-        }
-        "check_updates" => {
-            let handle = app.clone();
-            tauri::async_runtime::spawn(async move {
-                crate::updater::manual_check(&handle).await;
-            });
         }
         "quit" => {
             // Trigger shutdown of embedded service

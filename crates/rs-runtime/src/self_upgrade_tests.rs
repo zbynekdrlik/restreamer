@@ -157,17 +157,6 @@ fn a_signature_made_for_another_file_name_is_refused() {
     assert!(verify_signature(PAYLOAD, SIG_A, PUB_A, "Restreamer_0.29.5").is_err());
 }
 
-#[test]
-fn the_compiled_key_is_the_one_tauri_conf_declares() {
-    let conf: Value = serde_json::from_str(include_str!("../../../src-tauri/tauri.conf.json"))
-        .expect("tauri.conf.json parses");
-    assert_eq!(
-        conf.pointer("/plugins/updater/pubkey")
-            .and_then(Value::as_str),
-        Some(UPDATER_PUBKEY)
-    );
-}
-
 fn installed(status: &str, version: &str) -> Installed {
     parse_dpkg_query(&format!("{status} {version}")).unwrap()
 }

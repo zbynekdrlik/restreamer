@@ -127,10 +127,10 @@ impl<P: Pushable + Send> Pushable for Silence<P> {
         self.live.as_ref().map_or(0, Pushable::av_skew_ms)
     }
 
-    fn take_av_invariant_events(&mut self) -> Vec<rs_rtmp_push::AvInvariantEvent> {
+    fn take_av_events(&mut self) -> Vec<rs_rtmp_push::AvEvent> {
         self.live
             .as_mut()
-            .map_or_else(Vec::new, Pushable::take_av_invariant_events)
+            .map_or_else(Vec::new, Pushable::take_av_events)
     }
 
     fn last_wire_span(&self) -> Option<rs_rtmp_push::WireSpan> {
