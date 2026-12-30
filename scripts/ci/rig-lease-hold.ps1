@@ -8,7 +8,7 @@
 #                    restreamer #458. A 409 (the rig is held; we keep our FIFO place) retries
 #                    until the job's shared deadline (RIG_LEASE_DEADLINE_EPOCH, recorded by
 #                    rig-lease-wait.ps1), then fails the job with the holder. A 403 (over our
-#                    ceiling without a camera-box booking) is final: it fails at once. On 200
+#                    ceiling without a booking by dcontroller) is final: it fails at once. On 200
 #                    it keeps the lease id in $RUNNER_TEMP, writes RIG_LEASE_HELD=true to
 #                    GITHUB_ENV and starts a detached heartbeat (-Action Beat).
 #   -Action Beat     the detached heartbeat: POST /rig-lease/heartbeat every
@@ -50,7 +50,7 @@ $LostFile = Join-Path $StateDir "rig-lease-lost"
 $BeatLog = Join-Path $StateDir "rig-lease-beat.log"
 $OwnerFile = Join-Path $StateDir "rig-lease-job-owner"
 $HoldFile = Join-Path $StateDir "rig-lease-hold"
-# camera-box issue 1580: restreamer's standing ceiling (longer needs their booking) and
+# Restreamer's standing ceiling (longer needs a booking: dcontroller issue 445) and
 # the server's hard maximum for one hold.
 $HoldCeilingS = 4500
 $HoldMaxS = 14400
@@ -104,7 +104,7 @@ function Invoke-Acquire {
   $hold = $HoldCeilingS
   if ($env:RIG_LEASE_HOLD_S) { $hold = $env:RIG_LEASE_HOLD_S -as [int] }
   if ($null -eq $hold -or $hold -lt 60 -or $hold -gt $HoldCeilingS) {
-    Write-Host "::error::[rig-lease] RIG_LEASE_HOLD_S='$($env:RIG_LEASE_HOLD_S)' must be 60..$HoldCeilingS (our ceiling; longer needs a camera-box booking)"
+    Write-Host "::error::[rig-lease] RIG_LEASE_HOLD_S='$($env:RIG_LEASE_HOLD_S)' must be 60..$HoldCeilingS (our ceiling; longer needs a booking: ask dcontroller)"
     exit 1
   }
   $runUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
@@ -139,7 +139,7 @@ function Invoke-Acquire {
       403 {
         # Final (camera-box issue 1580): over our ceiling without a booking. Retrying
         # never helps; the ask is recorded on their side (/rig-lease.json asks).
-        Write-Host "::error::[rig-lease] acquire refused 403 ($($r.text)): a ${hold}s hold needs a camera-box booking -- not starting OBS streaming"
+        Write-Host "::error::[rig-lease] acquire refused 403 ($($r.text)): a ${hold}s hold needs a booking for this time and these parts: ask dcontroller -- not starting OBS streaming"
         exit 1
       }
       409 {

@@ -64,9 +64,12 @@ may only START and STOP OBS streaming. CI never kills, relaunches, schedules, re
       stop, and fails the job if a heartbeat got 404 (lease reclaimed after 180 s without a
       beat).
 
-    - **camera-box manages the rig (camera-box issue 1580, #458).** The acquire declares
+    - **dcontroller gives out the rig's hours (owner, 30.12.2026, dcontroller issue 445).** It
+      grants the bookings; `bookings` in `rig-lease.json` is the plan, each with its start
+      (`from`) and parts (`resources`). An acquire past the ceiling, too early or for another
+      part gets the 403. The acquire (#458) declares
       `max_hold_s` (the job's `RIG_LEASE_HOLD_S`, 60..4500 = our standing ceiling; longer
-      needs a camera-box booking), a one-line `reason` (`RIG_LEASE_REASON` + job + run) and
+      needs a booking), a one-line `reason` (`RIG_LEASE_REASON` + job + run) and
       `resources` [strih-snv, stream-snv]. Both readers ask only about these two
       (`?resources=`, list and address in `rig-lease-scope.ps1`): the overall `held` is any
       project's hold on any machine. The release time is acquire + hold and a heartbeat
