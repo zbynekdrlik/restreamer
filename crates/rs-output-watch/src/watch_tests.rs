@@ -297,6 +297,16 @@ async fn an_output_that_stands_still_is_no_verdict() {
 /// `lists` one after the other, each a first number and how many segments; the
 /// last one stays.
 async fn youtube_of(out: &[Vec<u8>], lists: Vec<(usize, usize)>) -> MockServer {
+    let texts = lists.into_iter().map(|(first, n)| {
+        let segments = (first..first + n).map(|i| format!("/seg/{i}\n"));
+        let text = format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{first}\n");
+        text + &segments.collect::<String>()
+    });
+    youtube_says(out, texts.collect()).await
+}
+
+/// These playlists one after the other; the last one stays.
+async fn youtube_says(out: &[Vec<u8>], playlists: Vec<String>) -> MockServer {
     let server = MockServer::start().await;
     for (i, s) in out.iter().enumerate() {
         Mock::given(path(format!("/seg/{i}")))
@@ -308,10 +318,8 @@ async fn youtube_of(out: &[Vec<u8>], lists: Vec<(usize, usize)>) -> MockServer {
     Mock::given(path("/live.m3u8"))
         .respond_with(move |_: &Request| {
             let look = looks.fetch_add(1, Ordering::Relaxed) as usize;
-            let (first, n) = lists[look.min(lists.len() - 1)];
-            let segments = (first..first + n).map(|i| format!("/seg/{i}\n"));
-            let text = format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:{first}\n");
-            ResponseTemplate::new(200).set_body_string(text + &segments.collect::<String>())
+            let text = &playlists[look.min(playlists.len() - 1)];
+            ResponseTemplate::new(200).set_body_string(text.as_str())
         })
         .mount(&server)
         .await;
@@ -339,6 +347,31 @@ async fn a_hole_in_the_playlist_is_no_jump() {
     run.until("at the end", |s| s.behind_secs.is_some_and(|b| b < 3.0))
         .await;
     assert_eq!(*run.reports.lock().unwrap(), []);
+}
+
+/// Some minutes after "Go live" YouTube closes the playlist and begins a new one
+/// that counts from 0 again, at a later segment (service of 30.12.2026: a
+/// "skip" of 155 s that nobody missed). A real jump behind that is still seen.
+#[tokio::test]
+async fn a_new_playlist_that_counts_from_0_again_is_no_jump() {
+    let out = output(&[secs(0.0, 18.0), secs(20.0, 30.0)]);
+    // The playlist of the segments `from..to`, numbered from 0.
+    let list = |from: usize, to: usize| {
+        let began = chrono::DateTime::from_timestamp(CLOCK + 2 * from as i64, 0).unwrap();
+        let began = began.to_rfc3339();
+        let segments = (from..to).map(|i| format!("#EXTINF:2.0,\n/seg/{i}\n"));
+        let head = "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PROGRAM-DATE-TIME:";
+        format!("{head}{began}\n{}", segments.collect::<String>())
+    };
+    let first = [list(0, 3), list(0, 4), list(0, 5) + "#EXT-X-ENDLIST\n"];
+    let second = (5..=out.len()).map(|to| list(2, to));
+    let lists = first.into_iter().chain(second).collect();
+    let run = watch(youtube_says(&out, lists).await, program());
+    run.until("at the end", |s| s.behind_secs.is_some_and(|b| b < 2.0))
+        .await;
+    let told = run.reports.lock().unwrap().clone();
+    let told: Vec<_> = told.iter().map(|j| (j.kind, j.secs.round())).collect();
+    assert_eq!(told, [(Kind::Skip, 2.0)]);
 }
 
 #[test]
