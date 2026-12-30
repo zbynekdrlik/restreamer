@@ -111,6 +111,8 @@ pub struct Watch {
     output: Output,
     /// The segment to hear next.
     next: Option<u64>,
+    /// When the segment before that one ended, by YouTube's clock.
+    heard_ms: Option<i64>,
     /// YouTube answered the last request for a segment with an error.
     refused: bool,
     heard_at: Instant,
@@ -131,6 +133,7 @@ impl Watch {
             status: Arc::new(Mutex::new(status)),
             output: Output::default(),
             next: None,
+            heard_ms: None,
             refused: false,
             heard_at: Instant::now(),
         }
@@ -154,12 +157,18 @@ impl Watch {
                 // A new address does not give this segment either. Behind the
                 // hole the place has to be looked for again. (Any other
                 // failure: the playlist still has what was missed.)
-                self.output = Output::default();
-                self.next = None;
+                self.start_at(None);
             }
             self.no_verdict(why);
             tokio::time::sleep(self.timing.retry).await;
         }
+    }
+
+    /// Looks for the place in the program again, from segment `next` on.
+    fn start_at(&mut self, next: Option<u64>) {
+        self.output = Output::default();
+        self.next = next;
+        self.heard_ms = None;
     }
 
     fn no_verdict(&self, why: String) {
@@ -196,10 +205,15 @@ impl Watch {
         let edge = all[all.len().saturating_sub(FIRST)..]
             .first()
             .map(|s| s.seq);
+        let heard = self.next.zip(self.heard_ms);
+        if heard.is_some_and(|(next, ms)| !playlist.goes_on(next, ms)) {
+            let video = lock(&self.status).video.clone();
+            tracing::info!("output watch: {video}: YouTube counts its segments anew (#467)");
+            self.start_at(edge);
+        }
         // At the start, or when the playlist no longer has the next one.
         if all.first().is_some_and(|s| Some(s.seq) > self.next) {
-            self.output = Output::default();
-            self.next = edge;
+            self.start_at(edge);
         }
         let from = self.next;
         for s in all.iter().filter(|s| Some(s.seq) >= from) {
@@ -215,6 +229,7 @@ impl Watch {
             let (output, jumps, program_end) = heard?;
             self.output = output;
             self.next = Some(s.seq + 1);
+            self.heard_ms = s.end_ms;
             self.heard_at = Instant::now();
             self.tell(&jumps, s.end_ms, program_end, on_jump);
         }

@@ -30,6 +30,12 @@ watch compares the sound of the live output with the sound we ingested.
 - **Sequence numbers outlive the address** and the playlist keeps an hour, so a jump
   over an address change or an outage is still seen. Only a segment that a new address
   refuses too, or a hole in the numbers, starts the place search over; that is never a jump.
+- **But YouTube can count anew within one broadcast.** At Poprad on 30.12.2026 it closed
+  the playlist 8 minutes after "Go live" and began one from 0 at a later segment; the
+  watch told a skip of 155 s that nobody had missed. `Playlist::goes_on` checks the numbers
+  against the segments' times; when they do not fit, the place search starts over.
+- **Is a told jump real?** Compare YouTube's sound with the OBS recording of the same time:
+  one constant offset over the place means a false alarm.
 - **The playlist is 900 KB (10 KB with gzip)**, so `watch.rs` unzips it itself. reqwest's
   `gzip` feature would switch it on for every client of the process, S3 included.
 - **No new segment for 30 s**: unknown, "YouTube gives out no new sound".

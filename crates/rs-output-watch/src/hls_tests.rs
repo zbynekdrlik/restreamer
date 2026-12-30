@@ -63,6 +63,51 @@ fn a_playlist_without_segments_yet_is_fine() {
     assert_eq!(p, Some(Playlist::default()));
 }
 
+/// Segments of 5 s that end at 5000, 10000, 15000 ms, numbered from `first` on.
+fn three(first: u64) -> Playlist {
+    let mut p = parse(LIVE, &base()).unwrap();
+    let url = p.segments.remove(0).url;
+    p.segments = (0..3)
+        .map(|i| Segment {
+            seq: first + i,
+            url: url.clone(),
+            end_ms: Some(5000 * (i as i64 + 1)),
+        })
+        .collect();
+    p
+}
+
+#[test]
+fn the_numbers_go_on_while_they_fit_the_clock() {
+    // Heard up to the second of the three, which had the number 8.
+    assert!(three(7).goes_on(9, 10_000));
+    // Heard all of them, or none yet: they came before, or come later.
+    assert!(three(7).goes_on(10, 15_000));
+    assert!(three(7).goes_on(7, 0));
+    // The clock may be half a second off.
+    assert!(three(7).goes_on(9, 9_500));
+    assert!(!three(7).goes_on(9, 9_499));
+    assert!(three(7).goes_on(9, 14_499));
+    assert!(!three(7).goes_on(9, 14_500));
+}
+
+#[test]
+fn numbers_that_begin_anew_do_not_go_on() {
+    // One lower than before, and one higher.
+    assert!(!three(6).goes_on(9, 10_000));
+    assert!(!three(8).goes_on(9, 10_000));
+    // From 0, long before the new numbers reach the old one.
+    assert!(!three(0).goes_on(700, 10_000));
+}
+
+#[test]
+fn without_a_clock_the_numbers_count() {
+    let mut p = three(0);
+    p.segments.iter_mut().for_each(|s| s.end_ms = None);
+    assert!(p.goes_on(700, 10_000));
+    assert!(Playlist::default().goes_on(700, 10_000));
+}
+
 #[test]
 fn anything_else_is_no_playlist() {
     for text in [

@@ -4,7 +4,8 @@ use reqwest::Url;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
-    /// Counts up by one for the whole broadcast, also over a new playlist URL.
+    /// Counts up by one, also over a new playlist URL. YouTube can begin anew
+    /// within a broadcast: see [`Playlist::goes_on`].
     pub seq: u64,
     pub url: Url,
     /// When YouTube had got its last sound, in Unix-epoch ms.
@@ -16,6 +17,23 @@ pub struct Playlist {
     pub segments: Vec<Segment>,
     /// The broadcast is over: no segment will follow.
     pub ended: bool,
+}
+
+/// How far the time of one segment may be off. YouTube gives the same time at
+/// every look (measured on 30.12.2026), and its shortest segments have 1 s.
+const SAME_MS: i64 = 500;
+
+impl Playlist {
+    /// Whether the numbers still count the same segments: those below `next`,
+    /// and no others, had ended at `heard_ms`, when the last one that was heard
+    /// did. Some minutes after "Go live" YouTube closes the playlist and the
+    /// new one counts from 0 again, from a later segment on.
+    pub fn goes_on(&self, next: u64, heard_ms: i64) -> bool {
+        self.segments.iter().all(|s| {
+            let ended = s.end_ms.map(|end| end <= heard_ms + SAME_MS);
+            ended.is_none_or(|ended| ended == (s.seq < next))
+        })
+    }
 }
 
 /// `None` when `text` is no media playlist. `base` is where it came from.
