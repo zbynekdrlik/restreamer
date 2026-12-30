@@ -1,7 +1,9 @@
 pub mod disk_pressure;
 pub mod metrics;
 pub mod s3;
+pub mod sent_files;
 pub mod throughput;
+pub mod upload_fault;
 pub mod uploader;
 
 /// Test-only helpers. Compiled only under `cfg(test)` or the `testing`

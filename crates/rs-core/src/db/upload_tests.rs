@@ -524,3 +524,50 @@ async fn record_upload_success_reports_a_row_cleared_under_the_put() {
         "an upload whose row was cleared under the PUT must report it"
     );
 }
+
+/// #459: the storage had its turn with a chunk once this one or a later one
+/// of the same event was uploaded.
+#[tokio::test]
+async fn a_chunk_is_given_directly_only_after_the_storage_had_its_turn() {
+    let pool = db::create_memory_pool().await.unwrap();
+    db::run_migrations(&pool).await.unwrap();
+    db::upsert_client_profile(&pool, "test-uuid").await.unwrap();
+    let event = upsert_streaming_event(&pool, "evt").await.unwrap();
+    let other = upsert_streaming_event(&pool, "other").await.unwrap();
+    let mut ids = Vec::new();
+    for n in 1..=3 {
+        ids.push(
+            insert_chunk(&pool, event, &format!("/c/{n}.bin"), 1, "m", 2000 + n)
+                .await
+                .unwrap(),
+        );
+        let id = insert_chunk(&pool, other, "/c/other.bin", 1, "m", 2000)
+            .await
+            .unwrap();
+        db::record_upload_success(&pool, id, 1, 1).await.unwrap();
+    }
+    let had = |sequence, by_ms| db::chunk_the_storage_had(&pool, event, sequence, by_ms);
+
+    assert_eq!(had(2, 9_999).await.unwrap(), None, "nothing got through");
+    // Chunk 1 got through: that says nothing about the later ones.
+    db::record_upload_success(&pool, ids[0], 1_000, 1)
+        .await
+        .unwrap();
+    assert_eq!(had(2, 9_999).await.unwrap(), None);
+    // Chunk 3 passed chunk 2.
+    db::record_upload_success(&pool, ids[2], 5_000, 1)
+        .await
+        .unwrap();
+    assert_eq!(had(2, 4_999).await.unwrap(), None, "too early");
+    assert_eq!(
+        had(2, 5_000).await.unwrap(),
+        Some(db::StoredChunk {
+            file_path: "/c/2.bin".into(),
+            duration_ms: 2002,
+            uploaded: false,
+        })
+    );
+    // The upload itself counts too, and is told.
+    assert!(had(3, 5_000).await.unwrap().unwrap().uploaded);
+    assert_eq!(had(4, 9_999).await.unwrap(), None, "no such chunk");
+}

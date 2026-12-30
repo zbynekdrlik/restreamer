@@ -4,10 +4,10 @@ use crate::s3_fetch::S3Fetcher;
 use crate::{AppState, EndpointHandle, clock_endpoint::get_clock};
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::StatusCode,
     middleware,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use rs_core::log_buffer::LogEntry;
 use rs_core::models::PusherKind;
@@ -30,6 +30,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/endpoints/update_start", post(update_start_handler))
         .route("/api/logs", get(get_logs))
         .route("/api/source", post(crate::api_source::announce_source_end))
+        .route("/api/chunks/missing", get(crate::api_chunks::missing))
+        .route(
+            "/api/chunks/{id}",
+            put(crate::api_chunks::hand_over)
+                .layer(DefaultBodyLimit::max(crate::api_chunks::MAX_CHUNK_BYTES)),
+        )
         .route(
             "/api/endpoints/fast_delay",
             post(crate::api_fast_delay::set_fast_delay),

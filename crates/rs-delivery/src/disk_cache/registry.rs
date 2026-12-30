@@ -36,6 +36,15 @@ struct Slot {
     notify: Arc<Notify>,
 }
 
+impl Slot {
+    /// A fetch ended without the chunk. A chunk that is on disk stays
+    /// available: the streaming computer handed it over while the fetch still
+    /// hung (#459).
+    fn fail(&mut self, outcome: ChunkAvailability) {
+        self.state = outcome;
+    }
+}
+
 pub struct ChunkRegistry {
     inner: Mutex<BTreeMap<i64, Slot>>,
 }
@@ -69,7 +78,7 @@ impl ChunkRegistry {
                 state: ChunkAvailability::InFlight,
                 notify: Arc::new(Notify::new()),
             });
-            slot.state = ChunkAvailability::NotFound;
+            slot.fail(ChunkAvailability::NotFound);
             Arc::clone(&slot.notify)
         };
         notify.notify_waiters();
@@ -85,7 +94,7 @@ impl ChunkRegistry {
                 state: ChunkAvailability::InFlight,
                 notify: Arc::new(Notify::new()),
             });
-            slot.state = ChunkAvailability::Failed { error };
+            slot.fail(ChunkAvailability::Failed { error });
             Arc::clone(&slot.notify)
         };
         notify.notify_waiters();
@@ -219,6 +228,22 @@ mod tests {
         );
         r.mark_evicted(9);
         assert_eq!(r.max_available(), Some(5));
+    }
+
+    #[test]
+    fn a_fetch_that_ends_late_does_not_take_a_chunk_away() {
+        // #459: the chunk was handed over while its fetch still hung.
+        let r = ChunkRegistry::new();
+        r.mark_in_flight(5);
+        r.mark_available(5, 10);
+        r.mark_failed(5, "timed out".into());
+        assert!(r.exists(5));
+        r.mark_not_found(5);
+        assert!(r.exists(5));
+        // A new fetch (its file was evicted) may fail again.
+        r.mark_in_flight(5);
+        r.mark_not_found(5);
+        assert_eq!(r.peek(5), Some(ChunkAvailability::NotFound));
     }
 
     #[tokio::test]

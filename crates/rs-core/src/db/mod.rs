@@ -26,9 +26,9 @@ pub use migrations::{MAX_SCHEMA_VERSION, current_schema_version, run_migrations}
 
 pub mod upload;
 pub use upload::{
-    count_permanently_failed_since, list_recent_uploads, mark_upload_permanently_failed,
-    pick_next_uploadable_chunk, record_upload_attempt, record_upload_failure,
-    record_upload_success, reset_orphaned_in_process,
+    StoredChunk, chunk_the_storage_had, count_permanently_failed_since, list_recent_uploads,
+    mark_upload_permanently_failed, pick_next_uploadable_chunk, record_upload_attempt,
+    record_upload_failure, record_upload_success, reset_orphaned_in_process,
 };
 
 pub mod audit;

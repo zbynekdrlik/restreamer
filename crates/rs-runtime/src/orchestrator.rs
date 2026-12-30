@@ -188,8 +188,8 @@ impl ServiceCore {
         // Shared RTMP connection state
         let inpoint_state = self.inpoint_state.clone();
 
-        // Shared S3 upload blocked flag (test hook for simulating outages)
-        let s3_upload_blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Upload faults the CI tests make on purpose, shared with the API.
+        let upload_fault = Arc::new(rs_endpoint::upload_fault::UploadFault::default());
 
         // Shared upload metrics (exposed via /api/v1/uploads/stats)
         let upload_metrics = Arc::new(UploadMetrics::default());
@@ -271,7 +271,7 @@ impl ServiceCore {
         .with_log_buffer(self.log_buffer)
         .with_inpoint_state(inpoint_state.clone())
         .with_restart_channels(inpoint_restart_tx, endpoint_restart_tx)
-        .with_s3_upload_blocked(Arc::clone(&s3_upload_blocked))
+        .with_upload_fault(Arc::clone(&upload_fault))
         .with_upload_metrics(Arc::clone(&upload_metrics));
 
         // #234: when Tauri provided shared `disk_pressure_level` /
@@ -611,13 +611,19 @@ impl ServiceCore {
                 endpoint_ws_tx,
                 endpoint_restart_rx,
                 endpoint_shutdown_rx,
-                s3_upload_blocked,
+                upload_fault,
                 upload_metrics,
                 endpoint_client_uuid,
                 endpoint_audit_tx,
             )
             .await;
         });
+
+        // #459: uploaded chunks stay for some minutes, then the sweep takes them.
+        tokio::spawn(rs_endpoint::sent_files::run_sweep(
+            self.chunk_dir.clone(),
+            shutdown.subscribe(),
+        ));
 
         // Local disk-pressure monitor (Task 4). With never-drop uploads, a
         // long outage buffers chunks until the chunk-store volume fills. We
@@ -746,7 +752,7 @@ async fn run_endpoint_loop(
     ws_tx: broadcast::Sender<WsEvent>,
     mut restart_rx: mpsc::Receiver<()>,
     mut shutdown_rx: broadcast::Receiver<()>,
-    s3_upload_blocked: Arc<std::sync::atomic::AtomicBool>,
+    upload_fault: Arc<rs_endpoint::upload_fault::UploadFault>,
     upload_metrics: Arc<UploadMetrics>,
     client_uuid: String,
     audit_tx: mpsc::Sender<AuditRow>,
@@ -764,7 +770,7 @@ async fn run_endpoint_loop(
         let component_rx = component_shutdown_tx.subscribe();
 
         let uploader = ChunkUploader::new(pool.clone(), s3, ws_tx.clone(), client_uuid.clone())
-            .with_upload_blocked(Arc::clone(&s3_upload_blocked))
+            .with_fault(Arc::clone(&upload_fault))
             .with_metrics(Arc::clone(&upload_metrics))
             .with_audit_tx(audit_tx.clone());
         let mut handle = tokio::spawn(async move { uploader.run(component_rx).await });

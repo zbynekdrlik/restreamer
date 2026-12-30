@@ -284,6 +284,7 @@ pub fn build_router_with_gate(state: AppState, gate: std::sync::Arc<access::Acce
         // Test hooks for CI E2E testing
         .route("/_test/s3-block", post(handlers::test_s3_block))
         .route("/_test/s3-unblock", post(handlers::test_s3_unblock))
+        .route("/_test/s3-hold-next", post(handlers::test_s3_hold_next))
         .route(
             "/_test/oauth-device-grant",
             post(crate::oauth_device::test_grant_now),

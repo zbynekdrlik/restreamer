@@ -95,6 +95,8 @@ async fn an_upload_whose_row_was_cleared_under_the_put_deletes_its_key() {
         deletes, puts,
         "the key of an upload whose row was cleared under the PUT must be deleted again"
     );
+    // Nobody can ask for it any more, so it is not kept either (#459).
+    assert!(rs_endpoint::sent_files::read(&path).await.is_err());
 }
 
 #[tokio::test]

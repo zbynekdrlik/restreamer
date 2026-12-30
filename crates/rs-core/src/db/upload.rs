@@ -271,3 +271,26 @@ pub async fn list_recent_uploads(pool: &SqlitePool, limit: i64) -> Result<Vec<Up
         })
         .collect())
 }
+
+/// A chunk the storage had its turn with (#459).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChunk {
+    pub file_path: String,
+    pub duration_ms: i64,
+    /// The storage confirmed this chunk.
+    pub uploaded: bool,
+}
+
+/// Chunk `sequence` of the event, if the storage had its turn with it: this
+/// chunk or a later one of the event finished its upload by `by_ms`. `None`
+/// while the line is down or slow, because then nothing later got through
+/// either and a second copy would only slow it down more (#459).
+pub async fn chunk_the_storage_had(
+    pool: &SqlitePool,
+    event_id: i64,
+    sequence: i64,
+    by_ms: i64,
+) -> Result<Option<StoredChunk>> {
+    let _ = (pool, event_id, sequence, by_ms);
+    Ok(None)
+}

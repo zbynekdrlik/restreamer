@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use sqlx::SqlitePool;
 use tokio::sync::{broadcast, mpsc};
@@ -13,6 +13,7 @@ use rs_core::models::{ChunkRecord, WsEvent};
 
 use crate::metrics::{UploadEvent, UploadMetrics};
 use crate::s3::S3Client;
+use crate::upload_fault::{HOLD, UploadFault};
 
 /// Wall-clock millis since UNIX epoch. Used for lifecycle stage A/B
 /// timestamps (#184). Saturates to 0 on the impossible pre-1970 case
@@ -64,7 +65,7 @@ struct WorkerCtx {
     ws_tx: broadcast::Sender<WsEvent>,
     metrics: Arc<UploadMetrics>,
     in_flight: Arc<AtomicUsize>,
-    blocked: Arc<std::sync::atomic::AtomicBool>,
+    fault: Arc<UploadFault>,
     /// Number of workers that should voluntarily exit on their next iteration
     /// (used by the adaptive controller to scale down).
     drain_needed: Arc<AtomicUsize>,
@@ -150,7 +151,7 @@ pub struct ChunkUploader {
     s3: Arc<S3Client>,
     ws_tx: broadcast::Sender<WsEvent>,
     /// When true, workers skip uploads (simulates S3 outage for testing).
-    upload_blocked: Arc<std::sync::atomic::AtomicBool>,
+    fault: Arc<UploadFault>,
     metrics: Arc<UploadMetrics>,
     in_flight: Arc<AtomicUsize>,
     /// Workers that should voluntarily exit on next iteration (scale-down).
@@ -173,7 +174,7 @@ impl ChunkUploader {
             pool,
             s3: Arc::new(s3),
             ws_tx,
-            upload_blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fault: Arc::new(UploadFault::default()),
             metrics: Arc::new(UploadMetrics::default()),
             in_flight: Arc::new(AtomicUsize::new(0)),
             drain_needed: Arc::new(AtomicUsize::new(0)),
@@ -182,9 +183,9 @@ impl ChunkUploader {
         }
     }
 
-    /// Set a shared upload-blocked flag (for test API control).
-    pub fn with_upload_blocked(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        self.upload_blocked = flag;
+    /// Share the faults the CI tests make (`/api/v1/_test/s3-*`).
+    pub fn with_fault(mut self, fault: Arc<UploadFault>) -> Self {
+        self.fault = fault;
         self
     }
 
@@ -269,7 +270,7 @@ impl ChunkUploader {
             ws_tx: self.ws_tx.clone(),
             metrics: Arc::clone(&self.metrics),
             in_flight: Arc::clone(&self.in_flight),
-            blocked: Arc::clone(&self.upload_blocked),
+            fault: Arc::clone(&self.fault),
             drain_needed: Arc::clone(&drain_needed),
             client_uuid: self.client_uuid.clone(),
             audit_tx: self.audit_tx.clone(),
@@ -342,7 +343,7 @@ async fn run_worker(idx: usize, ctx: WorkerCtx, shutdown: &mut broadcast::Receiv
 
         // Test-only gate: if the uploader is "blocked" (simulated S3 outage),
         // sleep briefly and retry.
-        if ctx.blocked.load(Ordering::Relaxed) {
+        if ctx.fault.is_blocked() {
             tokio::select! {
                 _ = shutdown.recv() => return,
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {}
@@ -375,6 +376,16 @@ async fn run_worker(idx: usize, ctx: WorkerCtx, shutdown: &mut broadcast::Receiv
             }
             Ok(Some(chunk)) => {
                 debug!(worker = idx, chunk_id = chunk.id, "picker: claimed chunk");
+                if ctx.fault.take_hold() {
+                    warn!(
+                        "upload of chunk {} HELD for {HOLD:?} (test hook)",
+                        chunk.sequence_number
+                    );
+                    tokio::select! {
+                        _ = shutdown.recv() => return,
+                        _ = tokio::time::sleep(HOLD) => {}
+                    }
+                }
                 upload_one(&ctx, chunk).await;
             }
         }
@@ -497,8 +508,11 @@ async fn upload_one(ctx: &WorkerCtx, chunk: ChunkRecord) {
                         chunk.id
                     ),
                 }
+                let _ = tokio::fs::remove_file(&chunk.chunk_file_path).await;
+            } else {
+                // #459: the storage may still not give it out.
+                crate::sent_files::keep(Path::new(&chunk.chunk_file_path), SystemTime::now()).await;
             }
-            let _ = tokio::fs::remove_file(&chunk.chunk_file_path).await;
             metrics.record(UploadEvent {
                 at: Instant::now(),
                 duration_ms: duration.as_millis() as u32,
@@ -614,7 +628,7 @@ pub(crate) mod testing_support {
             ws_tx,
             metrics: Arc::new(UploadMetrics::default()),
             in_flight: Arc::new(AtomicUsize::new(0)),
-            blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fault: Arc::new(UploadFault::default()),
             drain_needed: Arc::new(AtomicUsize::new(0)),
             client_uuid: "test-uuid".to_string(),
             audit_tx: None,

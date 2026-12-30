@@ -352,6 +352,10 @@ pub enum Action {
     /// cleared. A trail row only: nothing decides from it. Detail JSON:
     /// `{stopped_at}` (the end it cleared). Severity::Info. No Discord.
     SourceResumed,
+    /// Host-side (#459): the storage did not give this chunk out in time and
+    /// the host sent it to the VPS itself. Detail JSON: `{chunk_id,
+    /// uploaded}`, `uploaded` = the storage had confirmed it. Severity::Warn.
+    ChunkSentDirectly,
     /// VPS-side (#408): the endpoint played the source out to the announced
     /// last chunk, closed its publish, and waits for the source. Detail
     /// JSON: `{ended_at_chunk_id}`. Severity::Info.
@@ -946,6 +950,7 @@ mod tests {
                 "\"source_stopped_deliberately\"",
             ),
             (Action::SourceResumed, "\"source_resumed\""),
+            (Action::ChunkSentDirectly, "\"chunk_sent_directly\""),
             (Action::EndpointSourceEnded, "\"endpoint_source_ended\""),
             (Action::EndpointSourceResumed, "\"endpoint_source_resumed\""),
         ] {

@@ -7,6 +7,7 @@
 //! Component map:
 //! - `ChunkRegistry`: in-memory availability state with tokio::Notify wake.
 //! - `DownloadService`: bandwidth-managed S3 fetcher; deduplicates in-flight requests.
+//! - `Missing`: since when a chunk is asked for that is not there (#459).
 //! - `EvictionTask`: deletes files outside any endpoint window.
 //! - `EndpointPositionRegistry`: tracks per-endpoint chunk_id for eviction.
 //!
@@ -18,6 +19,7 @@
 
 pub mod download_service;
 mod eviction;
+mod missing;
 mod position_registry;
 mod registry;
 
@@ -125,6 +127,14 @@ impl DiskCache {
     /// Per-event cache directory: `{cache_dir}/{event_id}/`.
     pub fn event_dir(&self) -> PathBuf {
         self.cache_dir.join(&self.event_id)
+    }
+
+    /// The chunks an output still needs and the storage did not give out in
+    /// time (#459), lowest first.
+    pub fn missing_chunks(&self) -> Vec<i64> {
+        self.download_service
+            .missing
+            .overdue(&self.position_registry.needed_chunks())
     }
 
     /// Snapshot of the cumulative S3 fetch profile for diag dumps.

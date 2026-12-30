@@ -10,6 +10,7 @@ use sqlx::SqlitePool;
 use tracing_subscriber::prelude::*;
 
 mod api;
+mod api_chunks;
 mod api_fast_delay;
 mod api_fault;
 mod api_outage_clip;

@@ -11,6 +11,7 @@ use rs_core::log_buffer::LogBuffer;
 use rs_core::models::{InpointState, WsEvent};
 use rs_core::stable_since::StableSince;
 use rs_endpoint::metrics::UploadMetrics;
+use rs_endpoint::upload_fault::UploadFault;
 
 use crate::broadcast_app::{BroadcastClient, SharedClient};
 use crate::delivery::DeliveryOrchestrator;
@@ -54,8 +55,8 @@ pub struct AppState {
     /// The client of the application that sends the program, OBS or streamer.
     /// Wrapped in RwLock to allow dynamic restart on config change.
     pub broadcast_client: SharedClient,
-    /// Test hook: when true, S3 uploads are paused (simulates network outage).
-    pub s3_upload_blocked: Arc<std::sync::atomic::AtomicBool>,
+    /// Test hook: upload faults made on purpose, shared with `ChunkUploader`.
+    pub upload_fault: Arc<UploadFault>,
     /// Serializes S3 mutation operations (delete-event and clear-s3) so
     /// two concurrent deletes cannot overlap their S3 LIST+DELETE scans
     /// and double the load on the S3 endpoint. Also provides a stable
@@ -182,7 +183,7 @@ impl AppState {
             delivery_orchestrator: delivery.map(Arc::new),
             cached_delivery: Arc::new(std::sync::RwLock::new(CachedDeliveryStatus::default())),
             broadcast_client: Arc::new(tokio::sync::RwLock::new(client.map(Arc::new))),
-            s3_upload_blocked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            upload_fault: Arc::new(UploadFault::default()),
             s3_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             upload_metrics: Arc::new(UploadMetrics::default()),
             rtmp_stable_since: StableSince::new(),
@@ -231,9 +232,9 @@ impl AppState {
         self
     }
 
-    /// Set the S3 upload blocked flag (shared with ChunkUploader).
-    pub fn with_s3_upload_blocked(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        self.s3_upload_blocked = flag;
+    /// Share the upload faults of the tests with `ChunkUploader`.
+    pub fn with_upload_fault(mut self, fault: Arc<UploadFault>) -> Self {
+        self.upload_fault = fault;
         self
     }
 

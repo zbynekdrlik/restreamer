@@ -9,6 +9,7 @@ pub mod av_gate_rig;
 pub mod broadcast_app;
 pub(crate) mod buffer_figure;
 pub(crate) mod cache_ttl;
+pub(crate) mod chunk_direct;
 pub mod clock_skew_probe;
 #[cfg(test)]
 mod config_redaction_tests;
@@ -225,6 +226,16 @@ pub async fn serve(
                     orch: stop_orch,
                     ws_tx: state.ws_tx.clone(),
                 }),
+            }
+            .run(),
+        );
+        // #459: a chunk the storage does not give out goes to the VPS directly.
+        tokio::spawn(
+            chunk_direct::ChunkDirectWatch {
+                pool: state.pool.clone(),
+                audit_tx: state.audit_tx.clone(),
+                vps_port: 8000,
+                http: reqwest::Client::new(),
             }
             .run(),
         );
