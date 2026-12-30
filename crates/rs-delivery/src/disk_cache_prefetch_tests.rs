@@ -171,17 +171,10 @@ async fn a_hung_chunk_does_not_hold_back_the_prefetch_of_later_chunks() {
     // position would). Chunk 3 never arrives; the chunks after it must be
     // cached anyway. A walk may start only a capped batch of fetches, so the
     // window can take more than one read.
-    read_until(
-        &fetcher,
-        1,
-        "chunks 4..=7 cached past the hung chunk 3",
-        || (4..=7).all(|id| is_available(&cache, id)),
-    )
+    read_until(&fetcher, 1, "every chunk but the hung 3 cached", || {
+        [2, 4, 5, 6, 7].iter().all(|id| is_available(&cache, *id))
+    })
     .await;
-    assert!(
-        is_available(&cache, 2),
-        "chunk 2 (before the hung one) is cached too"
-    );
     assert_eq!(
         cache.registry.peek(3),
         Some(ChunkAvailability::InFlight),
@@ -237,14 +230,14 @@ async fn a_404_hole_below_the_known_edge_does_not_stop_the_prefetch() {
     cache.registry.mark_not_found(HOLE);
 
     let buffered = DiskCacheFetcher::new(Arc::clone(&cache), "buffered".into(), 1, 10, 60, None);
-    read_until(&buffered, 1, "chunks 6..=9 cached past the hole", || {
-        (HOLE + 1..EDGE).all(|id| is_available(&cache, id))
+    // All in one wait: the fetches run side by side, so a chunk before the
+    // hole may be written after the ones past it.
+    read_until(&buffered, 1, "every chunk but the hole cached", || {
+        (2..EDGE)
+            .filter(|id| *id != HOLE)
+            .all(|id| is_available(&cache, id))
     })
     .await;
-    assert!(
-        (2..HOLE).all(|id| is_available(&cache, id)),
-        "the chunks before the hole are cached too"
-    );
 }
 
 /// Chunk `1` and `demand` exist; every other GET never ends (an S3 outage).
