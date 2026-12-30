@@ -188,16 +188,19 @@ impl DownloadService {
     /// Fetch a chunk if not already cached / in flight. Returns when
     /// the chunk reaches a terminal registry state (Available or NotFound).
     pub async fn request_chunk(self: &Arc<Self>, chunk_id: i64) {
-        let Some(notify) = self.kick_chunk(chunk_id).await else {
-            return;
-        };
+        if let Some(notify) = self.kick_chunk(chunk_id).await {
+            self.wait_fetch(chunk_id, &notify).await;
+        }
+    }
 
+    /// Wait until the fetch behind `notify` ends or the chunk is handed over.
+    pub(crate) async fn wait_fetch(&self, chunk_id: i64, notify: &Arc<tokio::sync::Notify>) {
         // Race-safe registration: build Notified, enable, re-check, then await.
         let notified = notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !self.is_current_fetch(chunk_id, &notify).await {
-            // Already done before we registered.
+        if self.registry.exists(chunk_id) || !self.is_current_fetch(chunk_id, notify).await {
+            // Already done, or handed over (#459), before we registered.
             return;
         }
         notified.await;
@@ -437,7 +440,11 @@ impl DownloadService {
         data: &[u8],
         duration_ms: i64,
     ) -> std::io::Result<()> {
-        let _ = (chunk_id, data, duration_ms);
+        self.write_atomic(chunk_id, data, "direct.part").await?;
+        self.on_disk(chunk_id, data.len(), duration_ms).await;
+        if let Some(waiting) = self.in_flight.lock().await.get(&chunk_id) {
+            waiting.notify_waiters();
+        }
         Ok(())
     }
 

@@ -43,8 +43,14 @@ impl Missing {
     /// The chunks among `needed` asked for at least [`OVERDUE`] ago, lowest
     /// first. The others are forgotten: every output is past them.
     pub fn overdue(&self, needed: &BTreeSet<i64>) -> Vec<i64> {
-        let _ = (needed, OVERDUE, MAX_NAMED);
-        Vec::new()
+        let mut since = self.since.lock().unwrap();
+        since.retain(|id, _| needed.contains(id));
+        since
+            .iter()
+            .filter(|(_, asked)| asked.elapsed() >= OVERDUE)
+            .map(|(id, _)| *id)
+            .take(MAX_NAMED)
+            .collect()
     }
 }
 

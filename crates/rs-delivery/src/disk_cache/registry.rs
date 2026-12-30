@@ -41,7 +41,9 @@ impl Slot {
     /// available: the streaming computer handed it over while the fetch still
     /// hung (#459).
     fn fail(&mut self, outcome: ChunkAvailability) {
-        self.state = outcome;
+        if !matches!(self.state, ChunkAvailability::Available { .. }) {
+            self.state = outcome;
+        }
     }
 }
 

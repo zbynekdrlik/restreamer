@@ -165,6 +165,21 @@ async fn the_output_goes_on_with_a_chunk_handed_over_by_the_streaming_computer()
     assert_eq!(vps.storage.asked.load(Ordering::SeqCst), 1);
 }
 
+/// The chunk may arrive just before the output starts to wait for its fetch.
+#[tokio::test]
+async fn an_output_that_starts_to_wait_too_late_does_not_wait() {
+    let vps = vps().await;
+    let service = &vps.cache.download_service;
+    let fetch = service.kick_chunk(SILENT).await.expect("a fetch starts");
+    service
+        .take_handed_over(SILENT, b"FLV by hand", 1966)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), service.wait_fetch(SILENT, &fetch))
+        .await
+        .expect("the chunk is there, the hanging fetch does not matter");
+}
+
 #[tokio::test]
 async fn a_whole_chunk_fits() {
     let vps = vps().await;
@@ -181,7 +196,7 @@ async fn a_whole_chunk_fits() {
 }
 
 #[tokio::test]
-async fn a_handover_without_content_length_or_event_is_refused() {
+async fn a_handover_without_content_duration_or_event_is_refused() {
     let vps = vps().await;
     for (uri, body) in [
         ("/api/chunks/9?duration_ms=2000", &b""[..]),

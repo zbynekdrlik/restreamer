@@ -36,8 +36,13 @@ fn kept_path(chunk_file: &Path) -> PathBuf {
 /// Keep `chunk_file`, uploaded at `now`. A file that cannot be moved is
 /// deleted: it must not fill the disk.
 pub async fn keep(chunk_file: &Path, now: SystemTime) {
-    let _ = now;
-    let _ = tokio::fs::remove_file(chunk_file).await;
+    if let Err(e) = move_away(chunk_file, now).await {
+        warn!(
+            "uploaded chunk {} cannot be kept, deleting it: {e}",
+            chunk_file.display()
+        );
+        let _ = tokio::fs::remove_file(chunk_file).await;
+    }
 }
 
 async fn move_away(chunk_file: &Path, now: SystemTime) -> io::Result<()> {
@@ -69,8 +74,19 @@ pub async fn read(chunk_file: &Path) -> io::Result<Vec<u8>> {
 
 /// Delete the chunks uploaded [`KEEP`] before `now` or earlier. Returns how many.
 pub async fn sweep(chunk_dir: &Path, now: SystemTime) -> io::Result<usize> {
-    let _ = (chunk_dir, now, KEEP);
-    Ok(0)
+    let mut entries = match tokio::fs::read_dir(chunk_dir.join(DIR)).await {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        entries => entries?,
+    };
+    let mut deleted = 0;
+    while let Some(entry) = entries.next_entry().await? {
+        let uploaded_at = entry.metadata().await?.modified()?;
+        if now.duration_since(uploaded_at).is_ok_and(|age| age >= KEEP) {
+            tokio::fs::remove_file(entry.path()).await?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
 }
 
 /// Sweep the uploaded chunks of `chunk_dir` until shutdown.

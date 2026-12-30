@@ -291,6 +291,21 @@ pub async fn chunk_the_storage_had(
     sequence: i64,
     by_ms: i64,
 ) -> Result<Option<StoredChunk>> {
-    let _ = (pool, event_id, sequence, by_ms);
-    Ok(None)
+    let row = sqlx::query(
+        "SELECT chunk_file_path, duration_ms, sent FROM chunk_records
+         WHERE streaming_event_id = ?1 AND sequence_number = ?2
+           AND EXISTS (SELECT 1 FROM chunk_records
+                       WHERE streaming_event_id = ?1 AND sequence_number >= ?2
+                         AND sent = 1 AND upload_completed_at <= ?3)",
+    )
+    .bind(event_id)
+    .bind(sequence)
+    .bind(by_ms)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| StoredChunk {
+        file_path: r.get("chunk_file_path"),
+        duration_ms: r.get("duration_ms"),
+        uploaded: r.get::<i64, _>("sent") != 0,
+    }))
 }
