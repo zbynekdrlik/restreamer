@@ -18,13 +18,18 @@ connection too, does not help.
   (`GET /api/chunks/missing`, only chunks an output still needs). The streaming computer
   asks every 2 s and sends the file (`PUT /api/chunks/{id}`). The server never calls the
   streaming computer: that one sits behind NAT.
-- **Never while the line is down.** A chunk goes out directly only when it or a LATER chunk
-  of the event was uploaded at least 3 s ago (`chunk_the_storage_had`). In an outage of the
-  line nothing later got through either, and a second copy would slow the drain down.
+- **Never while the line is down or slow.** The line carries every chunk already once. So a
+  chunk goes out directly only 5 s after its upload ended, or, while its upload hangs, after 3
+  LATER chunks of the event passed it (`chunk_the_storage_had`; uploads run side by side, one or
+  two overtake it on a slow line too). After a failed send the chunk rests 5 s, 10 s, ... 80 s.
+  The server's list alone proves nothing: it may name a chunk that was not even produced yet.
 - **Not covered:** the whole storage down for uploads. Nothing gets through, so nothing is
   sent directly.
 - **Uploaded chunks stay 5 min** in `chunks/sent/` (0.7 GB at 19 Mbit/s), counted from the
   upload. A file in `chunks/` itself is the only copy there is: never sweep that folder.
+  While the disk is critically full (90 %, the disk monitor's flag) nothing stays.
+- **Whoever empties `chunks/` needs `-Recurse`**: without it pwsh asks for a confirmation on
+  `sent/`, and the CI deploy hung there with Restreamer stopped (found in review).
 - **A handed-over chunk beats its hanging fetch.** The fetch may end with an error minutes
   later; `Slot::fail` then leaves an `Available` slot alone, and `wait_fetch` looks at the
   registry before it waits.

@@ -281,26 +281,29 @@ pub struct StoredChunk {
     pub uploaded: bool,
 }
 
-/// Chunk `sequence` of the event, if the storage had its turn with it: this
-/// chunk or a later one of the event finished its upload by `by_ms`. `None`
-/// while the line is down or slow, because then nothing later got through
-/// either and a second copy would only slow it down more (#459).
+/// Chunk `sequence` of the event, if the storage had its turn with it (#459):
+/// it was uploaded by `by_ms`, or it was not while `passed_by` later chunks
+/// of the event were. `None` while the line is down or slow: then nothing
+/// passes a chunk, and a second copy would only slow the line down more.
 pub async fn chunk_the_storage_had(
     pool: &SqlitePool,
     event_id: i64,
     sequence: i64,
     by_ms: i64,
+    passed_by: i64,
 ) -> Result<Option<StoredChunk>> {
     let row = sqlx::query(
         "SELECT chunk_file_path, duration_ms, sent FROM chunk_records
          WHERE streaming_event_id = ?1 AND sequence_number = ?2
-           AND EXISTS (SELECT 1 FROM chunk_records
-                       WHERE streaming_event_id = ?1 AND sequence_number >= ?2
-                         AND sent = 1 AND upload_completed_at <= ?3)",
+           AND CASE WHEN sent = 1 THEN upload_completed_at <= ?3
+                    ELSE (SELECT COUNT(*) FROM chunk_records
+                          WHERE streaming_event_id = ?1 AND sequence_number > ?2
+                            AND sent = 1) >= ?4 END",
     )
     .bind(event_id)
     .bind(sequence)
     .bind(by_ms)
+    .bind(passed_by)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|r| StoredChunk {

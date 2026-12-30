@@ -245,15 +245,15 @@ impl DownloadService {
         chunk_id: i64,
         max_in_flight: usize,
     ) -> Result<Option<Arc<tokio::sync::Notify>>, NoRoom> {
-        // Skip if already on disk.
-        if self.registry.exists(chunk_id) {
-            return Ok(None);
-        }
-
         // Dedup: if another request for this chunk is already in flight,
         // hand out its Notify. Otherwise spawn the fetch task.
         let notify = {
             let mut g = self.in_flight.lock().await;
+            // Skip if already on disk. Under the lock: a chunk handed over
+            // (#459) must not be marked as in flight again.
+            if self.registry.exists(chunk_id) {
+                return Ok(None);
+            }
             if let Some(n) = g.get(&chunk_id) {
                 Arc::clone(n)
             } else if g.len() >= max_in_flight {
@@ -441,8 +441,9 @@ impl DownloadService {
         duration_ms: i64,
     ) -> std::io::Result<()> {
         self.write_atomic(chunk_id, data, "direct.part").await?;
+        let in_flight = self.in_flight.lock().await;
         self.on_disk(chunk_id, data.len(), duration_ms).await;
-        if let Some(waiting) = self.in_flight.lock().await.get(&chunk_id) {
+        if let Some(waiting) = in_flight.get(&chunk_id) {
             waiting.notify_waiters();
         }
         Ok(())

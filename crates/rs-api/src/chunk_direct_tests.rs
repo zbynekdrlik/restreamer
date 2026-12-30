@@ -45,6 +45,7 @@ async fn rig() -> Rig {
             audit_tx,
             vps_port: vps.address().port(),
             http: reqwest::Client::new(),
+            failed: HashMap::new(),
         },
         audit_rx,
         vps,
@@ -125,7 +126,9 @@ async fn an_uploaded_chunk_the_storage_does_not_give_out_goes_to_the_server() {
 async fn a_chunk_stuck_in_its_upload_goes_to_the_server() {
     let mut r = rig().await;
     r.chunk(1).await;
-    r.uploaded(2).await;
+    for n in 2..=4 {
+        r.uploaded(n).await;
+    }
     r.server_misses(&[1]).await;
     r.server_takes(1).await;
 
@@ -138,18 +141,19 @@ async fn a_chunk_stuck_in_its_upload_goes_to_the_server() {
 
 #[tokio::test]
 async fn nothing_is_sent_before_the_storage_had_its_turn() {
-    let r = rig().await;
+    let mut r = rig().await;
     r.uploaded(1).await;
     // Written, waiting for the line; and chunk 3 is not even recorded.
     r.chunk(2).await;
     r.server_misses(&[1, 2, 3]).await;
+    // It would take the chunk at once: only the watch holds it back.
+    r.server_takes(1).await;
     let grace = GRACE.as_millis() as i64;
 
     assert_eq!(
         r.watch.tick(UPLOADED_MS + grace - 1).await,
         Vec::<i64>::new()
     );
-    r.server_takes(1).await;
     assert_eq!(r.watch.tick(UPLOADED_MS + grace).await, vec![1]);
 }
 
@@ -178,9 +182,55 @@ async fn a_chunk_that_cannot_be_sent_does_not_hold_back_the_next() {
     assert!(r.audit_rx.try_recv().is_err());
 }
 
+/// On a slow line the uploads run side by side and overtake each other.
+#[tokio::test]
+async fn a_chunk_two_others_passed_is_still_on_its_way() {
+    let mut r = rig().await;
+    r.chunk(1).await;
+    r.uploaded(2).await;
+    r.uploaded(3).await;
+    r.server_misses(&[1]).await;
+    r.server_takes(1).await;
+    assert_eq!(r.watch.tick(LATER_MS).await, Vec::<i64>::new());
+    r.uploaded(4).await;
+    assert_eq!(r.watch.tick(LATER_MS).await, vec![1]);
+}
+
+#[tokio::test]
+async fn a_line_too_weak_for_the_chunk_gets_a_pause() {
+    let mut r = rig().await;
+    r.uploaded(1).await;
+    r.server_misses(&[1]).await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&r.vps)
+        .await;
+    let mut tried = Vec::new();
+    // The time a send takes comes on top of the pause, so a due try is a
+    // little late here: 5 s after the first, then 10 s after the second.
+    for after_ms in [0, 4_999, 9_000, 9_000 + 9_999, 9_000 + 14_000] {
+        r.watch.tick(LATER_MS + after_ms).await;
+        let all = r.vps.received_requests().await.unwrap();
+        tried.push(all.iter().filter(|q| q.method.as_str() == "PUT").count());
+    }
+    assert_eq!(tried, [1, 1, 2, 2, 3]);
+}
+
+#[test]
+fn the_pause_doubles_up_to_80_seconds() {
+    let secs: Vec<u64> = (1..=7).map(|times| pause(times).as_secs()).collect();
+    assert_eq!(secs, [5, 10, 20, 40, 80, 80, 80]);
+    let failed = Failed {
+        times: 1,
+        again_ms: 100,
+    };
+    assert!(failed.rests(99));
+    assert!(!failed.rests(100));
+}
+
 #[tokio::test]
 async fn the_server_is_asked_only_while_the_event_delivers() {
-    let r = rig().await;
+    let mut r = rig().await;
     r.uploaded(1).await;
     db::set_delivering_activated(&r.watch.pool, r.event_id, false)
         .await
@@ -192,7 +242,7 @@ async fn the_server_is_asked_only_while_the_event_delivers() {
 /// A server from before #459 has no such route.
 #[tokio::test]
 async fn an_older_server_is_left_alone() {
-    let r = rig().await;
+    let mut r = rig().await;
     r.uploaded(1).await;
     assert_eq!(r.watch.tick(LATER_MS).await, Vec::<i64>::new());
 }

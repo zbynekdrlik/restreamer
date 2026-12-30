@@ -622,6 +622,7 @@ impl ServiceCore {
         // #459: uploaded chunks stay for some minutes, then the sweep takes them.
         tokio::spawn(rs_endpoint::sent_files::run_sweep(
             self.chunk_dir.clone(),
+            Arc::clone(&disk_critical_flag),
             shutdown.subscribe(),
         ));
 

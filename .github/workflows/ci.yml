@@ -2175,8 +2175,11 @@ jobs:
             # uncheckpointed transactions. SQLite replays WAL safely on open.
             $chunksDir = Join-Path $HOME ".local/share/restreamer/chunks"
             if (Test-Path $chunksDir) {
-              $count = (Get-ChildItem $chunksDir -File -ErrorAction SilentlyContinue).Count
-              Remove-Item (Join-Path $chunksDir "*") -Force -ErrorAction SilentlyContinue
+              # -Recurse: chunks/sent holds the uploaded ones (#459). Without it
+              # pwsh asks for a confirmation nobody gives, and the job hangs
+              # with Restreamer stopped.
+              $count = (Get-ChildItem $chunksDir -File -Recurse -ErrorAction SilentlyContinue).Count
+              Remove-Item (Join-Path $chunksDir "*") -Recurse -Force -ErrorAction SilentlyContinue
               Write-Host "Removed $count stale chunk files"
             }
 
@@ -5687,26 +5690,44 @@ jobs:
           # 31.12.2026: one key of the storage did not answer for minutes while
           # every other chunk passed, and all outputs stood. The hook lets the
           # upload of the next chunk hang for 60 s. The server must name the
-          # chunk and the streaming computer must send it before that upload
-          # ends (uploaded = false).
+          # chunk, the streaming computer must send it (uploaded = false), and the
+          # fast output, which needs every chunk at once, must be past it before
+          # that upload ends. The outputs with a two-minute buffer must not care.
           $ErrorActionPreference = 'Stop'
           $base = "http://127.0.0.1:8910"
           $eventId = (Invoke-RestMethod -Uri "$base/api/v1/status" -TimeoutSec 15).streaming_event.id
           $sinceIso = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ")
-          $st = Invoke-RestMethod -Uri "$base/api/v1/delivery/status?event_id=$eventId" -TimeoutSec 15
+          # The route answers with no outputs when one look at the server fails.
+          function Get-Outputs {
+            for ($try = 1; $try -le 10; $try++) {
+              $all = @((Invoke-RestMethod -Uri "$base/api/v1/delivery/status?event_id=$eventId" -TimeoutSec 15).endpoint_details)
+              if (@($all | Where-Object { $_.is_fast }).Count -gt 0 -and @($all | Where-Object { -not $_.is_fast }).Count -gt 0) { return $all }
+              Start-Sleep -Seconds 1
+            }
+            throw "FAILED: the status shows no fast output beside a buffered one in 10 looks"
+          }
           $before = @{}
-          foreach ($ep in @($st.endpoint_details | Where-Object { -not $_.is_fast })) { $before[$ep.alias] = $ep.chunks_processed }
-          if ($before.Count -eq 0) { throw "FAILED: no output with a buffer in the event" }
+          foreach ($ep in @(Get-Outputs | Where-Object { -not $_.is_fast })) { $before[$ep.alias] = $ep.chunks_processed }
 
           Invoke-RestMethod -Method Post -Uri "$base/api/v1/_test/s3-hold-next" -TimeoutSec 5 | Out-Null
+          $clock = [System.Diagnostics.Stopwatch]::StartNew()
           $held = $null
-          for ($i = 1; $i -le 25 -and -not $held; $i++) {
+          $passed = $false
+          while (-not $passed -and $clock.Elapsed.TotalSeconds -lt 50) {
             Start-Sleep -Seconds 2
-            $audit = Invoke-RestMethod -Uri "$base/api/v1/audit?action=chunk_sent_directly&since=$sinceIso&limit=100" -TimeoutSec 15
-            $held = @($audit.rows | Where-Object { $_.detail.uploaded -eq $false }) | Select-Object -First 1
+            if (-not $held) {
+              $audit = Invoke-RestMethod -Uri "$base/api/v1/audit?action=chunk_sent_directly&since=$sinceIso&limit=100" -TimeoutSec 15
+              $held = @($audit.rows | Where-Object { $_.detail.uploaded -eq $false }) | Select-Object -First 1
+              if ($held) { Write-Host "OK: chunk $($held.detail.chunk_id) went to the server directly, seen after $([int]$clock.Elapsed.TotalSeconds) s" }
+            }
+            if ($held) {
+              $fast = Get-Outputs | Where-Object { $_.is_fast } | Select-Object -First 1
+              $passed = [int64]$fast.current_chunk_id -gt [int64]$held.detail.chunk_id
+            }
           }
           if (-not $held) { throw "FAILED: the held chunk was not sent to the server directly within 50 s" }
-          Write-Host "OK: chunk $($held.detail.chunk_id) went to the server directly within $(($i - 1) * 2) s"
+          if (-not $passed) { throw "FAILED: [$($fast.alias)] still stands at chunk $($fast.current_chunk_id), the held one is $($held.detail.chunk_id)" }
+          Write-Host "OK: [$($fast.alias)] is at chunk $($fast.current_chunk_id) after $([int]$clock.Elapsed.TotalSeconds) s, the upload hangs on"
 
           # Until the held upload has ended, so the next step starts clean.
           $left = -1
@@ -5718,10 +5739,10 @@ jobs:
           if ($left -gt 5) { throw "FAILED: $left chunks still wait for their upload after the hold" }
 
           $rescue = Invoke-RestMethod -Uri "$base/api/v1/audit?action=rescue_activated&since=$sinceIso&limit=100" -TimeoutSec 15
-          $st = Invoke-RestMethod -Uri "$base/api/v1/delivery/status?event_id=$eventId" -TimeoutSec 15
+          $after = Get-Outputs
           foreach ($alias in $before.Keys) {
             if (@($rescue.rows | Where-Object { $_.endpoint -eq $alias }).Count -gt 0) { throw "FAILED: [$alias] went to the rescue clip over one held chunk" }
-            $now = ($st.endpoint_details | Where-Object { $_.alias -eq $alias }).chunks_processed
+            $now = ($after | Where-Object { $_.alias -eq $alias }).chunks_processed
             Write-Host "[$alias] chunks $($before[$alias]) -> $now"
             if ($now -lt $before[$alias] + 20) { throw "FAILED: [$alias] did not go on ($($before[$alias]) -> $now chunks)" }
           }

@@ -236,6 +236,7 @@ pub async fn serve(
                 audit_tx: state.audit_tx.clone(),
                 vps_port: 8000,
                 http: reqwest::Client::new(),
+                failed: Default::default(),
             }
             .run(),
         );

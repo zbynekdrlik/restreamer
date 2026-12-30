@@ -131,16 +131,12 @@ impl ChunkRegistry {
     }
 
     pub fn exists(&self, chunk_id: i64) -> bool {
-        // Synchronous best-effort check: callers use this as a fast-path
-        // skip before issuing async wait. Uses try_lock to avoid blocking;
-        // returns false on contention rather than wait.
-        match self.inner.try_lock() {
-            Ok(g) => matches!(
-                g.get(&chunk_id).map(|s| &s.state),
-                Some(ChunkAvailability::Available { .. })
-            ),
-            Err(_) => false,
-        }
+        // Exact: a false "no" would start a second fetch and hide a chunk
+        // that is on disk (#459). The lock is held for a map access only.
+        matches!(
+            self.inner.lock().unwrap().get(&chunk_id).map(|s| &s.state),
+            Some(ChunkAvailability::Available { .. })
+        )
     }
 
     /// Block until the chunk reaches a terminal state. Returns the state.

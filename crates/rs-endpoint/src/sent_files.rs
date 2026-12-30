@@ -5,10 +5,13 @@
 //! Until then this computer has the only copy the outputs can get, so the
 //! uploader no longer deletes the file at once: it moves it to `sent/` beside
 //! the waiting chunks, stamped with the time of the upload. The sweep reads
-//! that folder, so a restart leaves nothing behind.
+//! that folder, so a restart leaves nothing behind. A full disk is worse than
+//! a missing second copy: while the volume is critically full, nothing stays.
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::broadcast;
@@ -21,8 +24,8 @@ pub const KEEP: Duration = Duration::from_secs(300);
 /// The folder of the uploaded chunks, inside the chunk folder.
 const DIR: &str = "sent";
 
-/// How often the sweep looks.
-const SWEEP_EVERY: Duration = Duration::from_secs(30);
+/// How often the sweep looks: as often as the disk monitor.
+const SWEEP_EVERY: Duration = Duration::from_secs(10);
 
 /// Where the uploaded chunk that was written to `chunk_file` lies.
 fn kept_path(chunk_file: &Path) -> PathBuf {
@@ -72,25 +75,51 @@ pub async fn read(chunk_file: &Path) -> io::Result<Vec<u8>> {
     }
 }
 
-/// Delete the chunks uploaded [`KEEP`] before `now` or earlier. Returns how many.
-pub async fn sweep(chunk_dir: &Path, now: SystemTime) -> io::Result<usize> {
+/// How long a chunk stays on a disk that is critically full or not.
+fn stay(disk_critical: bool) -> Duration {
+    if disk_critical { Duration::ZERO } else { KEEP }
+}
+
+/// Delete the chunks uploaded `keep` before `now` or earlier. Returns how
+/// many. One that cannot be deleted holds nothing else back.
+pub async fn sweep(chunk_dir: &Path, now: SystemTime, keep: Duration) -> io::Result<usize> {
     let mut entries = match tokio::fs::read_dir(chunk_dir.join(DIR)).await {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         entries => entries?,
     };
     let mut deleted = 0;
     while let Some(entry) = entries.next_entry().await? {
-        let uploaded_at = entry.metadata().await?.modified()?;
-        if now.duration_since(uploaded_at).is_ok_and(|age| age >= KEEP) {
-            tokio::fs::remove_file(entry.path()).await?;
-            deleted += 1;
+        match delete_if_old(&entry, now, keep).await {
+            Ok(old) => deleted += usize::from(old),
+            Err(e) => warn!(
+                "uploaded chunk {} cannot be deleted: {e}",
+                entry.path().display()
+            ),
         }
     }
     Ok(deleted)
 }
 
-/// Sweep the uploaded chunks of `chunk_dir` until shutdown.
-pub async fn run_sweep(chunk_dir: PathBuf, mut shutdown: broadcast::Receiver<()>) {
+async fn delete_if_old(
+    entry: &tokio::fs::DirEntry,
+    now: SystemTime,
+    keep: Duration,
+) -> io::Result<bool> {
+    let uploaded_at = entry.metadata().await?.modified()?;
+    let old = now.duration_since(uploaded_at).is_ok_and(|age| age >= keep);
+    if old {
+        tokio::fs::remove_file(entry.path()).await?;
+    }
+    Ok(old)
+}
+
+/// Sweep the uploaded chunks of `chunk_dir` until shutdown. `disk_critical`
+/// is the disk monitor's flag for the same volume.
+pub async fn run_sweep(
+    chunk_dir: PathBuf,
+    disk_critical: Arc<AtomicBool>,
+    mut shutdown: broadcast::Receiver<()>,
+) {
     let mut every = tokio::time::interval(SWEEP_EVERY);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -98,8 +127,9 @@ pub async fn run_sweep(chunk_dir: PathBuf, mut shutdown: broadcast::Receiver<()>
             _ = shutdown.recv() => return,
             _ = every.tick() => {}
         }
-        match sweep(&chunk_dir, SystemTime::now()).await {
-            Ok(deleted) => debug!("{deleted} uploaded chunks deleted after {KEEP:?}"),
+        let keep = stay(disk_critical.load(Ordering::Relaxed));
+        match sweep(&chunk_dir, SystemTime::now(), keep).await {
+            Ok(deleted) => debug!("{deleted} uploaded chunks deleted after {keep:?}"),
             Err(e) => warn!("the sweep of the uploaded chunks failed: {e}"),
         }
     }

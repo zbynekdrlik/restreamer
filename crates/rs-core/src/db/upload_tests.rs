@@ -525,8 +525,8 @@ async fn record_upload_success_reports_a_row_cleared_under_the_put() {
     );
 }
 
-/// #459: the storage had its turn with a chunk once this one or a later one
-/// of the same event was uploaded.
+/// #459: the storage had its turn with a chunk some seconds after its upload,
+/// or when later chunks of the same event passed it.
 #[tokio::test]
 async fn a_chunk_is_given_directly_only_after_the_storage_had_its_turn() {
     let pool = db::create_memory_pool().await.unwrap();
@@ -535,7 +535,7 @@ async fn a_chunk_is_given_directly_only_after_the_storage_had_its_turn() {
     let event = upsert_streaming_event(&pool, "evt").await.unwrap();
     let other = upsert_streaming_event(&pool, "other").await.unwrap();
     let mut ids = Vec::new();
-    for n in 1..=3 {
+    for n in 1..=4 {
         ids.push(
             insert_chunk(&pool, event, &format!("/c/{n}.bin"), 1, "m", 2000 + n)
                 .await
@@ -546,28 +546,27 @@ async fn a_chunk_is_given_directly_only_after_the_storage_had_its_turn() {
             .unwrap();
         db::record_upload_success(&pool, id, 1, 1).await.unwrap();
     }
-    let had = |sequence, by_ms| db::chunk_the_storage_had(&pool, event, sequence, by_ms);
+    let had = |sequence, by_ms| db::chunk_the_storage_had(&pool, event, sequence, by_ms, 2);
+    let up = |n: usize, at_ms| db::record_upload_success(&pool, ids[n - 1], at_ms, 1);
 
     assert_eq!(had(2, 9_999).await.unwrap(), None, "nothing got through");
-    // Chunk 1 got through: that says nothing about the later ones.
-    db::record_upload_success(&pool, ids[0], 1_000, 1)
-        .await
-        .unwrap();
+    // An earlier chunk says nothing about it, one later chunk not enough.
+    up(1, 1_000).await.unwrap();
+    up(3, 1_000).await.unwrap();
     assert_eq!(had(2, 9_999).await.unwrap(), None);
-    // Chunk 3 passed chunk 2.
-    db::record_upload_success(&pool, ids[2], 5_000, 1)
-        .await
-        .unwrap();
-    assert_eq!(had(2, 4_999).await.unwrap(), None, "too early");
+    // The second later one passes it.
+    up(4, 5_000).await.unwrap();
     assert_eq!(
-        had(2, 5_000).await.unwrap(),
+        had(2, 0).await.unwrap(),
         Some(db::StoredChunk {
             file_path: "/c/2.bin".into(),
             duration_ms: 2002,
             uploaded: false,
         })
     );
-    // The upload itself counts too, and is told.
-    assert!(had(3, 5_000).await.unwrap().unwrap().uploaded);
-    assert_eq!(had(4, 9_999).await.unwrap(), None, "no such chunk");
+    // An uploaded chunk has its own time, whatever came after it.
+    up(2, 6_000).await.unwrap();
+    assert_eq!(had(2, 5_999).await.unwrap(), None, "too early");
+    assert!(had(2, 6_000).await.unwrap().unwrap().uploaded);
+    assert_eq!(had(5, 9_999).await.unwrap(), None, "no such chunk");
 }

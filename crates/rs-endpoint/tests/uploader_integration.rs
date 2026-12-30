@@ -685,15 +685,16 @@ async fn an_uploaded_chunk_can_still_be_read_from_the_disk() {
     );
 }
 
-/// The fault the CI test makes for #459: one upload hangs, the later pass.
+/// The fault the CI test makes for #459: one upload hangs, the others pass.
 #[tokio::test]
-async fn a_held_upload_lets_the_next_chunk_pass() {
-    let s3_url = start_mock_s3_server(Arc::new(MockS3State::default())).await;
+async fn a_held_upload_lets_the_other_chunks_pass() {
+    let s3_state = Arc::new(MockS3State::default());
+    let s3_url = start_mock_s3_server(s3_state.clone()).await;
     let pool = setup_test_db().await;
     db::upsert_streaming_event(&pool, "evt-held").await.unwrap();
     let event = db::get_streaming_event(&pool).await.unwrap().unwrap();
     let dir = TempDir::new().unwrap();
-    for n in 1..=2 {
+    for n in 1..=4 {
         let file = create_test_chunk_file(&dir, &format!("chunk_{n}.bin"), b"x");
         db::insert_chunk(&pool, event.id, file.to_str().unwrap(), 1, "m", 2000)
             .await
@@ -709,29 +710,28 @@ async fn a_held_upload_lets_the_next_chunk_pass() {
         "test-client-uuid".to_string(),
     )
     .with_fault(fault);
-    let (rows, event_id) = (pool.clone(), event.id);
+    let uploads = s3_state.clone();
     let passed = run_until(
         uploader,
         &pool,
         move || {
-            let rows = rows.clone();
+            let uploads = uploads.clone();
             Box::pin(async move {
-                db::get_last_sent_sequence_for_event(&rows, event_id)
-                    .await
-                    .unwrap()
-                    == Some(2)
+                let three = uploads.upload_count.load(Ordering::SeqCst) >= 3;
+                if three {
+                    // A chunk that is not held would follow at once.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                three
             })
         },
         FULL_FLOW_LIVENESS,
     )
     .await;
-    assert!(passed, "liveness: the second chunk did not pass");
-    let held: i64 = sqlx::query_scalar(
-        "SELECT sent FROM chunk_records WHERE streaming_event_id = ?1 AND sequence_number = 1",
-    )
-    .bind(event.id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(held, 0, "the first chunk still hangs");
+    assert!(passed, "liveness: the other chunks did not pass");
+    assert_eq!(
+        s3_state.upload_count.load(Ordering::SeqCst),
+        3,
+        "exactly one upload hangs"
+    );
 }

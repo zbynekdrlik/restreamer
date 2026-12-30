@@ -7,11 +7,12 @@
 //! stays for some minutes after its upload (`rs_endpoint::sent_files`), and
 //! sends it (`PUT /api/chunks/{id}`).
 //!
-//! Only a chunk the storage had its turn with goes out this way: while the
-//! line is down or slow, nothing is sent twice.
+//! Only a chunk the storage had its turn with goes out this way: the line may
+//! be weak, and it carries every chunk already once.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rs_core::audit::{Action, AuditRow, Severity, Source};
 use rs_core::db;
@@ -22,9 +23,13 @@ use tracing::{debug, info, warn};
 /// How often the server is asked.
 const TICK: Duration = Duration::from_secs(2);
 
-/// How long ago this chunk or a later one must have been uploaded: a chunk
-/// that has just arrived in the storage is fetched within a second.
-const GRACE: Duration = Duration::from_secs(3);
+/// How long ago the chunk's upload must have ended. The server fetches a
+/// chunk within a second, a slow one within 3 s.
+const GRACE: Duration = Duration::from_secs(5);
+
+/// How many later chunks must have passed a chunk whose upload has not ended.
+/// The uploads run side by side, so one or two overtake it on a slow line too.
+const PASSED_BY: i64 = 3;
 
 /// One chunk (5 MB, 12 MB in 4K) over a weak line.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -35,6 +40,26 @@ pub struct ChunkDirectWatch {
     /// rs-delivery's port (8000); tests point it at a mock VPS.
     pub vps_port: u16,
     pub http: reqwest::Client,
+    /// The chunks that could not be sent.
+    pub failed: HashMap<i64, Failed>,
+}
+
+/// A chunk that could not be sent: how often, and when to try again.
+pub struct Failed {
+    times: u32,
+    again_ms: i64,
+}
+
+impl Failed {
+    fn rests(&self, now_ms: i64) -> bool {
+        now_ms < self.again_ms
+    }
+}
+
+/// The pause after the `times`-th failed send of a chunk: 5 s, 10 s, ... 80 s.
+/// A line too weak for it must not get it again and again.
+fn pause(times: u32) -> Duration {
+    Duration::from_secs(5 << (times - 1).min(4))
 }
 
 #[derive(serde::Deserialize)]
@@ -43,7 +68,7 @@ struct Missing {
 }
 
 impl ChunkDirectWatch {
-    pub async fn run(self) {
+    pub async fn run(mut self) {
         loop {
             tokio::time::sleep(TICK).await;
             self.tick(chrono::Utc::now().timestamp_millis()).await;
@@ -51,7 +76,8 @@ impl ChunkDirectWatch {
     }
 
     /// Ask the server once and send what it misses. Returns the chunks sent.
-    async fn tick(&self, now_ms: i64) -> Vec<i64> {
+    async fn tick(&mut self, now_ms: i64) -> Vec<i64> {
+        let began = Instant::now();
         let Ok(Some(event)) = db::get_streaming_event(&self.pool).await else {
             return Vec::new();
         };
@@ -69,12 +95,26 @@ impl ChunkDirectWatch {
                 return Vec::new();
             }
         };
+        self.failed.retain(|id, _| missing.contains(id));
         let mut sent = Vec::new();
         for chunk_id in missing {
+            let times = match self.failed.get(&chunk_id) {
+                Some(failed) if failed.rests(now_ms) => continue,
+                Some(failed) => failed.times + 1,
+                None => 1,
+            };
             match self.send(&vps, event.id, chunk_id, now_ms).await {
                 Ok(true) => sent.push(chunk_id),
                 Ok(false) => {}
-                Err(e) => warn!("chunk {chunk_id} cannot be sent to the server directly: {e}"),
+                Err(e) => {
+                    let wait = pause(times);
+                    warn!(
+                        "chunk {chunk_id} cannot be sent to the server directly, \
+                         again in {wait:?}: {e}"
+                    );
+                    let again_ms = now_ms + (began.elapsed() + wait).as_millis() as i64;
+                    self.failed.insert(chunk_id, Failed { times, again_ms });
+                }
             }
         }
         sent
@@ -108,7 +148,8 @@ impl ChunkDirectWatch {
         now_ms: i64,
     ) -> anyhow::Result<bool> {
         let by_ms = now_ms - GRACE.as_millis() as i64;
-        let Some(chunk) = db::chunk_the_storage_had(&self.pool, event_id, chunk_id, by_ms).await?
+        let Some(chunk) =
+            db::chunk_the_storage_had(&self.pool, event_id, chunk_id, by_ms, PASSED_BY).await?
         else {
             return Ok(false);
         };
