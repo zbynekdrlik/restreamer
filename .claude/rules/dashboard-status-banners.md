@@ -58,8 +58,8 @@ A banner clears when the condition ends, so it leaves no post-mortem trail. Add
 `Action::<X>Failed` / `<X>Recovered` variants to `crates/rs-core/src/audit.rs`
 and emit them EDGE-TRIGGERED (first onset + recovery only, never per poll tick)
 via `rs_core::audit::record(inpoint_state.audit_tx()?, AuditRow{…})` — the #354
-skew precedent did this. `notify::classify` has a `_ => None` catch-all, so new
-Action variants add NO Discord alert unless you explicitly wire one.
+skew precedent did this. New conditions stay on the dashboard: Discord gets only a
+lost broadcast (#493, `outage-notifier.md`).
 
 ## Frontend-E2E mock trap
 

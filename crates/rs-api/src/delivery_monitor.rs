@@ -91,8 +91,7 @@ impl DeliveryOrchestrator {
 
             // #84: warn ONCE per delivery when it has been running longer than
             // the operator threshold — a stream possibly left on after the
-            // event finished. Independent of VPS health. The audit row is
-            // routed to Discord as a standalone heads-up (see notify::classify).
+            // event finished. Independent of VPS health.
             if let Some(elapsed) =
                 rs_core::long_stream::elapsed_secs(&instance.created_at, chrono::Utc::now())
             {
@@ -259,9 +258,7 @@ impl HealthEdges {
 }
 
 /// The `VpsReachable` row (#367 review): the paired recovery of
-/// `VpsUnreachable`. Without it the outage notifier's VPS-reachability
-/// episode stayed open for the rest of the delivery and a later real VPS
-/// death was deduped away.
+/// `VpsUnreachable`.
 pub(crate) fn vps_reachable_row(event_id: i64, instance_id: i64, after: u32) -> AuditRow {
     AuditRow {
         severity: Severity::Info,

@@ -2,10 +2,9 @@
 //!
 //! When a single delivery has been running longer than
 //! `delivery.long_stream_warn_secs` (default 2.5 h), the stream may have been
-//! left on after the event finished ("potentially not finished stream"). The
-//! `LongStreamWarning` audit row + Discord ping are the one-shot signals; this
-//! banner is the persistent dashboard one, so the operator sees at a glance
-//! that a stream is still running long after it should have ended.
+//! left on after the event finished ("potentially not finished stream"). Next to
+//! the one `LongStreamWarning` audit row, this banner is the only place that says
+//! so (#493: never Discord, a service lasts longer than the limit).
 //!
 //! Driven by `store.long_stream_warning`, refreshed every 2s from the
 //! `/api/v1/status` poll. Amber (calm) `banner--warn` — a heads-up, not an

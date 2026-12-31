@@ -8,10 +8,9 @@
 //!   including one present from the first chunk.
 //!
 //! Both feed the SAME #354 surface: the ingest banner (`InpointState`
-//! skew value + latch, which also gates `Start Delivering`), and audit rows
-//! that the outage notifier turns into Discord alerts. The banner is raised
-//! while EITHER guard is latched. Everything here runs OUTSIDE the
-//! chunker's inner lock.
+//! skew value + latch, which also gates `Start Delivering`), and audit rows.
+//! The banner is raised while EITHER guard is latched. Everything here runs
+//! OUTSIDE the chunker's inner lock.
 
 use rs_core::audit::{
     AV_STAGE_INGEST, Action, AuditRow, Severity, Source, av_invariant_restored_row,
@@ -95,9 +94,8 @@ pub(crate) struct ReanchorEdges {
 /// Publish a session re-anchor: both guards were reset, so the banner
 /// clears. Each guard that was latched closes with ONE row: the invariant
 /// guard's `AvInvariantRestored`, and the skew monitor's
-/// `IngestSkewRecovered` (`state: "reset"`). Without the latter the outage
-/// notifier's IngestSkew episode never closed after the OBS restart the
-/// alert asked for, and the next desync was never alerted (#367 review B1).
+/// `IngestSkewRecovered` (`state: "reset"`: nobody measured the source back in
+/// sync). So every onset in the event list has its end (#367 review B1).
 pub(crate) fn publish_reanchor(state: Option<&InpointState>, threshold_ms: i64, e: ReanchorEdges) {
     let invariant_row = e.invariant.as_ref().map(invariant_edge);
     let Some(state) = state else {
@@ -162,9 +160,8 @@ fn invariant_edge(ev: &AvInvariantEvent) -> (Severity, Action, serde_json::Value
 }
 
 /// One audit row per skew-monitor edge. Uses the paired
-/// `IngestSkewDetected`/`IngestSkewRecovered` actions (not one action plus
-/// `detail.state`) so `notify::OutageNotifier`'s Onset/Recovery
-/// `classify()` alerts on them like `HostInternetUnreachable` (#354).
+/// `IngestSkewDetected`/`IngestSkewRecovered` actions, not one action plus
+/// `detail.state` (#354).
 fn audit_skew_edge(state: &InpointState, threshold_ms: i64, t: SkewTransition) {
     let (severity, action, state_str) = match t.event {
         Some(SkewEvent::Detected) => (Severity::Warn, Action::IngestSkewDetected, "detected"),

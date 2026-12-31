@@ -64,14 +64,12 @@ pub enum Action {
     /// desynced. Warn severity, `Source::Inpoint` (or `Source::Operator` for
     /// the `Start Delivering` `force:true` override, which re-fires this same
     /// onset action so the operator's deliberate bypass is itself audited).
-    /// Detail carries `{skew_ms, threshold_ms, state}`. Outage-alert onset —
-    /// see `notify::classify` (#354).
+    /// Detail carries `{skew_ms, threshold_ms, state}` (#354).
     IngestSkewDetected,
     /// Ingest A/V skew fell back under the operator threshold after having
     /// been `IngestSkewDetected` — the source (OBS) realigned. Info severity,
     /// `Source::Inpoint`. Detail carries `{skew_ms, threshold_ms, state}`.
-    /// Outage-alert recovery, pairs with `IngestSkewDetected` — see
-    /// `notify::classify` (#354).
+    /// Pairs with `IngestSkewDetected` (#354).
     IngestSkewRecovered,
     /// #367: a pipeline stage broke the ABSOLUTE A/V invariant. The stage's
     /// output A/V relation differs from its input relation by more than
@@ -81,18 +79,18 @@ pub enum Action {
     /// caught. Warn severity. `detail.stage` is `"ingest"` (the chunker,
     /// `Source::Inpoint`) or `"push"` (a VPS pusher, `Source::Vps` + the
     /// endpoint alias). Detail carries `{stage, a_rel_ms, v_rel_ms, delta_ms,
-    /// tolerance_ms}`. Outage-alert onset — see `notify::classify`.
+    /// tolerance_ms}`.
     AvInvariantViolated,
     /// #367: a latched `AvInvariantViolated` cleared: the relation is back
     /// within tolerance, or a session re-anchor started a new transform.
-    /// Info severity. Detail carries `{stage, delta_ms}`. Outage-alert
-    /// recovery, pairs with `AvInvariantViolated`.
+    /// Info severity. Detail carries `{stage, delta_ms}`. Pairs with
+    /// `AvInvariantViolated`.
     AvInvariantRestored,
     /// VPS-side (#369): an endpoint's pusher saw the content's own A/V skew
     /// stay over its limit (a drift of the source). The session goes on.
-    /// Warn severity. Detail carries `{skew_ms, limit_ms}`. No outage alert:
-    /// the ingest measures the same timestamps with half the limit and alerts
-    /// first (`IngestSkewDetected`).
+    /// Warn severity. Detail carries `{skew_ms, limit_ms}`. The ingest measures
+    /// the same timestamps with half the limit and reports first
+    /// (`IngestSkewDetected`).
     EndpointAvSkewExceeded,
     /// VPS-side (#369): that skew was measured back in bounds. Info severity.
     /// Same detail. A new session or mapping measures from the start and
@@ -104,9 +102,7 @@ pub enum Action {
     VpsUnreachable,
     /// Host-side (#367 review): the delivery health monitor reached the VPS
     /// again after `VpsUnreachable` failures. Info severity. Detail carries
-    /// `{recovered_after_failures}`. Outage-alert recovery, pairs with
-    /// `VpsUnreachable` (before it the VPS-reachability episode only ended on
-    /// a host internet recovery or a delivery boundary).
+    /// `{recovered_after_failures}`. Pairs with `VpsUnreachable`.
     VpsReachable,
     /// Host-side (#352): the runtime orphan reaper found a Hetzner VPS labelled
     /// for THIS install (`app=restreamer,client_uuid=<this>`) with no live
@@ -128,7 +124,7 @@ pub enum Action {
     /// whose instance was `failed` with no successful health for the grace
     /// period (the 2.12.2026 event 9396 VPS billed ~3 days this way).
     /// Severity::Warn. Detail: `{hetzner_id, last_health_at, secs_without_health,
-    /// delivering_cleared}`. A standalone Discord heads-up, not an outage episode.
+    /// delivering_cleared}`.
     FailedDeliveryTornDown,
     /// Host-side (#446): the failed-instance reaper found the VPS of a
     /// `failed` instance answering its health while the event still
@@ -140,7 +136,7 @@ pub enum Action {
     /// program in OBS (#408 deliberate stop) and no publisher came back within
     /// `delivery.source_end_auto_stop_secs` (default 30 min), so restreamer
     /// stopped the delivery itself (normal stop path). Severity::Warn.
-    /// Detail: `{after_secs, ended_for_secs}`. A standalone Discord heads-up.
+    /// Detail: `{after_secs, ended_for_secs}`.
     DeliveryAutoStoppedAfterSourceEnd,
     DeliveryInitSent,
     DeliveryInitResponse,
@@ -177,7 +173,9 @@ pub enum Action {
     S3FetchFailed,
     /// Delivery VPS switched an endpoint to the rescue video because the
     /// chunk supply ran dry (upstream outage). Severity::Warn. Detail JSON:
-    /// {stalled_at_chunk_id}. Pairs with RescueRecovered.
+    /// {stalled_at_chunk_id, clip, fast}. Pairs with RescueRecovered. On an
+    /// output with a buffer (not `fast`) this is the loss of the broadcast that
+    /// Discord tells (`notify.rs`, #493).
     RescueActivated,
     /// Delivery VPS exited rescue and resumed live delivery after the chunk
     /// supply recovered. Severity::Info. Detail JSON: {gap_secs} -- how long
@@ -350,7 +348,7 @@ pub enum Action {
     /// Host-side (#446): a publisher connected again and the instance row's
     /// deliberate source end (`delivery_instances.source_ended_at`) was
     /// cleared. A trail row only: nothing decides from it. Detail JSON:
-    /// `{stopped_at}` (the end it cleared). Severity::Info. No Discord.
+    /// `{stopped_at}` (the end it cleared). Severity::Info.
     SourceResumed,
     /// Host-side (#459): the storage did not give this chunk out in time and
     /// the host sent it to the VPS itself. Detail JSON: `{chunk_id,
@@ -421,8 +419,7 @@ pub enum Action {
     /// stream may have been left on after the event finished. Emitted ONCE per
     /// delivery by the delivery health monitor (`LongStreamWarner` re-arms when
     /// a new delivery starts). Severity::Warn, Source::Delivery. Detail JSON:
-    /// {elapsed_secs, threshold_secs}. Routed to the operator's Discord as a
-    /// standalone heads-up (NOT an outage episode) — see `notify::classify`.
+    /// {elapsed_secs, threshold_secs}. The dashboard shows a banner meanwhile.
     LongStreamWarning,
     /// Host-side (#260): delivery was started for an event whose
     /// `rescue_video_url` is NULL/empty, so a delivery outage would fall back
@@ -541,9 +538,7 @@ pub fn record(tx: &mpsc::Sender<AuditRow>, row: AuditRow) {
 
 /// #367: `detail.stage` of an A/V invariant row written by the ingest chunker.
 pub const AV_STAGE_INGEST: &str = "ingest";
-/// #367: `detail.stage` of an A/V invariant row written by a VPS pusher. The
-/// outage notifier scopes push-stage episodes to the live pusher, the
-/// endpoint and the delivery (`notify::Scope`), so both sides must use this.
+/// #367: `detail.stage` of an A/V invariant row written by a VPS pusher.
 pub const AV_STAGE_PUSH: &str = "push";
 
 /// #367: the ONE audit-row shape of an absolute A/V invariant VIOLATION
@@ -581,10 +576,9 @@ pub fn av_invariant_restored_row(stage: &str, delta_ms: i64) -> (Severity, Actio
 }
 
 /// Drains the audit channel, INSERTs rows (batched), broadcasts WS events, and
-/// — when a Discord outage notifier is configured (#261) — fires an
-/// edge-triggered alert on each outage state transition observed in the drained
-/// rows. The notifier sees BOTH host-side signals and VPS-side signals mirrored
-/// into this same channel, so one dispatcher covers the whole outage.
+/// — when Discord is configured (#261) — posts the loss of the broadcast and its
+/// return (`notify.rs`, #493), which the VPS states in rows mirrored into this
+/// same channel.
 pub async fn audit_writer_task(
     pool: SqlitePool,
     ws_tx: broadcast::Sender<WsEvent>,
@@ -924,7 +918,7 @@ mod tests {
         // #367: the VPS emits these into its audit ring and the host mirror
         // (`delivery_audit_mirror`) STRICT-parses the action string, so both
         // must round-trip exactly or a push-side violation never lands in
-        // `audit_log` (and never reaches Discord).
+        // `audit_log`.
         for (a, s) in [
             (Action::AvInvariantViolated, "\"av_invariant_violated\""),
             (Action::AvInvariantRestored, "\"av_invariant_restored\""),

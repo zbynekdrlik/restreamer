@@ -121,7 +121,7 @@ fn new_transform_drops_stale_samples() {
 }
 
 /// A full reset of a latched guard reports one Restored edge (the operator
-/// banner / Discord episode must close) and clears the latch.
+/// banner must close) and clears the latch.
 #[test]
 fn reset_of_a_latched_guard_restores() {
     let mut g = AvInvariantGuard::default();
