@@ -350,7 +350,7 @@ async fn an_outage_without_the_clip_is_silent_and_recovers() {
         .unwrap();
     assert_eq!(
         row.detail,
-        serde_json::json!({ "stalled_at_chunk_id": 3, "clip": false })
+        serde_json::json!({ "stalled_at_chunk_id": 3, "clip": false, "fast": false })
     );
     for _ in 0..300 {
         tokio::time::advance(Duration::from_millis(100)).await;
