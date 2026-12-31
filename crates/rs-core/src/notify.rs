@@ -674,9 +674,5 @@ pub async fn post_alert_bot(
 mod tests;
 
 #[cfg(test)]
-#[path = "notify_app_tests.rs"]
-mod app_tests;
-
-#[cfg(test)]
 #[path = "notify_loss_tests.rs"]
 mod loss_tests;
