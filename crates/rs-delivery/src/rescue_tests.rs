@@ -541,7 +541,10 @@ async fn defensive_rescue_activates_closes_the_live_pusher_and_returns_on_stop()
     let alias = unique_alias("defensive");
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
     let ring = Some(crate::audit_ring::AuditRing::new(100));
-    let buffer_state = Arc::new(crate::buffer_state::BufferState::new());
+    let buffer_state = Arc::new(crate::buffer_state::BufferState {
+        is_fast: true,
+        ..crate::buffer_state::BufferState::new()
+    });
     buffer_state.producer_active.store(false, Ordering::Relaxed);
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let mut proc: Option<Box<dyn crate::endpoint_task::OutputProcess>> = None;
@@ -595,8 +598,9 @@ async fn defensive_rescue_activates_closes_the_live_pusher_and_returns_on_stop()
         rows.iter()
             .any(|r| r.action == rs_core::audit::Action::RescueActivated
                 && r.endpoint.as_deref() == Some(alias.as_str())
-                && r.detail["stalled_at_chunk_id"] == 41),
-        "a RescueActivated row for this endpoint at chunk 41 is required"
+                && r.detail["stalled_at_chunk_id"] == 41
+                && r.detail["fast"] == true),
+        "a RescueActivated row for this fast endpoint at chunk 41 is required"
     );
 }
 

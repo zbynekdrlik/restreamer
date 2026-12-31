@@ -159,7 +159,7 @@ pub async fn rust_rescue_push(
     tracing::info!(
         alias = %target.alias,
         service = ?target.service_type,
-        source = %source.describe(mode, false, buffer_state.refill_secs),
+        source = %source.describe(mode, false, buffer_state.refill_secs()),
         "rust_rescue_push: starting rust rescue loop"
     );
     let pusher = crate::pushable::build_endpoint_pusher(&target, &stats).await;
@@ -224,7 +224,7 @@ pub(crate) async fn rescue_push_loop<P: crate::pushable::Pushable>(
     // moves as recovery progresses. Seed with the pre-recovery state (static
     // outage notice) so the first push is correct before any bookkeeping.
     let mut refilling = false;
-    let refill_secs = buffer_state.refill_secs;
+    let refill_secs = buffer_state.refill_secs();
     let mut eta = refill_secs;
     // #289: how many chunks the producer had SENT into the prefetch channel
     // when rescue STARTED.
