@@ -21,7 +21,9 @@ connection too, does not help.
 - **Never while the line is down or slow.** The line carries every chunk already once. So a
   chunk goes out directly only 5 s after its upload ended, or, while its upload hangs, after 3
   LATER chunks of the event passed it (`chunk_the_storage_had`; uploads run side by side, one or
-  two overtake it on a slow line too). After a failed send the chunk rests 5 s, 10 s, ... 80 s.
+  two overtake it on a slow line too). When OBS stops, no later chunks come: then ONE is enough
+  for an upload that has hung for 20 s, and a chunk the storage refused for good goes at once.
+  After a failed send the chunk rests 5 s, 10 s, ... 80 s.
   The server's list alone proves nothing: it may name a chunk that was not even produced yet.
 - **Not covered:** the whole storage down for uploads. Nothing gets through, so nothing is
   sent directly.

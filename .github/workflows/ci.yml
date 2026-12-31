@@ -5722,7 +5722,8 @@ jobs:
             }
             if ($held) {
               $fast = Get-Outputs | Where-Object { $_.is_fast } | Select-Object -First 1
-              $passed = [int64]$fast.current_chunk_id -gt [int64]$held.detail.chunk_id
+              # Later than 60 s the held upload itself may have brought the chunk.
+              $passed = $clock.Elapsed.TotalSeconds -lt 60 -and [int64]$fast.current_chunk_id -gt [int64]$held.detail.chunk_id
             }
           }
           if (-not $held) { throw "FAILED: the held chunk was not sent to the server directly within 50 s" }

@@ -546,7 +546,14 @@ async fn a_chunk_is_given_directly_only_after_the_storage_had_its_turn() {
             .unwrap();
         db::record_upload_success(&pool, id, 1, 1).await.unwrap();
     }
-    let had = |sequence, by_ms| db::chunk_the_storage_had(&pool, event, sequence, by_ms, 2);
+    let had = |sequence, by_ms| {
+        let turn = db::StorageTurn {
+            uploaded_by_ms: by_ms,
+            passed_by: 2,
+            begun_by_ms: 0,
+        };
+        db::chunk_the_storage_had(&pool, event, sequence, turn)
+    };
     let up = |n: usize, at_ms| db::record_upload_success(&pool, ids[n - 1], at_ms, 1);
 
     assert_eq!(had(2, 9_999).await.unwrap(), None, "nothing got through");

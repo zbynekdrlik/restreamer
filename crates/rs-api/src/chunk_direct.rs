@@ -31,6 +31,9 @@ const GRACE: Duration = Duration::from_secs(5);
 /// The uploads run side by side, so one or two overtake it on a slow line too.
 const PASSED_BY: i64 = 3;
 
+/// How long an upload must hang until one later chunk is enough.
+const HUNG: Duration = Duration::from_secs(20);
+
 /// One chunk (5 MB, 12 MB in 4K) over a weak line.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -147,9 +150,12 @@ impl ChunkDirectWatch {
         chunk_id: i64,
         now_ms: i64,
     ) -> anyhow::Result<bool> {
-        let by_ms = now_ms - GRACE.as_millis() as i64;
-        let Some(chunk) =
-            db::chunk_the_storage_had(&self.pool, event_id, chunk_id, by_ms, PASSED_BY).await?
+        let turn = db::StorageTurn {
+            uploaded_by_ms: now_ms - GRACE.as_millis() as i64,
+            passed_by: PASSED_BY,
+            begun_by_ms: now_ms - HUNG.as_millis() as i64,
+        };
+        let Some(chunk) = db::chunk_the_storage_had(&self.pool, event_id, chunk_id, turn).await?
         else {
             return Ok(false);
         };
