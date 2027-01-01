@@ -271,3 +271,60 @@ pub async fn list_recent_uploads(pool: &SqlitePool, limit: i64) -> Result<Vec<Up
         })
         .collect())
 }
+
+/// A chunk the storage had its turn with (#459).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredChunk {
+    pub file_path: String,
+    pub duration_ms: i64,
+    /// The storage confirmed this chunk.
+    pub uploaded: bool,
+}
+
+/// When the storage had its turn with a chunk (#459).
+#[derive(Debug, Clone, Copy)]
+pub struct StorageTurn {
+    /// An uploaded chunk: its upload ended by then.
+    pub uploaded_by_ms: i64,
+    /// A chunk whose upload has not ended: so many later chunks of the event
+    /// passed it.
+    pub passed_by: i64,
+    /// One later chunk is enough when its upload began by then. After the
+    /// last chunks of a broadcast no others come.
+    pub begun_by_ms: i64,
+}
+
+/// Chunk `sequence` of the event, if the storage had its `turn` with it
+/// (#459) or refused it for good. `None` while the line is down or slow: then
+/// nothing passes a chunk, and a second copy would only slow the line down
+/// more.
+pub async fn chunk_the_storage_had(
+    pool: &SqlitePool,
+    event_id: i64,
+    sequence: i64,
+    turn: StorageTurn,
+) -> Result<Option<StoredChunk>> {
+    let row = sqlx::query(
+        "SELECT chunk_file_path, duration_ms, sent FROM chunk_records
+         WHERE streaming_event_id = ?1 AND sequence_number = ?2
+           AND CASE WHEN sent = 1 THEN upload_completed_at <= ?3
+                    WHEN upload_failed_permanently = 1 THEN 1
+                    ELSE (SELECT COUNT(*) FROM chunk_records
+                          WHERE streaming_event_id = ?1 AND sequence_number > ?2
+                            AND sent = 1)
+                         >= CASE WHEN upload_first_attempt_at <= ?5 THEN 1 ELSE ?4 END
+               END",
+    )
+    .bind(event_id)
+    .bind(sequence)
+    .bind(turn.uploaded_by_ms)
+    .bind(turn.passed_by)
+    .bind(turn.begun_by_ms)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|r| StoredChunk {
+        file_path: r.get("chunk_file_path"),
+        duration_ms: r.get("duration_ms"),
+        uploaded: r.get::<i64, _>("sent") != 0,
+    }))
+}

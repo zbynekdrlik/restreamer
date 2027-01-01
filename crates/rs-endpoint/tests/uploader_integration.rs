@@ -646,3 +646,92 @@ async fn claim_coordinator_handles_100_chunks_without_busy_errors() {
         "all 100 chunks should have reached S3"
     );
 }
+
+/// #459: the storage may confirm a chunk and still not give it out, so the
+/// file stays on this computer for some minutes. Seen 31.12.2026.
+#[tokio::test]
+async fn an_uploaded_chunk_can_still_be_read_from_the_disk() {
+    let s3_url = start_mock_s3_server(Arc::new(MockS3State::default())).await;
+    let pool = setup_test_db().await;
+    db::upsert_streaming_event(&pool, "evt-kept").await.unwrap();
+    let event = db::get_streaming_event(&pool).await.unwrap().unwrap();
+    let dir = TempDir::new().unwrap();
+    let file = create_test_chunk_file(&dir, "chunk_1.bin", b"the chunk");
+    db::insert_chunk(&pool, event.id, file.to_str().unwrap(), 9, "m", 2000)
+        .await
+        .unwrap();
+
+    let uploader = ChunkUploader::new(
+        pool.clone(),
+        S3Client::new(&create_s3_config(&s3_url)).unwrap(),
+        broadcast::channel::<WsEvent>(16).0,
+        "test-client-uuid".to_string(),
+    );
+    let moved = file.clone();
+    let finished = run_until(
+        uploader,
+        &pool,
+        move || {
+            let moved = moved.clone();
+            Box::pin(async move { !moved.exists() })
+        },
+        FULL_FLOW_LIVENESS,
+    )
+    .await;
+    assert!(finished, "liveness: the upload did not finish");
+    assert_eq!(
+        rs_endpoint::sent_files::read(&file).await.unwrap(),
+        b"the chunk"
+    );
+}
+
+/// The fault the CI test makes for #459: one upload hangs, the others pass.
+#[tokio::test]
+async fn a_held_upload_lets_the_other_chunks_pass() {
+    let s3_state = Arc::new(MockS3State::default());
+    let s3_url = start_mock_s3_server(s3_state.clone()).await;
+    let pool = setup_test_db().await;
+    db::upsert_streaming_event(&pool, "evt-held").await.unwrap();
+    let event = db::get_streaming_event(&pool).await.unwrap().unwrap();
+    let dir = TempDir::new().unwrap();
+    for n in 1..=4 {
+        let file = create_test_chunk_file(&dir, &format!("chunk_{n}.bin"), b"x");
+        db::insert_chunk(&pool, event.id, file.to_str().unwrap(), 1, "m", 2000)
+            .await
+            .unwrap();
+    }
+
+    let fault = Arc::new(rs_endpoint::upload_fault::UploadFault::default());
+    fault.hold_next();
+    let uploader = ChunkUploader::new(
+        pool.clone(),
+        S3Client::new(&create_s3_config(&s3_url)).unwrap(),
+        broadcast::channel::<WsEvent>(16).0,
+        "test-client-uuid".to_string(),
+    )
+    .with_fault(fault);
+    let uploads = s3_state.clone();
+    let passed = run_until(
+        uploader,
+        &pool,
+        move || {
+            let uploads = uploads.clone();
+            Box::pin(async move {
+                let three = uploads.upload_count.load(Ordering::SeqCst) >= 3;
+                if three {
+                    // A chunk that is not held would follow at once.
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                three
+            })
+        },
+        FULL_FLOW_LIVENESS,
+    )
+    .await;
+    assert!(passed, "liveness: the other chunks did not pass");
+    assert_eq!(
+        s3_state.upload_count.load(Ordering::SeqCst),
+        3,
+        "exactly one upload hangs"
+    );
+}

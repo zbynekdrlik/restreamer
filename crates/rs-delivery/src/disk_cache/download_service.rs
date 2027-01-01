@@ -17,6 +17,7 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
+use super::missing::Missing;
 use super::registry::ChunkRegistry;
 
 /// #284: bounded consecutive S3 errors per fetch task before it marks the
@@ -99,6 +100,8 @@ pub struct DownloadService {
     /// requested twice yields one S3 GET; the second waiter blocks on
     /// the same Notify.
     in_flight: Mutex<HashMap<i64, Arc<tokio::sync::Notify>>>,
+    /// Since when each chunk is asked for that is not on disk (#459).
+    pub(super) missing: Missing,
     /// Bytes-per-second budget. 0 means uncapped.
     bandwidth_cap_bytes_per_sec: u64,
     /// Limits parallel fetches.
@@ -140,6 +143,7 @@ impl DownloadService {
             registry,
             event_dir,
             in_flight: Mutex::new(HashMap::new()),
+            missing: Missing::default(),
             bandwidth_cap_bytes_per_sec: (bandwidth_cap_mbit * 1_000_000) / 8,
             semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             next_slot_start: Mutex::new(Instant::now()),
@@ -184,16 +188,19 @@ impl DownloadService {
     /// Fetch a chunk if not already cached / in flight. Returns when
     /// the chunk reaches a terminal registry state (Available or NotFound).
     pub async fn request_chunk(self: &Arc<Self>, chunk_id: i64) {
-        let Some(notify) = self.kick_chunk(chunk_id).await else {
-            return;
-        };
+        if let Some(notify) = self.kick_chunk(chunk_id).await {
+            self.wait_fetch(chunk_id, &notify).await;
+        }
+    }
 
+    /// Wait until the fetch behind `notify` ends or the chunk is handed over.
+    pub(crate) async fn wait_fetch(&self, chunk_id: i64, notify: &Arc<tokio::sync::Notify>) {
         // Race-safe registration: build Notified, enable, re-check, then await.
         let notified = notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if !self.is_current_fetch(chunk_id, &notify).await {
-            // Already done before we registered.
+        if self.registry.exists(chunk_id) || !self.is_current_fetch(chunk_id, notify).await {
+            // Already done, or handed over (#459), before we registered.
             return;
         }
         notified.await;
@@ -238,15 +245,15 @@ impl DownloadService {
         chunk_id: i64,
         max_in_flight: usize,
     ) -> Result<Option<Arc<tokio::sync::Notify>>, NoRoom> {
-        // Skip if already on disk.
-        if self.registry.exists(chunk_id) {
-            return Ok(None);
-        }
-
         // Dedup: if another request for this chunk is already in flight,
         // hand out its Notify. Otherwise spawn the fetch task.
         let notify = {
             let mut g = self.in_flight.lock().await;
+            // Skip if already on disk. Under the lock: a chunk handed over
+            // (#459) must not be marked as in flight again.
+            if self.registry.exists(chunk_id) {
+                return Ok(None);
+            }
             if let Some(n) = g.get(&chunk_id) {
                 Arc::clone(n)
             } else if g.len() >= max_in_flight {
@@ -255,6 +262,7 @@ impl DownloadService {
                 let n = Arc::new(tokio::sync::Notify::new());
                 g.insert(chunk_id, Arc::clone(&n));
                 self.registry.mark_in_flight(chunk_id);
+                self.missing.asked(chunk_id);
                 let svc = Arc::clone(self);
                 let n_clone = Arc::clone(&n);
                 tokio::spawn(async move {
@@ -298,7 +306,7 @@ impl DownloadService {
                     self.profile
                         .record_success(elapsed_ms, fc.data.len() as u64);
                     self.token_bucket_consume(fc.data.len() as u64).await;
-                    if let Err(e) = self.write_atomic(chunk_id, &fc.data, fc.duration_ms).await {
+                    if let Err(e) = self.write_atomic(chunk_id, &fc.data, "part").await {
                         tracing::error!(chunk_id, "disk_cache write failed: {e}");
                         // Outage forensics: a local disk-write failure (full
                         // volume, I/O error) is operator-actionable — surface
@@ -323,8 +331,7 @@ impl DownloadService {
                         self.registry.mark_not_found(chunk_id);
                         return;
                     }
-                    self.durations.lock().await.insert(chunk_id, fc.duration_ms);
-                    self.registry.mark_available(chunk_id, fc.data.len() as u64);
+                    self.on_disk(chunk_id, fc.data.len(), fc.duration_ms).await;
                     return;
                 }
                 Ok(None) => {
@@ -339,6 +346,10 @@ impl DownloadService {
                     tracing::warn!(chunk_id, attempt, "disk_cache S3 fetch failed: {e}");
                     let class = crate::endpoint_audit::classify_s3_fetch_error(&e.to_string());
                     self.profile.record_failure(class);
+                    if self.registry.exists(chunk_id) {
+                        // Handed over meanwhile (#459).
+                        return;
+                    }
                     if attempt >= MAX_FETCH_ATTEMPTS {
                         // #284: give up THIS ATTEMPT (not the chunk). Pre-fix
                         // this loop retried forever with the registry slot
@@ -420,15 +431,37 @@ impl DownloadService {
         }
     }
 
-    async fn write_atomic(
+    /// Take a chunk from the streaming computer, because the storage does not
+    /// give it out (#459). Whoever waits for its fetch goes on at once; the
+    /// fetch itself may hang on, its end changes nothing any more.
+    pub async fn take_handed_over(
         &self,
         chunk_id: i64,
         data: &[u8],
-        _duration_ms: i64,
+        duration_ms: i64,
     ) -> std::io::Result<()> {
+        self.write_atomic(chunk_id, data, "direct.part").await?;
+        let in_flight = self.in_flight.lock().await;
+        self.on_disk(chunk_id, data.len(), duration_ms).await;
+        if let Some(waiting) = in_flight.get(&chunk_id) {
+            waiting.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// The chunk's file is written: tell everybody.
+    async fn on_disk(&self, chunk_id: i64, bytes: usize, duration_ms: i64) {
+        self.durations.lock().await.insert(chunk_id, duration_ms);
+        self.missing.got(chunk_id);
+        self.registry.mark_available(chunk_id, bytes as u64);
+    }
+
+    /// `part` keeps two writers of one chunk apart: the fetch and the
+    /// handover may end at the same moment.
+    async fn write_atomic(&self, chunk_id: i64, data: &[u8], part: &str) -> std::io::Result<()> {
         fs::create_dir_all(&self.event_dir).await?;
         let final_path = self.event_dir.join(format!("{chunk_id}.bin"));
-        let part_path = self.event_dir.join(format!("{chunk_id}.bin.part"));
+        let part_path = self.event_dir.join(format!("{chunk_id}.bin.{part}"));
         let mut f = fs::File::create(&part_path).await?;
         f.write_all(data).await?;
         f.flush().await?;

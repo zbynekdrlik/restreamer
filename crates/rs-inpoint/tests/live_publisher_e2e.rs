@@ -1,6 +1,7 @@
 //! #489: what an application that publishes with `rs_rtmp_push::Session`
 //! (streamer) may do with our intake: come back after an outage under the
-//! same name, with times that begin at 0 again.
+//! same name, with times that begin at 0 again. #491: and what it sees when
+//! our server itself stops and starts again.
 #![allow(
     clippy::disallowed_methods,
     reason = "test code: #[tokio::test] expands to Runtime::block_on, and the tests read chunk files back synchronously; never on the ingest runtime (#368 clippy.toml)"
@@ -27,9 +28,10 @@ const VIDEO_HEADER: [u8; 49] = [
 const AUDIO_HEADER: [u8; 7] = [0xaf, 0x00, 0x12, 0x08, 0x56, 0xe5, 0x00];
 
 struct Intake {
-    url: String,
+    port: u16,
     chunks: tokio::sync::broadcast::Receiver<ChunkInfo>,
     sound: tokio::sync::mpsc::Receiver<rs_core::ingest_sound::SoundTag>,
+    state: rs_core::models::InpointState,
     stop: tokio::sync::broadcast::Sender<()>,
     task: tokio::task::JoinHandle<Result<(), rs_inpoint::InpointError>>,
     _dir: tempfile::TempDir,
@@ -38,23 +40,28 @@ struct Intake {
 /// Our real intake. A chunk ends only with its connection here (the time of
 /// a chunk is far longer than the test).
 async fn intake() -> Intake {
+    intake_on(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap()).await
+}
+
+async fn intake_on(listener: tokio::net::TcpListener) -> Intake {
     let dir = tempfile::tempdir().unwrap();
     let sink = Arc::new(FlvChunkSink::new(
         dir.path().to_path_buf(),
         Duration::from_secs(600),
     ));
     let chunks = sink.subscribe();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = RtmpServer::new("127.0.0.1", port);
     let stop = server.shutdown_handle();
     let state = rs_core::models::InpointState::new();
     let sound = state.sound().listen().unwrap();
-    let task = tokio::spawn(async move { server.run_on_listener(listener, sink, state).await });
+    let served = state.clone();
+    let task = tokio::spawn(async move { server.run_on_listener(listener, sink, served).await });
     Intake {
-        url: format!("rtmp://127.0.0.1:{port}/live/house"),
+        port,
         chunks,
         sound,
+        state,
         stop,
         task,
         _dir: dir,
@@ -68,7 +75,8 @@ impl Intake {
             negotiate_timeout: Duration::from_secs(3),
             announce_metadata: false,
         };
-        Session::connect(&self.url, &options)
+        let url = format!("rtmp://127.0.0.1:{}/live/house", self.port);
+        Session::connect(&url, &options)
             .await
             .expect("the greeting goes through")
     }
@@ -88,6 +96,15 @@ impl Intake {
                 }
             }
         }
+    }
+
+    async fn stop(&mut self) {
+        self.stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), &mut self.task)
+            .await
+            .expect("the server stops")
+            .unwrap()
+            .unwrap();
     }
 
     async fn next_chunk(&mut self, what: &str) -> Vec<(u8, u32, u8)> {
@@ -202,10 +219,57 @@ async fn a_publisher_back_after_an_outage_begins_at_zero_again() {
     intake.has_read(2, 50).await;
     second.finish(Duration::from_secs(5)).await;
     assert_one_connection(&intake.next_chunk("second connection").await, 2);
-    intake.stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(10), &mut intake.task)
+    intake.stop().await;
+}
+
+/// #491: the sessions of a stopped server lived on. The publisher sent into
+/// nothing without an error, so it never came to the server that started
+/// after it, and the dashboard went on showing the input as connected.
+#[tokio::test]
+async fn a_publisher_sees_the_server_stop_and_reaches_the_next_one() {
+    let mut old = intake().await;
+    let mut first = old.connect().await;
+    assert!(is_let_in(&mut first).await, "a free name");
+    send_pictures(&mut first, 1, 0, 25).await;
+    old.has_read(1, 50).await;
+    assert!(old.state.is_connected());
+
+    old.stop().await;
+    assert!(!old.state.is_connected(), "no server, no publisher");
+    assert_one_connection(&old.next_chunk("the stopped server").await, 1);
+    // What the publisher sends now must fail, or it never comes back. The
+    // 10 s only catch a hang.
+    let closed = async {
+        while first.send_audio_tag(1000, &[0xAF, 1, 1]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), closed)
         .await
-        .expect("the server stops")
-        .unwrap()
-        .unwrap();
+        .expect("the stopped server closes its connections");
+
+    let mut new = intake_on(bind_again(old.port).await).await;
+    let mut second = new.connect().await;
+    assert!(is_let_in(&mut second).await, "a new server, a free name");
+    send_pictures(&mut second, 2, 0, 25).await;
+    new.has_read(2, 50).await;
+    second.finish(Duration::from_secs(5)).await;
+    assert_one_connection(&new.next_chunk("the next server").await, 2);
+    new.stop().await;
+}
+
+/// The port of a server that has just stopped. Its last connections may hold
+/// it for a moment.
+async fn bind_again(port: u16) -> tokio::net::TcpListener {
+    let bound = async {
+        loop {
+            if let Ok(listener) = tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+                return listener;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), bound)
+        .await
+        .expect("the port gets free")
 }

@@ -485,7 +485,7 @@ CASES = [
      case_force_cancel_releases_the_lease),
     ("the next job's lease in the same RUNNER_TEMP: the old heartbeat leaves it alone",
      case_next_jobs_lease_is_left_alone),
-    ("a hold over our ceiling: refused before any request (a booking is camera-box's)", case_over_ceiling_is_final),
+    ("a hold over our ceiling: refused before any request (a booking is dcontroller's)", case_over_ceiling_is_final),
     ("server 403 booking_required: final, no retry", case_server_403_is_final),
     ("near the end of the declared hold: one extend, beats go on", case_extends_before_the_hold_runs_out),
     ("extend refused (403): not asked again, beats go on", case_refused_extend_is_not_asked_again),

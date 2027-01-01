@@ -397,9 +397,10 @@ fn manual_receiver_with_unsubscribes(
 ) {
     let (event_tx, event_rx) = tokio::sync::broadcast::channel(16);
     let (hub_tx, hub_rx) = tokio::sync::mpsc::unbounded_channel();
-    let receiver = MediaReceiver::new(event_rx, hub_tx, Arc::new(FlvChunkSink::new_null()), state);
+    let mut receiver =
+        MediaReceiver::new(event_rx, hub_tx, Arc::new(FlvChunkSink::new_null()), state);
     let (requests, unsubscribed) = spawn_manual_hub(hub_rx);
-    tokio::spawn(receiver.run());
+    tokio::spawn(async move { receiver.run().await });
     (event_tx, requests, unsubscribed)
 }
 

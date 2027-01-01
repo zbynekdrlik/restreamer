@@ -4864,7 +4864,7 @@ dependencies = [
 
 [[package]]
 name = "restreamer"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -4929,7 +4929,7 @@ dependencies = [
 
 [[package]]
 name = "rs-api"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4967,7 +4967,7 @@ dependencies = [
 
 [[package]]
 name = "rs-cloud"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -4980,7 +4980,7 @@ dependencies = [
 
 [[package]]
 name = "rs-core"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "dashmap",
@@ -4998,7 +4998,7 @@ dependencies = [
 
 [[package]]
 name = "rs-endpoint"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5018,7 +5018,7 @@ dependencies = [
 
 [[package]]
 name = "rs-facebook"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -5028,7 +5028,7 @@ dependencies = [
 
 [[package]]
 name = "rs-inpoint"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "bytes",
  "log",
@@ -5045,7 +5045,7 @@ dependencies = [
 
 [[package]]
 name = "rs-output-watch"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -5061,7 +5061,7 @@ dependencies = [
 
 [[package]]
 name = "rs-rtmp-push"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5082,7 +5082,7 @@ dependencies = [
 
 [[package]]
 name = "rs-runtime"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5107,7 +5107,7 @@ dependencies = [
 
 [[package]]
 name = "rs-youtube"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "chrono",
  "reqwest 0.12.28",

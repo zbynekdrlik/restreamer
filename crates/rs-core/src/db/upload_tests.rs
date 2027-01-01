@@ -524,3 +524,56 @@ async fn record_upload_success_reports_a_row_cleared_under_the_put() {
         "an upload whose row was cleared under the PUT must report it"
     );
 }
+
+/// #459: the storage had its turn with a chunk some seconds after its upload,
+/// or when later chunks of the same event passed it.
+#[tokio::test]
+async fn a_chunk_is_given_directly_only_after_the_storage_had_its_turn() {
+    let pool = db::create_memory_pool().await.unwrap();
+    db::run_migrations(&pool).await.unwrap();
+    db::upsert_client_profile(&pool, "test-uuid").await.unwrap();
+    let event = upsert_streaming_event(&pool, "evt").await.unwrap();
+    let other = upsert_streaming_event(&pool, "other").await.unwrap();
+    let mut ids = Vec::new();
+    for n in 1..=4 {
+        ids.push(
+            insert_chunk(&pool, event, &format!("/c/{n}.bin"), 1, "m", 2000 + n)
+                .await
+                .unwrap(),
+        );
+        let id = insert_chunk(&pool, other, "/c/other.bin", 1, "m", 2000)
+            .await
+            .unwrap();
+        db::record_upload_success(&pool, id, 1, 1).await.unwrap();
+    }
+    let had = |sequence, by_ms| {
+        let turn = db::StorageTurn {
+            uploaded_by_ms: by_ms,
+            passed_by: 2,
+            begun_by_ms: 0,
+        };
+        db::chunk_the_storage_had(&pool, event, sequence, turn)
+    };
+    let up = |n: usize, at_ms| db::record_upload_success(&pool, ids[n - 1], at_ms, 1);
+
+    assert_eq!(had(2, 9_999).await.unwrap(), None, "nothing got through");
+    // An earlier chunk says nothing about it, one later chunk not enough.
+    up(1, 1_000).await.unwrap();
+    up(3, 1_000).await.unwrap();
+    assert_eq!(had(2, 9_999).await.unwrap(), None);
+    // The second later one passes it.
+    up(4, 5_000).await.unwrap();
+    assert_eq!(
+        had(2, 0).await.unwrap(),
+        Some(db::StoredChunk {
+            file_path: "/c/2.bin".into(),
+            duration_ms: 2002,
+            uploaded: false,
+        })
+    );
+    // An uploaded chunk has its own time, whatever came after it.
+    up(2, 6_000).await.unwrap();
+    assert_eq!(had(2, 5_999).await.unwrap(), None, "too early");
+    assert!(had(2, 6_000).await.unwrap().unwrap().uploaded);
+    assert_eq!(had(5, 9_999).await.unwrap(), None, "no such chunk");
+}

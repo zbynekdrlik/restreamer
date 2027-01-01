@@ -545,18 +545,21 @@ async fn broadcast(
 // --- Test hooks for CI E2E ---
 
 pub async fn test_s3_block(State(state): State<AppState>) -> StatusCode {
-    state
-        .s3_upload_blocked
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    state.upload_fault.block(true);
     tracing::warn!("S3 uploads BLOCKED (test hook)");
     StatusCode::OK
 }
 
 pub async fn test_s3_unblock(State(state): State<AppState>) -> StatusCode {
-    state
-        .s3_upload_blocked
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+    state.upload_fault.block(false);
     tracing::warn!("S3 uploads UNBLOCKED (test hook)");
+    StatusCode::OK
+}
+
+/// The storage does not take the next chunk for a minute (#459).
+pub async fn test_s3_hold_next(State(state): State<AppState>) -> StatusCode {
+    state.upload_fault.hold_next();
+    tracing::warn!("the next chunk's S3 upload will be HELD (test hook)");
     StatusCode::OK
 }
 

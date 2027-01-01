@@ -4,7 +4,7 @@ use rtmp::session::server_session::ServerSession;
 use streamhub::StreamsHub;
 use streamhub::define::StreamHubEventSender;
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tracing::{error, info};
 
 use rs_core::models::InpointState;
@@ -112,7 +112,7 @@ impl RtmpServer {
 
         // Create media receiver that subscribes to published streams and
         // processes frame data into FLV chunks
-        let media_receiver = MediaReceiver::new(
+        let mut media_receiver = MediaReceiver::new(
             event_consumer,
             event_sender.clone(),
             Arc::clone(&flv_chunk_sink),
@@ -125,6 +125,11 @@ impl RtmpServer {
         }
 
         let mut shutdown_rx = self.shutdown_rx;
+
+        // Lives as long as this server. Every session ends with it: one that
+        // lives on takes a publisher's frames for a hub that is gone, and the
+        // publisher never learns that it has to connect again (#491).
+        let (server_alive, server_gone) = watch::channel(());
 
         // #106: capture the run outcome instead of swallowing it. A xiu bind
         // failure (e.g. a process grabbed the port in the TOCTOU window between
@@ -144,7 +149,7 @@ impl RtmpServer {
                 ))
             }
             // Run the RTMP accept loop (uses xiu's ServerSession per connection)
-            result = Self::accept_loop(&listener, event_sender, self.play_queue_limit) => {
+            result = Self::accept_loop(&listener, event_sender, self.play_queue_limit, server_gone) => {
                 match result {
                     Ok(()) => {
                         info!("RTMP server stopped");
@@ -180,8 +185,11 @@ impl RtmpServer {
             }
         };
 
+        drop(server_alive);
+
         // Flush remaining data
         flv_chunk_sink.flush().await;
+        media_receiver.end_session("server_stopped").await;
 
         run_result
     }
@@ -195,6 +203,7 @@ impl RtmpServer {
         listener: &TcpListener,
         event_sender: StreamHubEventSender,
         play_queue_limit: usize,
+        server_gone: watch::Receiver<()>,
     ) -> Result<(), crate::InpointError> {
         loop {
             let (tcp_stream, _peer) = match listener.accept().await {
@@ -219,8 +228,14 @@ impl RtmpServer {
                 None,
             );
             session.common.play_queue_limit = Some(play_queue_limit);
+            let mut server_gone = server_gone.clone();
             tokio::spawn(async move {
-                if let Err(err) = session.run().await {
+                let ended = tokio::select! {
+                    ended = session.run() => ended.map_err(|e| e.to_string()),
+                    // Nothing is ever sent: this ends with the sender.
+                    _ = server_gone.changed() => Err("the server stopped".to_string()),
+                };
+                if let Err(err) = ended {
                     info!(
                         "RTMP session ended: app={}, stream={}, err={err}",
                         session.app_name, session.stream_name
