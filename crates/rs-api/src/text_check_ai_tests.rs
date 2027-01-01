@@ -62,6 +62,8 @@ async fn the_mistakes_of_the_answer_are_returned() {
         .body_json()
         .unwrap();
     assert_eq!(sent["model"], MODEL);
+    // OpenRouter's accounting shows the cost under this word (#495).
+    assert_eq!(sent["user"], "title_check");
     assert_eq!(sent["provider"]["require_parameters"], true);
     assert_eq!(sent["response_format"]["json_schema"]["strict"], true);
     let text: Value =
