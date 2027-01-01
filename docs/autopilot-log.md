@@ -236,3 +236,4 @@ Bundled batch on `dev`, version bump `9001e33f` (0.29.6→0.29.7, 4 files).
 - #459 a chunk the storage does not give out goes to the server directly (single keys of Hetzner's FSN1 storage that do not answer for minutes), 1.1.1: RED 4a465a4b -> GREEN 0588e665, CI fault 506d5742 (hold one chunk's upload, expect it at the server directly), review 11b9585e, RED 2012b3bd -> GREEN a3cc9491 (the last chunks before a stop and a refused chunk).
 - 1.1.1 (PR #492, merge 1081c736, tag `restreamer-v1.1.1`, 1.1.2027): #459, #467, #491; release test of the rig with YouTube: dcontroller run 53078188514.
 - #493 Discord only for a lost broadcast and its return (owner 31.12.2026), 1.1.2: RED 422d3ba3 -> GREEN 324b21e4, tests of the messages that went away removed in bae4e82e, docs efd79e9e, fd6d1e08.
+- #495 each question to OpenRouter names its purpose (`title_check`) for the overview of the AI costs (owner 1.1.2027), 1.1.2: RED 8f60b388 -> GREEN c3a736be.
