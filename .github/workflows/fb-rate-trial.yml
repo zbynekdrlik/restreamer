@@ -1,9 +1,9 @@
 name: Facebook rate trial
 
-# One trial for #498, on a branch that is deleted afterwards: does Facebook take a broadcast
-# of 42 Mbit/s in 2160p30? This job makes an UNPUBLISHED live video, hands its key to
-# Restreamer on the same computer, reads Facebook's health of it and deletes it at the end.
-# The broadcast itself is started beside it.
+# One trial for #498, on a branch that is deleted afterwards: the highest rate of one
+# 2160p30 stream that Facebook holds. 19 Mbit/s held, 27 was closed within 66 s. Each job
+# sends its own UNPUBLISHED live video a test picture of one rate, sound included, and
+# deletes the video at the end. 20 and 27 are there to show that the trial itself is right.
 on:
   push:
     branches: [fb-rate-trial]
@@ -12,73 +12,66 @@ permissions:
   contents: read
 
 jobs:
-  trial:
-    runs-on: [self-hosted, linux, stream-lan]
-    timeout-minutes: 95
+  rate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        rate: [27, 20, 24, 22, 25, 23, 26, 21]
     env:
+      RATE: ${{ matrix.rate }}
+      MINUTES: 15
       FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
-      FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+      FB_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
       G: https://graph.facebook.com/v21.0
     steps:
-      - name: Make the live video and hand over its key
-        shell: pwsh
+      - name: Make the picture
         run: |
-          $ErrorActionPreference = "Stop"
-          $t = "access_token=$($env:FB_PAGE_ACCESS_TOKEN)"
-          $v = Invoke-RestMethod -Method POST -TimeoutSec 30 -Uri "$($env:G)/$($env:FB_PAGE_ID)/live_videos?$t&status=UNPUBLISHED&title=CI-restreamer-test-rate-$($env:GITHUB_RUN_ID)"
-          "FB_LIVE_VIDEO_ID=$($v.id)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-          $i = Invoke-RestMethod -TimeoutSec 15 -Uri "$($env:G)/$($v.id)?$t&fields=id,status,stream_url"
-          if ($i.stream_url -notmatch "/rtmp/(FB-[0-9]+-0-[^/?]+)") { throw "no key in the address" }
-          Write-Host "::add-mask::$($matches[1])"
-          $b = @{ alias = "e2e fb"; stream_key = $matches[1] } | ConvertTo-Json
-          Invoke-RestMethod -Uri "http://127.0.0.1:8910/api/v1/facebook/config/seed" -Method POST -Body $b -ContentType "application/json" -TimeoutSec 10 | Out-Null
-          Set-Content -Path "/tmp/fb-rate-trial.ready" -Value $v.id
-          Write-Host "live video $($v.id) $($i.status), its key is with Restreamer"
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg > /dev/null
+          v=$((RATE * 1000 - 320))k
+          ffmpeg -hide_banner -loglevel error -y -f lavfi -i "testsrc2=s=3840x2160:r=30,noise=alls=10:allf=t" \
+            -f lavfi -i "sine=440:r=48000" -t 60 -c:v libx264 -preset superfast -profile:v high -level 5.1 \
+            -pix_fmt yuv420p -bf 0 -g 60 -keyint_min 60 -sc_threshold 0 -b:v $v -minrate $v -maxrate $v -bufsize $v \
+            -x264-params nal-hrd=cbr -c:a aac -b:a 320k -ac 2 clip.mp4
+          stat -c %s clip.mp4 | awk '{printf "the clip has %.2f Mbit/s\n", $1 * 8 / 60 / 1e6}'
 
-      - name: Read Facebook's health until the trial ends
-        shell: pwsh
+      - name: Send it
         run: |
-          $t = "access_token=$($env:FB_PAGE_ACCESS_TOKEN)"
-          $until = (Get-Date).AddMinutes(85)
-          while ((Get-Date) -lt $until -and -not (Test-Path "/tmp/fb-rate-trial.end")) {
-            try {
-              $r = Invoke-RestMethod -TimeoutSec 15 -Uri "$($env:G)/$($env:FB_LIVE_VIDEO_ID)?$t&fields=status,ingest_streams{is_master,stream_health}"
-              $h = @($r.ingest_streams | ForEach-Object { $_.stream_health | ConvertTo-Json -Compress })
-              $line = "$(Get-Date -Format HH:mm:ss) status=$($r.status) streams=$(@($r.ingest_streams).Count) $($h -join ' | ')"
-            } catch { $line = "$(Get-Date -Format HH:mm:ss) not read: $($_.Exception.Message)" }
-            try {
-              $e = Invoke-RestMethod -TimeoutSec 15 -Uri "$($env:G)/$($env:FB_LIVE_VIDEO_ID)/errors?$t"
-              if (@($e.data).Count) { $line += " ERRORS " + ($e.data | ConvertTo-Json -Compress -Depth 4) }
-            } catch { $line += " (errors not read: $($_.Exception.Message))" }
-            $line = $line.Replace($env:FB_PAGE_ACCESS_TOKEN, "***") -replace "FB-[0-9]+-0-[A-Za-z0-9_-]+", "FB-***"
-            Write-Host $line
-            Add-Content -Path "/tmp/fb-rate-trial.log" -Value $line
-            Start-Sleep -Seconds 15
-          }
-
-      - name: What Facebook makes of it for the viewers
-        if: always()
-        shell: pwsh
-        run: |
-          $t = "access_token=$($env:FB_PAGE_ACCESS_TOKEN)"
-          $r = Invoke-RestMethod -TimeoutSec 15 -Uri "$($env:G)/$($env:FB_LIVE_VIDEO_ID)?$t&fields=status,ingest_streams{dash_preview_url}"
-          $u = @($r.ingest_streams)[0].dash_preview_url
-          if ($u) {
-            $m = (Invoke-WebRequest -TimeoutSec 30 -Uri $u).Content
-            if ($m -is [byte[]]) { $m = [Text.Encoding]::UTF8.GetString($m) }
-            [regex]::Matches([string]$m, '<Representation [^>]*>') | ForEach-Object {
-              $x = $_.Value; $w = [regex]::Match($x, ' width="(\d+)"').Groups[1].Value; $h = [regex]::Match($x, ' height="(\d+)"').Groups[1].Value
-              $b = [regex]::Match($x, ' bandwidth="(\d+)"').Groups[1].Value; $c = [regex]::Match($x, ' codecs="([^"]+)"').Groups[1].Value
-              "for the viewers: ${w}x${h} $([math]::Round([int64]$b / 1e6, 1)) Mbit/s $c"
-            } | Tee-Object -FilePath /tmp/fb-rate-trial.renditions | Write-Host
-          } else { Write-Host "no preview" }
+          set -euo pipefail
+          get() { curl -sS -m 20 -G "$G/$1" --data-urlencode "access_token=$FB_TOKEN" --data-urlencode "fields=$2"; }
+          id=$(curl -sS -m 30 -X POST "$G/$FB_PAGE_ID/live_videos" --data-urlencode "access_token=$FB_TOKEN" \
+            -d status=UNPUBLISHED -d "title=CI-restreamer-test-rate-$GITHUB_RUN_ID-$RATE" | jq -er .id)
+          echo "FB_LIVE_VIDEO_ID=$id" >> "$GITHUB_ENV"
+          url=$(get "$id" secure_stream_url | jq -er .secure_stream_url)
+          key=$(grep -oE 'FB-[0-9]+-0-[^/?]+' <<<"$url")
+          echo "::add-mask::$url"
+          echo "::add-mask::$key"
+          begin=$SECONDS; end=$((SECONDS + MINUTES * 60)); closed=0; longest=0
+          while [ $SECONDS -lt $end ] && [ $closed -lt 4 ]; do
+            s=$SECONDS
+            (
+              sleep 240
+              d=$(get "$id" 'status,ingest_streams{dash_preview_url}' | jq -r '.ingest_streams[0].dash_preview_url // empty')
+              [ -n "$d" ] && timeout 60 ffprobe -v error -show_entries stream=codec_type,width,height,bit_rate -of csv=p=0 "$d" | sed 's/^/for the viewers: /'
+            ) & look=$!
+            ffmpeg -hide_banner -loglevel error -re -stream_loop -1 -i clip.mp4 -t $((end - SECONDS)) -c copy \
+              -flvflags no_duration_filesize -f flv "$url" 2> err.txt && r=ended || r=closed
+            kill $look 2> /dev/null || true
+            n=$((SECONDS - s)); [ $n -gt $longest ] && longest=$n
+            [ $SECONDS -lt $((end - 3)) ] && r=closed
+            [ $r = closed ] && closed=$((closed + 1))
+            echo "$(date +%T) $RATE Mbit/s: $r after $n s $(tail -1 err.txt | sed -E 's/(rtmps?:)[^ ]*/\1…/g' | cut -c1-160)"
+            sleep 5
+          done
+          echo "RESULT $RATE Mbit/s: closed $closed times, the longest connection $longest s of $((SECONDS - begin))"
 
       - name: Delete the live video
         if: always()
-        shell: pwsh
         run: |
-          Remove-Item -Force -ErrorAction SilentlyContinue /tmp/fb-rate-trial.ready, /tmp/fb-rate-trial.end
-          if (-not $env:FB_LIVE_VIDEO_ID) { exit 0 }
-          $t = "access_token=$($env:FB_PAGE_ACCESS_TOKEN)"
-          Invoke-RestMethod -TimeoutSec 30 -Method POST -Uri "$($env:G)/$($env:FB_LIVE_VIDEO_ID)?$t&end_live_video=true" -ErrorAction SilentlyContinue | Out-Null
-          Invoke-RestMethod -TimeoutSec 30 -Method DELETE -Uri "$($env:G)/$($env:FB_LIVE_VIDEO_ID)?$t" | ConvertTo-Json -Compress | Write-Host
+          set -euo pipefail
+          [ -n "${FB_LIVE_VIDEO_ID:-}" ] || exit 0
+          curl -sS -m 30 -X POST "$G/$FB_LIVE_VIDEO_ID" --data-urlencode "access_token=$FB_TOKEN" -d end_live_video=true > /dev/null || true
+          curl -sS -m 30 -X DELETE "$G/$FB_LIVE_VIDEO_ID" --data-urlencode "access_token=$FB_TOKEN"
