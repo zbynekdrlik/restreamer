@@ -45,7 +45,8 @@ jobs:
           id=$(curl -sS -m 30 -X POST "$G/$FB_PAGE_ID/live_videos" --data-urlencode "access_token=$FB_TOKEN" \
             -d status=UNPUBLISHED -d "title=CI-restreamer-test-rate-$GITHUB_RUN_ID-$RATE" | jq -er .id)
           echo "FB_LIVE_VIDEO_ID=$id" >> "$GITHUB_ENV"
-          url=$(get "$id" secure_stream_url | jq -er .secure_stream_url)
+          url=$(get "$id" stream_url | jq -r '.stream_url // empty')
+          [[ $url == rtmps://* ]] || { echo "no rtmps address, it begins with ${url:0:8}"; exit 1; }
           key=$(grep -oE 'FB-[0-9]+-0-[^/?]+' <<<"$url")
           echo "::add-mask::$url"
           echo "::add-mask::$key"
