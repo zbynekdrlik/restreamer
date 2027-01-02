@@ -65,6 +65,7 @@ jobs:
           $u = @($r.ingest_streams)[0].dash_preview_url
           if ($u) {
             $m = (Invoke-WebRequest -TimeoutSec 30 -Uri $u).Content
+            if ($m -is [byte[]]) { $m = [Text.Encoding]::UTF8.GetString($m) }
             [regex]::Matches([string]$m, '<Representation [^>]*>') | ForEach-Object {
               $x = $_.Value; $w = [regex]::Match($x, ' width="(\d+)"').Groups[1].Value; $h = [regex]::Match($x, ' height="(\d+)"').Groups[1].Value
               $b = [regex]::Match($x, ' bandwidth="(\d+)"').Groups[1].Value; $c = [regex]::Match($x, ' codecs="([^"]+)"').Groups[1].Value
