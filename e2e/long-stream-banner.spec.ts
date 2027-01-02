@@ -18,8 +18,8 @@ const ALLOWED_CONSOLE = [
 //
 // A single delivery running longer than delivery.long_stream_warn_secs
 // (default 2.5 h) usually means the stream was left on after the event
-// finished. The LongStreamWarning audit row + Discord ping are the one-shot
-// signals; this banner is the persistent dashboard one. In the real backend
+// finished. Next to the one LongStreamWarning audit row, this banner is the only
+// place that says so (#493: never Discord). In the real backend
 // the flag is computed from the delivery instance's created_at vs the config
 // threshold; here it is seeded via the scenario-based mock-api harness
 // (long_stream_warning on the /api/v1/status payload the dashboard polls

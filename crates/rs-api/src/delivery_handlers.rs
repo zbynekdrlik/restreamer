@@ -134,10 +134,9 @@ pub async fn delivery_start(
         // Records the operator's BYPASS of the ingest A/V gate as
         // `IngestSkewDetected` with `state: "override"` (#354). The gate is
         // either ingest guard (skew monitor or, since #367, the invariant
-        // guard), and that guard already alerted on its own row, so
-        // `notify::OutageNotifier` never treats an override row as an onset
-        // (#367 review B2). `state: "override"` is also what distinguishes
-        // this row from the chunker's own Detected row in the audit log.
+        // guard), and that guard already wrote its own row. `state:
+        // "override"` is what distinguishes this row from the chunker's own
+        // Detected row in the audit log.
         rs_core::audit::record(
             &state.audit_tx,
             rs_core::audit::AuditRow {

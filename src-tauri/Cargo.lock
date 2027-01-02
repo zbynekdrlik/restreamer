@@ -4864,7 +4864,7 @@ dependencies = [
 
 [[package]]
 name = "restreamer"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -4929,7 +4929,7 @@ dependencies = [
 
 [[package]]
 name = "rs-api"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4967,7 +4967,7 @@ dependencies = [
 
 [[package]]
 name = "rs-cloud"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -4980,7 +4980,7 @@ dependencies = [
 
 [[package]]
 name = "rs-core"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "chrono",
  "dashmap",
@@ -4998,7 +4998,7 @@ dependencies = [
 
 [[package]]
 name = "rs-endpoint"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -5018,7 +5018,7 @@ dependencies = [
 
 [[package]]
 name = "rs-facebook"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -5028,7 +5028,7 @@ dependencies = [
 
 [[package]]
 name = "rs-inpoint"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "bytes",
  "log",
@@ -5045,7 +5045,7 @@ dependencies = [
 
 [[package]]
 name = "rs-output-watch"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "bytes",
  "chrono",
@@ -5061,7 +5061,7 @@ dependencies = [
 
 [[package]]
 name = "rs-rtmp-push"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5082,7 +5082,7 @@ dependencies = [
 
 [[package]]
 name = "rs-runtime"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5107,7 +5107,7 @@ dependencies = [
 
 [[package]]
 name = "rs-youtube"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "chrono",
  "reqwest 0.12.28",
@@ -8764,9 +8764,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.2"
+version = "5.19.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
+checksum = "02fe17943936ef422f1e867126531aff27e0380c0d7e4485deb083601536085b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -8799,9 +8799,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.2"
+version = "5.19.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
+checksum = "3d49a8f2c32a21402df58d0ac294716baf057c957baddef07664074211a2c7cf"
 dependencies = [
  "proc-macro-crate 3.4.0",
  "proc-macro2",

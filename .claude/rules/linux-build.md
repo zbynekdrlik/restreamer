@@ -90,6 +90,10 @@ paths:
     with no publisher connected, `POST /api/v1/events/<id>/deactivate`, and the next check
     installs it.
 
+  To keep a box on its version while it is switched off, mark that release as the latest one:
+  `gh release edit restreamer-v<X.Y.Z> --latest`, then read
+  `api.github.com/repos/zbynekdrlik/restreamer/releases/latest` back. A new release takes the
+  mark again unless `make_latest` in `release.yml` says no. An installed newer version stays.
   Read it with `journalctl -u restreamer-upgrade` (one line per check) and
   `systemctl list-timers restreamer-upgrade.timer`. The release signs the `.deb` with
   `TAURI_SIGNING_PRIVATE_KEY` (tauri-cli reads the password from the env; never pass

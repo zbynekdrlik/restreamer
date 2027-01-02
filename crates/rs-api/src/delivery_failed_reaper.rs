@@ -35,8 +35,7 @@
 //!   server is already gone;
 //! - clears the event's `delivering_activated` flag (no newer or live
 //!   instance, flags unchanged since the sweep read them) so the dashboard
-//!   goes idle, and writes `failed_delivery_torn_down` (a standalone Discord
-//!   heads-up).
+//!   goes idle, and writes `failed_delivery_torn_down`.
 //!
 //! A healthy VPS whose source ended (#408 `ended`) is NOT stopped here: the
 //! host's source-end watch stops it after the window

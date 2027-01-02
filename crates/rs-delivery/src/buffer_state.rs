@@ -67,9 +67,9 @@ pub struct BufferState {
     /// #445: how the endpoint task started. A mid-run add whose delay is
     /// already buffered skips the cold-start warmup (`warmup_gate`).
     pub start_kind: crate::warmup_gate::StartKind,
-    /// #467: how long (seconds) the source must be back before this output
-    /// leaves an outage, from `rescue::refill_secs`.
-    pub refill_secs: u64,
+    /// The output plays near live and has no two-minute buffer: it leaves an
+    /// outage sooner (#467), and its outage is no loss of the broadcast (#493).
+    pub is_fast: bool,
 }
 
 impl BufferState {
@@ -86,7 +86,7 @@ impl BufferState {
             source_end: crate::source_end::SourceEnd::new(),
             outage_clip: AtomicBool::new(true),
             start_kind: crate::warmup_gate::StartKind::EventStart,
-            refill_secs: crate::rescue::refill_secs(false),
+            is_fast: false,
         }
     }
 
@@ -96,6 +96,12 @@ impl BufferState {
             source_end,
             ..Self::new()
         }
+    }
+
+    /// How long (seconds) the source must be back before this output leaves an
+    /// outage (#467).
+    pub fn refill_secs(&self) -> u64 {
+        crate::rescue::refill_secs(self.is_fast)
     }
 
     /// Record one chunk the producer successfully sent into the prefetch

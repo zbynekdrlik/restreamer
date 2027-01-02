@@ -70,7 +70,7 @@ Hetzner list first (fail-closed), one `/api/health` probe, then:
   (`claim_delivery_instance_status(failed -> deleted)`, skip if another path changed it first),
   `cleanup_orphan_delivery_vps(.., "failed_no_health")`, clear `delivering_activated` (not when a
   newer instance row exists or the event flags changed since the sweep read them), write
-  `failed_delivery_torn_down` (standalone Discord).
+  `failed_delivery_torn_down`.
 
 **A `stopping` row with no stop in flight is a dead stop (#446 third review).** Stops dedup in
 memory (`StopTracker`), the `stopping` mark is only a recovery fact. The sweep starts by finishing

@@ -60,7 +60,7 @@ impl EndpointHandle {
         let buffer_state = Arc::new(BufferState {
             start_kind,
             outage_clip: ep_cfg.outage_clip.into(),
-            refill_secs: crate::rescue::refill_secs(ep_cfg.is_fast),
+            is_fast: ep_cfg.is_fast,
             ..BufferState::with_source_end(disk_cache.source_end.clone())
         });
         // Fast endpoints skip the delay entirely.
@@ -365,7 +365,7 @@ mod tests {
             cfg.is_fast = is_fast;
             let kind = crate::warmup_gate::StartKind::EventStart;
             let h = EndpointHandle::spawn(cfg, 1, 120_000, None, None, Arc::clone(&cache), kind);
-            assert_eq!(h.buffer_state.refill_secs, secs, "is_fast={is_fast}");
+            assert_eq!(h.buffer_state.refill_secs(), secs, "is_fast={is_fast}");
             h.stop().await;
         }
     }

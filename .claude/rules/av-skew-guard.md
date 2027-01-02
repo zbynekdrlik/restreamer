@@ -12,10 +12,10 @@ One measurement, `rs_rtmp_push::SkewTracker` (limit, debounce of 3 chunks, end a
 limit), used twice:
 
 - **Ingest** (`crates/rs-inpoint/src/ingest_skew.rs`, #354), limit 2 s: dashboard banner, gate of
-  `Start Delivering`, audit rows `ingest_skew_*` and the Discord alert.
+  `Start Delivering` and audit rows `ingest_skew_*`.
 - **Every pusher on the VPS** (`RtmpPusher::evaluate_skew`), limit 4 s: audit rows
-  `endpoint_av_skew_exceeded` / `endpoint_av_skew_cleared`. No alert on purpose: it reads the
-  same timestamps ~120 s later with twice the limit, so it can only repeat the ingest's alert,
+  `endpoint_av_skew_exceeded` / `endpoint_av_skew_cleared`. No banner on purpose: it reads the
+  same timestamps ~120 s later with twice the limit, so it can only repeat the ingest's banner,
   once per output and often after the operator has already restarted OBS.
 
 **No guard may drop the connection.** Until 28.12.2026 the pusher reconnected on a skew. Since #367
@@ -32,4 +32,4 @@ publisher's own); only a skew that CHANGES mid-stream shows. An offset the PIPEL
 job of the absolute `AvInvariantGuard`, see `.claude/rules/av-time-model.md`.
 
 `reset_tracks()` returns the skew it was reporting. The chunker writes `IngestSkewRecovered`
-(`state: "reset"`) from it, or the notifier would never alert again (`outage-notifier.md`).
+(`state: "reset"`) from it, so that every onset in the event list has its end.

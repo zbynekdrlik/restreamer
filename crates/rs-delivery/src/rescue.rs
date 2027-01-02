@@ -129,7 +129,7 @@ pub async fn run_rescue_loop(
         alias,
         status = %format_countdown_text(
             &DeliveryMode::Rescue { reason: RescueReason::BufferEmpty },
-            buffer_state.refill_secs,
+            buffer_state.refill_secs(),
         ),
         "Rescue: entering outage rescue"
     );
@@ -187,7 +187,13 @@ async fn push_outage(
     let clip = buffer_state
         .outage_clip
         .load(std::sync::atomic::Ordering::Relaxed);
-    crate::rescue_audit::emit_activated(audit_ring, alias, last_delivered_chunk_id, clip);
+    crate::rescue_audit::emit_activated(
+        audit_ring,
+        alias,
+        last_delivered_chunk_id,
+        clip,
+        buffer_state.is_fast,
+    );
     if let Some(mut p) = proc.take() {
         p.kill().await;
     }
@@ -198,7 +204,7 @@ async fn push_outage(
     {
         let mut s = stats.lock().await;
         s.delivery_mode = crate::rust_rescue_push::outage_mode(clip).to_string();
-        s.rescue_eta_secs = Some(buffer_state.refill_secs);
+        s.rescue_eta_secs = Some(buffer_state.refill_secs());
     }
     if clip {
         return run_rescue_loop(

@@ -17,6 +17,10 @@ pub(crate) const API_URL: &str = "https://openrouter.ai/api/v1";
 /// (the table is on #83). Part of the text's hash: a new model checks again.
 pub(crate) const MODEL: &str = "openai/gpt-6-luna";
 
+/// What the question is for: OpenRouter's accounting groups the cost by it
+/// (#495). A fixed word, never something of a person.
+const PURPOSE: &str = "title_check";
+
 /// A text takes about 2 s.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -176,6 +180,7 @@ impl Checker {
             .timeout(TIMEOUT)
             .json(&json!({
                 "model": MODEL,
+                "user": PURPOSE,
                 "max_tokens": 8000,
                 "reasoning": { "effort": "medium" },
                 // Only a provider that keeps to the schema.

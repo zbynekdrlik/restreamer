@@ -249,6 +249,10 @@ jobs:
           name: Restreamer v${{ needs.validate.outputs.version }}
           draft: false
           prerelease: false
+          # stream-pp installs the latest release by itself. Nobody is there to
+          # try 1.1.2 before the service of 3.1.2027, so that service keeps
+          # 1.1.0 (owner, 1.1.2027); 1.1.2 is marked as the latest after it.
+          make_latest: ${{ needs.validate.outputs.version != '1.1.2' }}
           files: |
             artifacts/delivery-binary/*
             artifacts/tauri-installer/*

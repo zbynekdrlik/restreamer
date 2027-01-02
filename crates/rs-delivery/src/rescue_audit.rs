@@ -12,9 +12,10 @@ pub fn emit_activated(
     alias: &str,
     stalled_at_chunk_id: i64,
     clip: bool,
+    fast: bool,
 ) {
     if let Some(r) = ring {
-        r.push_parts(rescue_activated_row(alias, stalled_at_chunk_id, clip));
+        r.push_parts(rescue_activated_row(alias, stalled_at_chunk_id, clip, fast));
     }
 }
 
@@ -27,13 +28,24 @@ pub fn emit_recovered(ring: &Option<Arc<AuditRing>>, alias: &str, gap_secs: u64)
 
 /// Row emitted when an endpoint enters rescue (chunk supply dried up).
 /// `clip`: whether viewers see the rescue clip, or nothing is sent (#455).
-pub fn rescue_activated_row(alias: &str, stalled_at_chunk_id: i64, clip: bool) -> RingRowParts {
+/// `fast`: an output without a buffer, for which a gap of seconds is enough;
+/// the outputs with a buffer play on, so it is no loss of the broadcast (#493).
+pub fn rescue_activated_row(
+    alias: &str,
+    stalled_at_chunk_id: i64,
+    clip: bool,
+    fast: bool,
+) -> RingRowParts {
     RingRowParts {
         severity: Severity::Warn,
         source: Source::Vps,
         endpoint: Some(alias.to_string()),
         action: Action::RescueActivated,
-        detail: serde_json::json!({ "stalled_at_chunk_id": stalled_at_chunk_id, "clip": clip }),
+        detail: serde_json::json!({
+            "stalled_at_chunk_id": stalled_at_chunk_id,
+            "clip": clip,
+            "fast": fast,
+        }),
     }
 }
 
@@ -93,12 +105,17 @@ mod tests {
 
     #[test]
     fn activated_row_is_warn_with_chunk() {
-        let r = rescue_activated_row("yt-main", 4242, false);
+        let r = rescue_activated_row("yt-main", 4242, false, false);
         assert_eq!(r.action, Action::RescueActivated);
         assert_eq!(r.severity, Severity::Warn);
         assert_eq!(r.endpoint.as_deref(), Some("yt-main"));
         assert_eq!(r.detail["stalled_at_chunk_id"], 4242);
         assert_eq!(r.detail["clip"], false);
+        assert_eq!(r.detail["fast"], false);
+        // #493: two flags that must not change places.
+        let control = rescue_activated_row("control", 7, false, true);
+        assert_eq!(control.detail["clip"], false);
+        assert_eq!(control.detail["fast"], true);
     }
 
     #[test]

@@ -95,8 +95,8 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
    it (`source_end::until_it_is_over`): too few chunks may be left to count as a refill, so the
    clip would run until the auto-stop. The minute is for a false start (begun anew, stopped at
    once, begun again): only the clip's own exit brings the full buffer back. It writes
-   `endpoint_source_ended` on leaving, not `rescue_recovered`: nothing came back, but the alert
-   of this outage must close, or the next one counts as a repeat. An ffmpeg endpoint knows no
+   `endpoint_source_ended` on leaving, not `rescue_recovered`: nothing came back, but the told loss
+   of this output must close, or the next one is never told. An ffmpeg endpoint knows no
    end and keeps its clip.
 
 ## Auto-stop after the end (#446, owner decision 6.12.2026)
@@ -108,8 +108,8 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
   `stop_instance(.., "source_end_auto_stop")` (#449 log capture, VPS delete,
   `vps_deleted reason=source_end_auto_stop`), `delivering_activated` cleared,
   `delivering_deactivated` WS event, and a
-  `delivery_auto_stopped_after_source_end` row (standalone Discord heads-up,
-  `trigger` watch / boot / failed_reaper).
+  `delivery_auto_stopped_after_source_end` row (`trigger` watch / boot /
+  failed_reaper).
 - **The state lives on the instance row, never in the audit log**
   (architecture rework, ROZHODNUTÉ 6.12.; five review rounds kept finding
   lost audit rows: a full channel, a batch dropped on SQLITE_BUSY).
@@ -213,8 +213,8 @@ reconnect keeps the outage path (keepalive, rescue, alerts).
 - No outage banner. The dashboard shows a grey node, the badge
   "UKONČENÉ (OBS zastavené)", and no stall text. `/status` `endpoint.state` is
   `ended` when every endpoint ended.
-- `endpoint_source_ended` is an `Endpoint` scope end in `notify.rs`: the live
-  publish is over.
+- `endpoint_source_ended` ends a told loss of that output silently
+  (`Edge::OutputOver` in `notify.rs`): the live publish is over.
 
 ## Limits
 

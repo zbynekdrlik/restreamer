@@ -654,16 +654,16 @@ async fn rescue_does_not_exit_on_one_skip_ahead_chunk_that_jumps_the_ids() {
 // #467: after a short outage a control output comes back in seconds.
 // ---------------------------------------------------------------------------
 
-/// Runs the outage loop of an output with the given refill time while the
-/// source is back and queues `chunks` new chunks, one every 500 ms. Returns
+/// Runs the outage loop of a control output (`is_fast`) or of one with a buffer
+/// while the source is back and queues `chunks` new chunks, one every 500 ms. Returns
 /// how many (virtual) seconds the output stayed in the outage, `None` when it
 /// was still in it after `limit` seconds, and the first shown countdown.
-async fn secs_until_back(refill_secs: u64, chunks: u32, limit: u32) -> (Option<u64>, u64) {
+async fn secs_until_back(is_fast: bool, chunks: u32, limit: u32) -> (Option<u64>, u64) {
     let pusher = RecordingPusher {
         pushes: Arc::new(Mutex::new(Vec::new())),
     };
     let bs = Arc::new(BufferState {
-        refill_secs,
+        is_fast,
         ..BufferState::new()
     });
     let stats: Stats = Arc::new(Mutex::new(EndpointStats::default()));
@@ -703,7 +703,7 @@ async fn secs_until_back(refill_secs: u64, chunks: u32, limit: u32) -> (Option<u
 
 #[tokio::test(start_paused = true)]
 async fn a_control_output_is_back_ten_seconds_after_the_source() {
-    let (secs, eta) = secs_until_back(crate::rescue::refill_secs(true), 1000, 30).await;
+    let (secs, eta) = secs_until_back(true, 1000, 30).await;
     assert!(
         secs.is_some_and(|s| (10..=11).contains(&s)),
         "service of 27.12.2026: 10 s without internet, the control output stood for 120 s; \
@@ -714,7 +714,7 @@ async fn a_control_output_is_back_ten_seconds_after_the_source() {
 
 #[tokio::test(start_paused = true)]
 async fn an_output_with_a_buffer_still_refills_it_for_two_minutes() {
-    let (secs, eta) = secs_until_back(crate::rescue::refill_secs(false), 1000, 130).await;
+    let (secs, eta) = secs_until_back(false, 1000, 130).await;
     assert!(
         secs.is_some_and(|s| (120..=121).contains(&s)),
         "came back after {secs:?}"
@@ -725,6 +725,6 @@ async fn an_output_with_a_buffer_still_refills_it_for_two_minutes() {
 /// #289 holds for a control output too: 4 stray chunks are not the source.
 #[tokio::test(start_paused = true)]
 async fn a_control_output_does_not_come_back_on_stray_chunks() {
-    let (secs, _) = secs_until_back(crate::rescue::refill_secs(true), 4, 60).await;
+    let (secs, _) = secs_until_back(true, 4, 60).await;
     assert_eq!(secs, None);
 }
