@@ -14,7 +14,7 @@ permissions:
 jobs:
   trial:
     runs-on: [self-hosted, linux, stream-lan]
-    timeout-minutes: 75
+    timeout-minutes: 95
     env:
       FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
       FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
@@ -39,7 +39,7 @@ jobs:
         shell: pwsh
         run: |
           $t = "access_token=$($env:FB_PAGE_ACCESS_TOKEN)"
-          $until = (Get-Date).AddMinutes(65)
+          $until = (Get-Date).AddMinutes(85)
           while ((Get-Date) -lt $until -and -not (Test-Path "/tmp/fb-rate-trial.end")) {
             try {
               $r = Invoke-RestMethod -TimeoutSec 15 -Uri "$($env:G)/$($env:FB_LIVE_VIDEO_ID)?$t&fields=status,ingest_streams{is_master,stream_health}"
